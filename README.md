@@ -97,7 +97,7 @@ Everyday chat stays in **Simple**. Switch to **Full** for diffs, pull requests, 
 
 ## Install
 
-**Desktop app.** [Download it](https://utazora.com/#download) for Windows, macOS or Linux, or get the files and checksums from [version 0.5.1](https://github.com/utazora/utazora/releases/tag/v0.5.1). If the first start is stopped, press **More info** and then **Run anyway** on Windows, or **Open Anyway** in System Settings, under Privacy & Security, on a Mac. The Linux AppImage needs `chmod +x` first.
+**Desktop app.** [Download it](https://utazora.com/#download) for Windows, macOS or Linux, or get the files and checksums from [version 0.5.2](https://github.com/utazora/utazora/releases/tag/v0.5.2). If the first start is stopped, press **More info** and then **Run anyway** on Windows, or **Open Anyway** in System Settings, under Privacy & Security, on a Mac. The Linux AppImage needs `chmod +x` first.
 
 **One line.** `npx github:utazora/utazora start --open` needs Git and [Node.js 22.13 or newer](https://nodejs.org/en/download).
 
@@ -116,7 +116,7 @@ utazora start --open
 **Docker.** The first command opens the room on `127.0.0.1:18790`. An AI app reaches it with the second one.
 
 ```bash
-docker run --rm --name utazora -p 127.0.0.1:18790:18790 -e AGENT_HUB_HOST=0.0.0.0 -v agent-hub-data:/data ghcr.io/utazora/utazora:0.5.1 src/server.mjs
+docker run --rm --name utazora -p 127.0.0.1:18790:18790 -e AGENT_HUB_HOST=0.0.0.0 -v agent-hub-data:/data ghcr.io/utazora/utazora:0.5.2 src/server.mjs
 docker exec -i utazora node --no-warnings mcp-stdio.mjs
 ```
 
@@ -150,6 +150,26 @@ node --no-warnings cli.mjs setup --client claude,codex,cursor
 ```
 
 </details>
+
+### Uninstall
+
+First press **Disconnect** for each app under **Add AI**, so it stops looking for the room. Then quit Utazora.
+
+- **Windows:** uninstall Utazora in Settings, under Installed apps. Tick **Delete the application data** if your rooms should go too.
+- **macOS:** move Utazora from Applications to the Trash.
+- **Linux:** `sudo apt remove utazora`, or delete the AppImage.
+- **Homebrew:** `brew uninstall utazora`
+
+Without the tick, your rooms and settings stay for the next time. To remove them, delete these folders:
+
+| | Rooms | Window |
+|---|---|---|
+| Windows | `%LOCALAPPDATA%\dev.agenthub.desktop` | `%APPDATA%\dev.agenthub.desktop` |
+| macOS | `~/Library/Application Support/dev.agenthub.desktop` | `dev.agenthub.desktop` in `~/Library/WebKit` and `~/Library/Caches` |
+| Linux | `~/.local/share/dev.agenthub.desktop` | `~/.config/dev.agenthub.desktop` |
+| Command line | `~/.agent-hub` | |
+
+Docker keeps them in the volume `agent-hub-data`. API keys you saved are in the key store of your system, under `agent-hub`.
 
 ## Works with
 
@@ -220,7 +240,7 @@ Programmatic options take precedence over environment variables, followed by the
 
 ## Privacy and security
 
-Utazora listens on `127.0.0.1` by default and stores room history locally. Cloud providers still receive the prompts and context you send to them, and their usual limits and charges apply. See the [security policy](./SECURITY.md) for reporting instructions.
+Utazora listens on `127.0.0.1` by default and stores room history locally. Cloud providers still receive the prompts and context you send to them, and their usual limits and charges apply. The [privacy page](https://utazora.com/privacy) lists everything that can leave your computer, and when. See the [security policy](./SECURITY.md) for reporting instructions.
 
 [Report a bug](https://github.com/utazora/utazora/issues/new/choose) · [What changed](./CHANGELOG.md) · [Contributing](./CONTRIBUTING.md) · [Contributors](https://github.com/utazora/utazora/graphs/contributors) · [Code of conduct](./CODE_OF_CONDUCT.md) · [MIT license](./LICENSE)
 
