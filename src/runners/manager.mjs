@@ -106,6 +106,17 @@ export function isFatalAuthError(text) {
   return FATAL_AUTH_ERROR_RE.test(String(text || ''));
 }
 
+/** The sentence in an error that a service sent as data: {"error":{"message":"You have hit your limit."}}. */
+export function plainError(text) {
+  const raw = String(text || ''), from = raw.indexOf('{'), to = raw.lastIndexOf('}');
+  if (from < 0 || to < from) return raw;
+  try {
+    const data = JSON.parse(raw.slice(from, to + 1));
+    const said = [data.error?.message, data.message, data.error, data.detail].find((v) => typeof v === 'string' && v.trim());
+    return said && /\s/.test(said.trim()) ? said.trim() : raw;
+  } catch { return raw; }
+}
+
 export function classifyTurnError(text) {
   const raw = String(text || '').trim();
   for (const [re, kind, switchModelSuggested, summary] of TURN_ERROR_RULES) {
@@ -1974,7 +1985,7 @@ export class RunnerManager {
       } else if (st.budgetPaused) {
         out.push(makeEntry(id, name, 'budget', st.budgetPausedReason || 'Budget cap reached', errMeta));
       } else if (!st.current && st.lastError && ['rate_limit', 'quota', 'process_crash'].includes(st.lastErrorKind)) {
-        out.push(makeEntry(id, name, st.lastErrorKind === 'process_crash' ? 'crash' : 'rate_limit', st.lastError, errMeta));
+        out.push(makeEntry(id, name, st.lastErrorKind === 'process_crash' ? 'crash' : 'rate_limit', plainError(st.lastError), errMeta));
       } else if ((st.recentRuns || []).filter((t) => now - t < LIMITS.rateWindowMs).length >= LIMITS.rateMaxRuns) {
         out.push(makeEntry(id, name, 'rate_limit', `Rate-limited (${LIMITS.rateMaxRuns} runs per minute)`, { paused_at: nowIso(), last_failed_run_id: st.lastFailedRunId || null }));
       }
@@ -3659,7 +3670,8 @@ export class RunnerManager {
         else if (!r.ok) {
           const rawLower = rawBody.toLowerCase();
           const errLower = errStr.toLowerCase();
-          body = !rawBody || rawLower === errLower || (errLower && rawLower.includes(errLower)) ? `**Run failed:** ${errStr}` : `${rawBody}\n\n**Run failed:** ${errStr}`;
+          const said = plainError(errStr);
+          body = !rawBody || rawLower === errLower || (errLower && rawLower.includes(errLower)) ? `**Run failed:** ${said}` : `${rawBody}\n\n**Run failed:** ${said}`;
         }
         body = redactSecrets(body || '_(no reply)_');
       }
@@ -3750,7 +3762,7 @@ export class RunnerManager {
       const thinkingClean = ctx.thinking ? redactSecrets(ctx.thinking).trim() : '';
       const errorExtra = status === 'error'
         ? {
-            error: redactSecrets(errStr),
+            error: redactSecrets(errStr), ...(!limit && !fatalAuth && plainError(errStr) !== errStr ? { error_detail: redactSecrets(errStr).slice(0, 4000) } : {}),
             error_kind: errInfo?.kind || 'unknown',
             ...(limit ? { limit: { name: limit.name, label: limit.label, opens_at: limit.opensAt ? new Date(limit.opensAt).toISOString() : null, said: !heir && !told } } : {}),
             recovery: {

@@ -137,6 +137,7 @@ import { askAbout, createTerminalPanel, missingTerminal } from './terminal-panel
 import {
   CONNECT_APPS,
   EVERYDAY_STARTERS,
+  fitStarter,
   HOOK_APPS,
   PLAYBOOK_TEMPLATES,
   PROVIDER_NAMES,
@@ -189,6 +190,7 @@ import {
   renderPlaybookCards,
   renderPromptQueueStrip,
   renderRamGuardBody,
+  readyClis,
   renderRosterList,
   renderRosterMenu,
   renderScopedTokensList,
@@ -250,6 +252,7 @@ import {
   getLastRead,
   isChannelMuted,
   isAgentInChannelRoom,
+  readyToCall,
   isDesktopShell,
   loadActiveWorkspace,
   loadDrafts,
@@ -910,11 +913,9 @@ function setConnectionState(mode, label) {
 
 const currentActor = () => state.publicConfig?.currentActor || null;
 const isTeammateSession = () => String(currentActor()?.role || '').toLowerCase() === 'teammate';
-// "You (Human)" is the owner's default name, and is wrong for anyone else reading it.
+// "You (Human)" and "You" are the owner's default name, and wrong for anyone else reading it.
 const viewerRights = () => ({ owner: !isTeammateSession(), viewer: String(currentActor()?.handle || '') || state.publicConfig.defaultHuman });
-const agentsForViewer = (agents) => (isTeammateSession()
-  ? agents.map((a) => (a.display_name === 'You (Human)' ? { ...a, display_name: t('Owner') } : a))
-  : agents);
+const agentsForViewer = (agents) => agents.map((a) => (['You (Human)', 'You'].includes(a.display_name) && a.role !== 'teammate' ? { ...a, display_name: isTeammateSession() ? t('Owner') : t('You') } : a));
 
 function syncActorSession() {
   const actor = currentActor();
@@ -1116,7 +1117,14 @@ async function selectWorkspace(nextWsId, { load = true } = {}) {
 
 let wsDlgMode = 'create';
 
-function openWorkspaceDialog(mode = 'create') {
+/** Folders of your earlier sessions with Claude Code and other apps, to pick from instead of typing a path. */
+async function suggestFolders() {
+  if (!state.publicConfig.thisComputer || $('wsFolders').children.length) return;
+  const { sessions = [] } = await api('/api/past-sessions').catch(() => ({}));
+  $('wsFolders').replaceChildren(...[...new Set(sessions.map((s) => s.cwd).filter(Boolean))].slice(0, 12).map((value) => Object.assign(document.createElement('option'), { value })));
+}
+
+function openWorkspaceDialog(mode = 'create', { folder = false } = {}) {
   wsDlgMode = mode === 'edit' ? 'edit' : 'create';
   const ws = currentWorkspace();
   const isEdit = wsDlgMode === 'edit';
@@ -1145,8 +1153,10 @@ function openWorkspaceDialog(mode = 'create') {
     );
   }
   $('workspaceDialog').showModal();
-  $('wsNameInput').focus();
-  if (isEdit) $('wsNameInput').select();
+  suggestFolders();
+  const first = $(folder ? 'wsCwdInput' : 'wsNameInput');
+  first.focus();
+  if (isEdit) first.select();
 }
 
 function bindWorkspaceDialog() {
@@ -1184,6 +1194,7 @@ function bindWorkspaceDialog() {
         $('workspaceDialog').close();
         renderWorkspaceBar();
         updateHeader();
+        renderPlaybookStrip();
         showToast(t('Session "{session}" updated', { session: res.workspace.name }), 'success');
       } else {
         const starter_providers = [...document.querySelectorAll('#wsStarterProviders input:checked')].map((i) => i.value);
@@ -1279,7 +1290,8 @@ function updateHeader() {
     const ch = state.channels.find((c) => c.name === state.channel);
     const room = channelLabel(ch || state.channel);
     setText('topTitle', ch?.archived ? t('#{room} (archived)', { room }) : `#${room}`);
-    setText('topTopic', ch?.topic || t('Chat with your connected AIs in one place'));
+    const { name: folder } = projectFolder();
+    setText('topTopic', folder && (!ch?.topic || ch.topic === 'Chat with your connected AIs in one place') ? t('Folder: {name}', { name: folder }) : ch?.topic || t('Chat with your connected AIs in one place'));
     const pinCount = ch?.pinned_count || 0;
     setText('pinnedBtnLabel', pinCount > 0 ? t('Pinned ({n})', { n: pinCount }) : t('Pinned'));
   }
@@ -1534,6 +1546,15 @@ function bindMergeBackDialog() {
 function renderTidyModalContent() {
   patchHtml('tidyChannelsBody', renderTidyChannelsBody(state.channels, state.workspaceId || 'default'));
   setText('tidyDlgErr', '');
+  syncTidyButtons();
+}
+
+/** Nothing is chosen for you, and the button says what it will do. */
+function syncTidyButtons() {
+  const body = $('tidyChannelsBody'), n = body.querySelectorAll('.tidy-ch-check:checked').length;
+  for (const b of body.querySelectorAll('.tidy-actions button')) b.disabled = !n;
+  const label = body.querySelector('#tidyArchiveSelBtn span:last-child');
+  if (label) label.textContent = n ? tn(n, 'Archive {n} room', 'Archive {n} rooms') : t('Archive');
 }
 
 function openTidyChannelsDialog() {
@@ -1554,6 +1575,7 @@ function showTidyResult(res, count, message) {
 
 function bindTidyChannelsDialog() {
   bindDialog('tidyChannelsDialog', 'closeTidyChannelsBtn');
+  on('tidyChannelsBody', 'change', syncTidyButtons);
   delegate('tidyChannelsBody', {
     '[data-tidy-select]': (btn) => {
       const mode = btn.dataset.tidySelect;
@@ -1566,6 +1588,7 @@ function bindTidyChannelsDialog() {
           box.checked = Boolean(ch && ch.kind !== 'temp' && Number(ch.message_count || 0) <= 20);
         }
       }
+      syncTidyButtons();
     },
     '#tidyArchiveEmptyBtn': async (btn) => {
       await withBtnBusy(btn, t('Archiving…'), async () => {
@@ -1881,7 +1904,8 @@ function bindMemoryDialog() {
 
 function openNewChannelForm({ kind = 'main', parentChannel = '' } = {}) {
   const isTemp = kind === 'temp';
-  setText('newChHeading', isTemp ? t('New sub-thread in {session}', { session: currentWorkspace().name }) : t('New room in {session}', { session: currentWorkspace().name }));
+  const session = state.workspaces.filter((w) => !w.archived).length > 1 && currentWorkspace().name;
+  setText('newChHeading', isTemp ? (session ? t('New sub-thread in {session}', { session }) : t('Sub-thread')) : session ? t('New room in {session}', { session }) : t('New room'));
   setHidden('newChannelForm', false);
   if ($('newChKind')) $('newChKind').value = isTemp ? 'temp' : 'main';
   setHidden('newChParent', !isTemp);
@@ -2987,6 +3011,7 @@ async function loadReachability({ refreshConfig = false } = {}) {
     renderRoster();
     if (state.view === 'board') renderBoard();
     updateNotifyBar();
+    renderPlaybookStrip();
     syncVisibleMessageWakeBars();
     scheduleWakeNudges();
     return data;
@@ -3159,7 +3184,7 @@ function handleAutoWakeStatus(payload, { deferPaint = false } = {}) {
     state.wakeStatusBySeq.set(seq, byAgent);
   }
   if (deferPaint) scheduleSseBurstPaint({ wakeBarSeq: seq });
-  else syncMessageWakeBar(seq);
+  else { syncMessageWakeBar(seq); syncCallRings(); }
   if (phase === 'done' || phase === 'failed') loadReachability().catch(() => {});
 }
 
@@ -3244,7 +3269,7 @@ function renderRoster() {
   }
   setText('rosterPanelTitle', t('In #{room}', { room: chDisplay }));
   setText('rosterSummary', [
-    activeCount === 0 && offlineCount === 0 ? (buckets.notInRoomCount > 0 ? t('No AIs here yet') : t('No AIs connected yet'))
+    activeCount === 0 && offlineCount === 0 ? readyClis(buckets).length ? t('{n} ready', { n: readyClis(buckets).length }) : (buckets.notInRoomCount > 0 ? t('No AIs here yet') : t('No AIs connected yet'))
       : buckets.restricted ? tn(activeCount, '{n} invited', '{n} invited') : activeText,
     offlineText,
   ].filter(Boolean).join(' · '));
@@ -3340,6 +3365,8 @@ function appendMessageToFeed(msg, { stickToBottom = false } = {}) {
   }
   const pane = $('viewChat');
   const nearBottom = stickToBottom || shouldFollowChat(pane);
+  // It has answered since, so there is nothing left to retry.
+  if (msg.meta?.run_id) for (const m of state.messages) if (m.sender === msg.sender && m.meta?.recovery && m.seq !== msg.seq) listEl.querySelector(`[data-failed-retry="${CSS.escape(String(m.meta.run_id))}"]`)?.remove();
   listEl.insertAdjacentHTML('beforeend', renderMessageHtml(msg, messageRenderState(), { grouped: isGroupedMsg(prev, msg) }));
   if (msg.reply_to) {
     const parent = state.messages.find((m) => m.seq === msg.reply_to);
@@ -3389,6 +3416,18 @@ function removeMessageFromFeed(seq, { replyTo = null } = {}) {
   finishFeedPaint(feed.length, { nearBottom: false });
 }
 
+/** The AIs of this room, and those on this computer that would answer here when called. */
+function callableHere() {
+  const human = state.publicConfig.defaultHuman || 'human', channel = composerChannel(), agents = state.agents || [];
+  return [...agents.filter((a) => a?.id && a.id !== human && a.id !== 'system' && !a.metadata?.removed_at && !a.metadata?.teammate), ...readyToCall({ agents, reachability: state.reachability, channelRoster: activeChannelRoster(channel), channel })];
+}
+
+/** The folder the AIs work in. Without a choice of yours that is a folder of Utazora itself, and the name is empty. */
+function projectFolder() {
+  const cwd = currentWorkspace().cwd || '';
+  return { path: cwd, name: cwd && cwd !== state.publicConfig.ownFolder ? cwd.replace(/[\\/]+$/, '').split(/[\\/]/).pop() : '' };
+}
+
 function isFirstRunRoom() {
   if (state.view !== 'chat' || state.search.trim() || state.pinnedOnly || state.mentionsOnly || (state.kindFilter && state.kindFilter !== 'all')) return false;
   return !(state.messages || []).some((m) => m && (m.sender !== 'system' || m.meta?.workflow) && !m.deleted_at);
@@ -3404,11 +3443,11 @@ function renderPlaybookStrip() {
     state.pastApps = [];
     api('/api/past-sessions/apps').then(({ apps }) => { state.pastApps = apps; if (apps.length) renderPlaybookStrip(); }).catch(() => {});
   }
-  const missionHtml = renderMissionCard({ runnersEnabled: Boolean(state.publicConfig.runnersEnabled), playbooksOpen: state.missionPlaybooksOpen, uiMode: state.uiMode,
-    agents: [...(state.agents || [])], human: state.publicConfig.defaultHuman || 'human', pastApps: state.pastApps,
+  const missionHtml = renderMissionCard({ playbooksOpen: state.missionPlaybooksOpen, uiMode: state.uiMode, agents: callableHere(),
+    human: state.publicConfig.defaultHuman || 'human', pastApps: state.pastApps, folder: state.publicConfig.thisComputer ? projectFolder() : null,
   });
   const playbooksHtml = state.missionPlaybooksOpen
-    ? `<div id="missionPlaybooksWrap" class="mission-playbooks-wrap"><div class="playbook-strip-head"><h3>${t('Ideas to start with')}</h3></div>${renderPlaybookCards({ mode: state.uiMode })}</div>`
+    ? `<div id="missionPlaybooksWrap" class="mission-playbooks-wrap"><div class="playbook-strip-head"><h3>${t('Ideas to start with')}</h3></div>${renderPlaybookCards({ mode: state.uiMode, ids: callableHere().map((a) => a.id) })}</div>`
     : '';
   patchHtml(strip, missionHtml + playbooksHtml);
 }
@@ -3608,7 +3647,11 @@ function renderNeedsYouPill() {
   const summary = summarizeNeedsYou(state.needsYou);
   setHidden('needsYouBtn', !summary);
   $('needsYouBtn')?.classList.toggle('is-quiet', !summary?.blocked);
-  if (summary) setText('needsYouText', summary.label);
+  if (summary) {
+    setText('needsYouText', summary.label);
+    $('needsYouBtn').ariaLabel = summary.label;
+    $('needsYouBtn').dataset.n = summary.label.match(/\d+/)?.[0] || '';
+  }
   updateDocumentTitle();
 }
 
@@ -4102,7 +4145,7 @@ function openPlaybooksDialog() {
   const dlg = $('playbooksDialog');
   const body = $('playbooksModalBody');
   if (!dlg || !body) return;
-  patchHtml(body, renderPlaybookCards({ mode: state.uiMode }));
+  patchHtml(body, renderPlaybookCards({ mode: state.uiMode, ids: callableHere().map((a) => a.id) }));
   if (!dlg.open) dlg.showModal();
 }
 
@@ -4112,7 +4155,7 @@ function launchPlaybook(playbookId) {
   $('playbooksDialog')?.close();
   switchView('chat');
   const box = $('msgInput');
-  box.value = pb.prompt;
+  box.value = fitStarter(pb.prompt, callableHere().map((a) => a.id)) || pb.prompt;
   if ($('kindSelect') && pb.kind) $('kindSelect').value = pb.kind;
   if ($('subjectInput')) $('subjectInput').value = pb.subject || '';
   if (state.uiMode === 'full' && (pb.subject || (pb.kind && pb.kind !== 'chat'))) setComposerOptionsOpen(true);
@@ -7942,7 +7985,7 @@ function composerRecipients(body, thread = null, side = null) {
     agents: state.agents, managed: managedAgentStates(), aliases: state.publicConfig.aliases || {},
     defaultHuman: state.publicConfig.defaultHuman || 'human', sender: thread ? state.currentSender : $('senderSelect').value || state.currentSender, teammate: isTeammateSession(),
     channel: ch, channelLabel: channelLabel(ch), reachability: other ? other.reachability : state.reachability, channelRoster: other ? other.roster : activeChannelRoster(ch),
-    channelAutoNotify: Boolean(chMeta?.auto_notify), askFirst,
+    channelAutoNotify: Boolean(chMeta?.auto_notify), askFirst, absentAis: (state.onboarding?.aiSetup || []).filter((ai) => !ai.of && !ai.found),
     runnersPaused: Boolean(snap?.paused), deliveryMode: state.sendLater[side ? side.box.id : thread ? 'thread' : 'room'] ? 'queue' : 'steer',
     draft: thread ? { root: thread.root.seq } : {
       root: (side || state).replyTo, blind: (!side && state.blindCompose) || /^\s*\/(?:blind|compare)\b/i.test(body), planMode: Boolean(state.planModeByChannel[ch]), ownFolder: Boolean(state.channelWorktrees[ch]?.worktree_path),
@@ -7978,7 +8021,14 @@ function updateNotifyBar() {
       ? `<button type="button" class="notify-blind-toggle${state.blindCompose ? ' is-active' : ''}" data-toggle-blind-compose="1" aria-pressed="${state.blindCompose ? 'true' : 'false'}" title="${t('Seal answers until every mentioned AI submits (prevents anchoring)')}">${iconSvg('eyeOff')}<span>${state.blindCompose ? t('Blind ON') : t('Blind mode')}</span></button>`
       : '';
   const blindHint = missingForBlind ? `<span class="notify-blind-hint" role="status">${escHtml(plan.hint)}</span>` : '';
-  const preview = missingForBlind && result.unheard ? '' : renderNotifyBar(result, { uiMode: state.uiMode, owner: !isTeammateSession() });
+  // Your last message reached nobody. The line stays until there is an AI, so you know why it is quiet.
+  const last = draftTrim ? null : (state.messages || []).findLast((m) => m && !m.deleted_at && m.sender !== 'system');
+  const mine = last?.sender === (state.publicConfig.defaultHuman || 'human') && last.channel === composerChannel();
+  const alone = mine && !callableHere().length ? composerRecipients('.') : null;
+  // It named nobody although somebody could have answered: one press calls them for that message.
+  const unnamed = mine && !alone && !isTeammateSession() && !last.meta?.run_id && Date.now() - Date.parse(last.created_at) < 3_600_000 ? composerRecipients(String(last.body || '')) : null;
+  const sent = unnamed?.unheard && unnamed.askable.length && !wakeStatusOf(last.seq) ? unnamed : null;
+  const preview = missingForBlind && result.unheard ? '' : renderNotifyBar(alone || sent || result, { uiMode: state.uiMode, owner: !isTeammateSession(), sentSeq: sent ? last.seq : 0 });
   const targetIds = [...new Set([...result.recipients, ...result.everyoneTargets].map((r) => r.id))];
   const quotaWarnings = isTeammateSession()
     ? []
@@ -8004,10 +8054,14 @@ function updateNotifyBar() {
   bar.classList.toggle('has-problem', missingForBlind || result.problems.length > 0 || hasBlocked || emptyAll || quotaWarnings.length > 0);
 }
 
+/** Whether an AI is already being called for this message. */
+const wakeStatusOf = (seq) => Boolean(state.wakeStatusBySeq?.get?.(Number(seq))) || runnerSnapshot()?.liveRuns?.some?.((r) => Number(r.trigger_seq) === Number(seq));
+
 function setComposerOptionsOpen(open) {
   setHidden('composerOptions', !open);
   $('composerOptionsBtn').setAttribute('aria-expanded', String(open));
   $('composerOptionsBtn').classList.toggle('active-toggle', open);
+  $('composerContext').classList.toggle('is-open', open);
   lsSet('ahub_composer_options', open ? '1' : '0');
 }
 
@@ -8153,8 +8207,8 @@ function updateMentionAutocomplete() {
     }
     if (!r) return '';
     if (r.auth_paused) return t('needs sign-in');
-    if (r.inbox_only) return r.status === 'offline' ? t('offline') : t('inbox');
-    return { listening: t('listening'), push: t('live push'), auto_wake: t('auto-wake') }[r.state] || t('manual');
+    if (r.inbox_only) return r.status === 'offline' ? t('offline') : t('reads later');
+    return { listening: t('ready'), push: t('ready'), auto_wake: t('ready') }[r.state] || t('manual');
   };
   const presenceWords = { online: t('online'), idle: t('idle'), offline: t('offline'), working: t('working'), listening: t('listening') };
   const registeredIds = new Set(state.agents.map((a) => String(a.id).toLowerCase()));
@@ -8164,7 +8218,7 @@ function updateMentionAutocomplete() {
   };
   const autoWakeExtras = reachAgents
     .filter((r) => r?.id && !registeredIds.has(String(r.id).toLowerCase()) && (r.state === 'auto_wake' || r.cli_id))
-    .map((r) => ({ id: r.id, label: r.label && r.label.toLowerCase() !== String(r.id).toLowerCase() ? r.label : '', status: memberHint(r.id) || reachStatusText(r) || t('auto-wake'), fallback: true, blocked: Boolean(memberHint(r.id)), aliases: r.cli_aliases }));
+    .map((r) => ({ id: r.id, label: r.label && r.label.toLowerCase() !== String(r.id).toLowerCase() ? r.label : '', status: memberHint(r.id) || reachStatusText(r) || t('ready'), fallback: true, blocked: Boolean(memberHint(r.id)), aliases: r.cli_aliases }));
   const allPreviewCount = Array.isArray(activeRoster.effective_all)
     ? activeRoster.effective_all.filter((id) => id !== String(state.currentSender || '').toLowerCase() && id !== String(state.publicConfig.defaultHuman || 'human').toLowerCase()).length
     : computeRoomRosterBuckets(state.agents, managedMap, state.publicConfig.defaultHuman, { reachability, channel: activeChannel, channelRoster: activeRoster }).activeInRoomCount;
@@ -8187,7 +8241,7 @@ function updateMentionAutocomplete() {
         metadata: a.metadata, aliases: reach?.cli_aliases, presence: a.status,
         here: Boolean(recent?.get(a.id) >= cutoff || activeRoster.members?.includes(a.id) || managed?.config?.channels?.includes(activeChannel)),
         blocked: Boolean(notInRoom || elsewhere || paused || managed?.config?.enabled === false),
-        waiting, offline, fallback: reach?.state === 'auto_wake',
+        waiting, offline, fallback: reach?.state === 'auto_wake', later: Boolean(reach?.inbox_only),
       };
     }),
     ...autoWakeExtras,
@@ -8246,7 +8300,7 @@ function insertMentionCompletion(agentId) {
   finishComposerCompletion(box, replaced + after, replaced.length, { kitchen: true });
 }
 
-// ---------------- Connect Apps Modal ----------------
+// ---------------- Add AI Modal ----------------
 
 let connectPreviewReq = 0;
 let connectPreviewTimer = null;
@@ -8760,8 +8814,8 @@ function paintAppRows(box, html) {
   const focused = document.activeElement;
   // A row without a button for a moment, such as while the sign-in is checked, gets the focus back with its next one.
   if (focused && focused !== document.body) {
-    const row = box.contains(focused) && focused.closest('[data-ai-row], .connect-foot');
-    rowFocus = { box, row: row && (row.dataset.aiRow ? `[data-ai-row="${row.dataset.aiRow}"]` : '.connect-foot'), text: focused.textContent, label: focused.ariaLabel };
+    const row = box.contains(focused) && focused.closest('[data-ai-row], .connect-foot, .onboarding-footer');
+    rowFocus = { box, row: row && (row.dataset.aiRow ? `[data-ai-row="${row.dataset.aiRow}"]` : `.${row.classList[0]}`), text: focused.textContent, label: focused.ariaLabel };
   }
   box.innerHTML = html;
   sunrise(box, state.onboarding?.aiSetup);
@@ -8774,10 +8828,16 @@ function paintAppRows(box, html) {
 function renderOnboardingWizardUI() {
   const body = $('onboardingBody');
   if (!body) return;
-  const selected = selectedStarterIds();
+  const selected = selectedStarterIds(), hello = () => body.querySelector('.btn-primary[data-ai-hello]'), hadHello = hello();
   paintAppRows(body, renderOnboardingWizard(state.onboarding || {}, { connecting: Boolean(state.onboardingConnecting), connectResult: state.onboardingResult, includeLockGuards: state.onboardingIncludeLockGuards !== false, pickAi: state.onboardingPickAi }));
   syncStarterParticipants(null, selected);
+  setText('onboardingTitle', body.querySelector('.onboarding-step > .ai-pick-title:first-child')?.textContent || t('Your AI Apps'));
+  // The first hello is a better next step than Done, so it takes over when it appears.
+  if ($('onboardingDialog').open && (document.activeElement === document.body || (!hadHello && hello() && document.activeElement?.matches('[data-onboarding-dismiss]')))) focusNextStep();
 }
+
+/** Enter goes on. Without one clear next step it does nothing, and it never closes this by accident. */
+const focusNextStep = () => ($('onboardingBody').querySelector('.btn-primary') || $('onboardingTitle')).focus();
 
 // ---------------- Install and sign in an AI from the list ----------------
 
@@ -8874,6 +8934,7 @@ async function openOnboardingWizard({ refresh = true } = {}) {
   setText('aiSetupLive', '');
   renderOnboardingWizardUI();
   if (!dlg.open) dlg.showModal();
+  focusNextStep();
   watchOnboardingApps();
 }
 
@@ -8948,6 +9009,8 @@ async function handleOnboardingDismiss() {
 
 function bindOnboardingWizardEvents() {
   bindDialog('onboardingDialog', 'closeOnboardingBtn');
+  // However it is closed, it does not come back by itself.
+  on('onboardingDialog', 'close', () => { if (state.onboarding && !state.onboarding.dismissed) handleOnboardingDismiss(); });
   on('onboardingBody', 'toggle', (e) => {
     if (e.target.matches('.onboarding-prompts') && e.target.open && window.innerWidth <= 600 && e.target.querySelector('summary') === document.activeElement) e.target.scrollIntoView({ block: 'start' });
   }, true);
@@ -9788,7 +9851,7 @@ function buildPaletteItems(query) {
       { group: 'Agents', icon: 'list', label: t('Workflows'), meta: '/workflows', keywords: 'templates team planner builder reviewer council', run: () => openWorkflowsDialog() },
     ] : []),
     ...(!isTeammate ? [
-      { group: 'Agents', icon: 'plug', label: t('Connect Apps'), keywords: 'mcp claude codex cursor chatgpt hermes antigravity', run: () => openConnectDialog() },
+      { group: 'Agents', icon: 'plug', label: t('Add AI'), keywords: 'connect apps mcp claude codex cursor chatgpt hermes antigravity', run: () => openConnectDialog() },
       ...(accountApps(state.onboarding?.aiSetup).length ? [{ group: 'Agents', icon: 'plug', label: t('Add another account'), keywords: 'second work private claude codex login profile', run: () => { openConnectDialog(); accountPanel.add(); } }] : []),
       { group: 'Agents', icon: 'plug', label: t('Setup wizard'), keywords: 'onboarding first run connect all', run: () => openOnboardingWizard({ refresh: true }) },
       { group: 'Agents', icon: 'send', label: t('Hand off to another agent…'), meta: '/handoff', keywords: 'switch model transfer thread', run: () => openHandoffDialog() },
@@ -9852,9 +9915,19 @@ function buildPaletteItems(query) {
   return rankPaletteItems(rawItems, query);
 }
 
+function searchMessagesFor(text) {
+  switchView('chat');
+  if ($('searchShell').classList.contains('is-folded') && $('mobileSearchToggle').getAttribute('aria-expanded') !== 'true') $('mobileSearchToggle').click();
+  $('searchBox').value = text;
+  $('searchBox').dispatchEvent(new Event('input', { bubbles: true }));
+  $('searchBox').focus();
+}
+
 function renderPalette({ scrollSelected = false } = {}) {
-  const query = $('paletteInput').value;
+  const query = $('paletteInput').value, sought = query.trim();
   const items = buildPaletteItems(query);
+  // No command is called that, so it is probably something somebody said.
+  if (sought && !items.length) items.push({ group: 'Tools', icon: 'search', label: t('Search messages for “{query}”', { query: sought }), matchIndices: [], run: () => searchMessagesFor(sought) });
   const ordered = [];
   const sections = [];
   if (!query.trim()) {
@@ -9870,8 +9943,7 @@ function renderPalette({ scrollSelected = false } = {}) {
   state.paletteItems = ordered;
   state.paletteIdx = Math.min(state.paletteIdx, Math.max(0, ordered.length - 1));
   looks.tryOn(ordered[state.paletteIdx]?.preview || null);
-  $('paletteList').innerHTML = ordered.length
-    ? sections.map(({ group, entries }) => `<div class="palette-group" role="group" aria-label="${escHtml(PALETTE_GROUP_NAMES[group] || group)}">
+  $('paletteList').innerHTML = sections.map(({ group, entries }) => `<div class="palette-group" role="group" aria-label="${escHtml(PALETTE_GROUP_NAMES[group] || group)}">
         <div class="palette-group-label">${escHtml(PALETTE_GROUP_NAMES[group] || group)}</div>
         ${entries.map(({ it, idx }) => `<button type="button" class="palette-item ${idx === state.paletteIdx ? 'selected' : ''}" data-palette-idx="${idx}" role="option" aria-selected="${idx === state.paletteIdx}">
           <span class="palette-item-left">
@@ -9883,8 +9955,7 @@ function renderPalette({ scrollSelected = false } = {}) {
             ${it.shortcut ? `<kbd class="palette-kbd">${escHtml(it.shortcut)}</kbd>` : ''}
           </span>
         </button>`).join('')}
-      </div>`).join('')
-    : `<div class="palette-empty"><span class="mono-meta">${t('No matching commands for "{query}"', { query: escHtml(query.trim()) })}</span></div>`;
+      </div>`).join('');
   if (scrollSelected) $('paletteList').querySelector('.palette-item.selected')?.scrollIntoView?.({ block: 'nearest' });
 }
 
@@ -10264,9 +10335,9 @@ function bindSettingsDialog() {
     if (safetyForm) {
       e.preventDefault();
       await withToast(async () => {
-        const res = await patchJson('/api/settings', { defaultApprovalMode: safetyForm.querySelector('[name="defaultApprovalMode"]')?.value || 'ask', maxHops: Number(safetyForm.querySelector('[name="maxHops"]')?.value || 4) });
+        const res = await patchJson('/api/settings', { defaultApprovalMode: safetyForm.querySelector('[name="defaultApprovalMode"]')?.value ?? 'ask', maxHops: Number(safetyForm.querySelector('[name="maxHops"]')?.value || 4) });
         if (state.settingsData) Object.assign(state.settingsData, { settings: res.settings, effective: res.effective });
-        state.publicConfig.defaultApprovalMode = res.settings.defaultApprovalMode;
+        state.publicConfig.defaultApprovalMode = res.settings.defaultApprovalMode || 'ask';
         settingsCardSaved('[data-settings-safety-form]');
         renderSettingsModal();
         showToast(t('Saved'), 'success');
@@ -10474,6 +10545,7 @@ function sharedMsgCardHandlers({ getChannel = composerChannel, getRootSeq = () =
     '[data-followup-now]': (b) => withBtnBusy(b, null, () => withToast(() => updateQueuedTurn(b.dataset.followupAgent, b.dataset.followupNow, { mode: 'steer' }))),
     '[data-followup-remove]': (b) => withBtnBusy(b, null, () => withToast(() => removeQueuedTurn(b.dataset.followupAgent, b.dataset.followupRemove))),
     '[data-wake-agent]': (b) => wakeAgentNow(b.dataset.wakeAgent, { channel: b.dataset.wakeChannel || getChannel(), seq: Number(b.dataset.wakeSeq || 0), triggerBtn: b }),
+    '[data-failed-retry]': (b) => withBtnBusy(b, () => withToast(() => retryFailedRun(b.dataset.failedRetry))),
     '[data-copy-code]': (b) => copyToClipboard(b.closest('.code-block-wrap')?.querySelector('pre code')?.textContent || '', t('Code block copied')),
     '[data-copy-msg]': (b) => copyMsg(Number(b.dataset.copyMsg)),
     // Someone who unfolds code at the end of the chat wants to read on from there, not from the new end.
@@ -10705,6 +10777,10 @@ function bindEvents() {
   on('newChKind', 'change', () => setHidden('newChParent', $('newChKind')?.value !== 'temp'));
   onClick('newChannelBtn', () => $('newChannelForm').classList.contains('hidden') ? openNewChannelForm() : setHidden('newChannelForm', true));
   onClick('cancelChBtn', () => setHidden('newChannelForm', true));
+  for (const id of ['newChName', 'newChTopic']) on(id, 'keydown', (e) => {
+    if (e.key === 'Escape') { e.stopPropagation(); setHidden('newChannelForm', true); $('newChannelBtn').focus(); }
+    if (e.key === 'Enter' && !e.isComposing) { e.preventDefault(); $('saveChBtn').click(); }
+  });
   onClick('saveChBtn', async () => {
     const name = $('newChName').value.trim();
     if (!name) return;
@@ -10807,6 +10883,8 @@ function bindEvents() {
       return;
     }
     if (e.target.closest('[data-open-ai-apps]')) return openOnboardingWizard();
+    if (e.target.closest('[data-add-ai]')) return openConnectDialog();
+    if (e.target.closest('[data-choose-folder]')) return openWorkspaceDialog('edit', { folder: true });
     const visualBtn = e.target.closest('[data-expand-visual-seq]');
     if (visualBtn) return openVisualReplyModal(Number(visualBtn.dataset.expandVisualSeq), visualBtn.dataset.visualTitle || '', visualBtn.dataset.visualKind || '');
     const shotBtn = e.target.closest('[data-view-screenshot]');
@@ -10860,6 +10938,7 @@ function bindEvents() {
       '[data-mission-action]': (b) => {
         const act = b.dataset.missionAction;
         if (act === 'connect') openConnectDialog();
+        else if (act === 'folder') openWorkspaceDialog('edit', { folder: true });
         else if (act === 'agents') openAgentsModal();
         else if (act === 'past') threadLibrary.show('apps');
         else if (act === 'toggle-ui-mode') applyWorkspaceMode(state.uiMode === 'simple' ? 'full' : 'simple');
@@ -11449,6 +11528,7 @@ function bindEvents() {
     '[data-resume-agents]': () => withToast(async () => { await togglePauseRunners(false); showToast(t('Agents resumed'), 'success'); await loadChannelMembers(); refresh(); $(boxId)?.focus(); }),
     '[data-add-agent]': async (b) => { await setChannelMember(b.dataset.addAgent, 'add', b.dataset.addChannel || composerChannel(), { triggerBtn: b }); refresh(); $(boxId)?.focus(); },
     '[data-open-room-roster]': (b) => openRoomRoster({ expandAdd: b.dataset.openRoomRoster === 'add' }),
+    '[data-wake-agent]': async (b) => { await wakeAgentNow(b.dataset.wakeAgent, { channel: composerChannel(), seq: Number(b.dataset.wakeSeq || 0), triggerBtn: b, silentToast: true }); refresh(); },
     '[data-toggle-later]': () => {
       const at = { msgInput: 'room', threadReplyInput: 'thread' }[boxId] || boxId;
       state.sendLater[at] = !state.sendLater[at];
@@ -11931,7 +12011,7 @@ function bindEvents() {
     await Promise.all([loadOverview(), loadMessages()]);
   }));
 
-  // Connect Apps Dialog
+  // Add AI Dialog
   onClick('connectAppsBtn', openConnectDialog);
   onClick('closeConnectBtn', () => $('connectDialog').close());
   on('connectDialog', 'close', () => { clearMintedToken(); clearTimeout(connectPreviewTimer); });
