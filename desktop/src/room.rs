@@ -1166,6 +1166,7 @@ fn launch_and_wait_for_health(
 }
 
 /// True for a version from before this app. Anything that is not plain numbers counts as current.
+/// The numbers started again at 0.5.1, which came after 5.1.0. So while this app is a 0, every room from 1 on is older.
 fn is_older_version(version: &str) -> bool {
     let numbers = |text: &str| {
         text.split('.')
@@ -1173,7 +1174,7 @@ fn is_older_version(version: &str) -> bool {
             .collect::<Option<Vec<_>>>()
     };
     match (numbers(version), numbers(env!("CARGO_PKG_VERSION"))) {
-        (Some(room), Some(app)) => room < app,
+        (Some(room), Some(app)) => room < app || (app[0] == 0 && room[0] > 0),
         _ => false,
     }
 }
@@ -1283,6 +1284,47 @@ fn stop_verified_local_hub(settings: &Settings, runtime_paths: &RuntimePaths) {
             probe_health_with_timeout(settings.port, None, Duration::from_millis(200)),
             Err(ProbeError::NotRunning)
         ) {
+            break;
+        }
+        std::thread::sleep(Duration::from_millis(100));
+    }
+}
+
+/// An update from inside the app starts the new AppImage while the window from before is still open. The new one would
+/// only bring that window to the front, and its room has ended. The update leaves the path of the file in UTZ_TARGET, so
+/// here the window from before is closed first.
+#[cfg(target_os = "linux")]
+pub fn close_window_from_before_update() {
+    let target = env::var_os("UTZ_TARGET");
+    if let Some(image) = env::var_os("APPIMAGE").filter(|image| target.as_ref() == Some(image)) {
+        close_other_windows(&image);
+    }
+}
+
+#[cfg(target_os = "linux")]
+fn close_other_windows(image: &std::ffi::OsStr) {
+    use std::os::unix::ffi::OsStrExt;
+    let mark = [b"APPIMAGE=".as_slice(), image.as_bytes()].concat();
+    let is_ours = |pid: u32| {
+        let process = PathBuf::from(format!("/proc/{pid}"));
+        fs::read_link(process.join("exe")).is_ok_and(|exe| {
+            exe.file_name()
+                .is_some_and(|name| name.as_bytes().starts_with(b"agent-hub-desktop"))
+        }) && fs::read(process.join("environ"))
+            .is_ok_and(|vars| vars.split(|byte| *byte == 0).any(|var| var == mark))
+    };
+    let old: Vec<u32> = fs::read_dir("/proc")
+        .into_iter()
+        .flatten()
+        .flatten()
+        .filter_map(|entry| entry.file_name().to_str()?.parse().ok())
+        .filter(|pid| *pid != std::process::id() && is_ours(*pid))
+        .collect();
+    for pid in &old {
+        terminate_process(*pid);
+    }
+    for _ in 0..50 {
+        if !old.iter().any(|pid| is_ours(*pid)) {
             break;
         }
         std::thread::sleep(Duration::from_millis(100));
@@ -2554,13 +2596,42 @@ mod tests {
         for (version, older) in [
             ("4.4.0", true),
             ("4.10.2", true),
+            ("5.1.0", true),
+            ("0.5.0", true),
             (env!("CARGO_PKG_VERSION"), false),
-            ("999.0.0", false),
+            ("0.999.0", false),
             ("4.4.0-beta.1", false),
             ("", false),
         ] {
             assert_eq!(is_older_version(version), older, "{version}");
         }
+    }
+
+    #[test]
+    #[cfg(target_os = "linux")]
+    fn an_appimage_update_closes_the_window_from_before() {
+        let dir = tempfile::tempdir().unwrap();
+        let program = dir.path().join("agent-hub-desktop");
+        let copied = Command::new("cp").arg("/bin/sleep").arg(&program).status();
+        assert!(copied.unwrap().success());
+        let open = |image: &str| {
+            Command::new(&program)
+                .arg("60")
+                .env("APPIMAGE", image)
+                .spawn()
+                .unwrap()
+        };
+        let mut before = open("/apps/Utazora.AppImage");
+        let mut other = open("/apps/Other.AppImage");
+        close_other_windows(std::ffi::OsStr::new("/apps/Utazora.AppImage"));
+        let closed = before.try_wait().unwrap().is_some();
+        let kept = other.try_wait().unwrap().is_none();
+        for window in [&mut before, &mut other] {
+            let _ = window.kill();
+            let _ = window.wait();
+        }
+        assert!(closed, "the window from before the update is closed");
+        assert!(kept, "another app stays");
     }
 
     #[test]

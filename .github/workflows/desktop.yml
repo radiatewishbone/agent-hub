@@ -4,6 +4,7 @@ on:
   push:
     tags:
       - 'v*'
+      - '!v5.*' # v5.1.1 only brings copies from before 0.5.1 here. It holds the files of 0.5.1.
 permissions:
   contents: read
 jobs:
@@ -49,6 +50,16 @@ jobs:
       - run: node scripts/stage-desktop-runtime.mjs
       - run: npx --yes @tauri-apps/cli@2.13.0 build --bundles ${{ matrix.bundles }} ${{ matrix.target }}
         working-directory: desktop
+      - if: runner.os == 'Linux'
+        name: Let apt take 0.5.1 for newer than 5.1.0
+        # The numbers started again. Debian has the "1:" in front of the version for that, and it has to stay from now on.
+        run: |
+          deb=$(ls desktop/target/release/bundle/deb/*.deb)
+          dpkg-deb -R "$deb" unpacked
+          sed -i 's/^Version: /Version: 1:/' unpacked/DEBIAN/control
+          dpkg-deb --root-owner-group -Zgzip -b unpacked "$deb"
+          dpkg --compare-versions "$(dpkg-deb -f "$deb" Version)" gt 5.1.0
+          rm -r unpacked
       - if: runner.os != 'Windows'
         name: Start the Node.js and a terminal inside the finished packages
         shell: bash
@@ -130,14 +141,7 @@ jobs:
           mkdir -p release-files
           find dist-artifacts -type f \( -name '*.exe' -o -name '*.msi' -o -name '*.dmg' -o -name '*.deb' -o -name '*.AppImage' \) -exec cp -v {} release-files/ \;
           find dist-artifacts -type f -name 'SHA256SUMS.txt' -exec cat {} + | sort -u > release-files/SHA256SUMS.txt
-          # Installed copies of Agent Hub (4.4.0 and older) update by the old file name, so ship it as well.
-          cd release-files
-          for file in Utazora_*-setup.exe Utazora_*.dmg Utazora_*.AppImage; do
-            cp "$file" "Agent.Hub_${file#Utazora_}"
-            sha256sum "Agent.Hub_${file#Utazora_}" >> SHA256SUMS.txt
-          done
-          sha256sum --check SHA256SUMS.txt
-          cd ..
+          (cd release-files && sha256sum --check SHA256SUMS.txt)
           ls -lh release-files
           cat release-files/SHA256SUMS.txt
       - name: Write the winget files for this release
@@ -158,5 +162,5 @@ jobs:
           if gh release view "$TAG" >/dev/null 2>&1; then
             gh release upload "$TAG" release-files/* --clobber
           else
-            gh release create "$TAG" release-files/* --title "Utazora $TAG" --generate-notes || gh release upload "$TAG" release-files/* --clobber
+            gh release create "$TAG" release-files/* --title "Utazora ${TAG#v}" --generate-notes --latest=false || gh release upload "$TAG" release-files/* --clobber
           fi
