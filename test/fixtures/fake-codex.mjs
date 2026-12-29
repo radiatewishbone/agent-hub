@@ -5,13 +5,29 @@
 //      live `turn/diff/updated`, `turn/interrupt`, and session resume.
 //   3. `codex exec --json [resume <id>] -` -> legacy per-turn JSONL mode.
 // Prompt triggers in app-server mode:
-//   SLOW                  -> streams delta and waits 700 ms (or cancels on turn/interrupt)
+//   SLOW                  -> streams delta and waits 700 ms, and on while the file FAKE_HOLD_FILE exists (or cancels on turn/interrupt)
 //   NEED_APPROVAL: <cmd>  -> sends item/commandExecution/requestApproval
 //   EDIT_FILE: <path>     -> sends item/fileChange/requestApproval + turn/diff/updated
+// FAKE_LOST_SESSION=<id> makes `thread/resume` fail for that thread.
+// It answers `turn/steer` as a server that does not know the method. With FAKE_CODEX_STEER set it takes the message,
+// reads it before the turn ends, and says so with a userMessage item (`no-echo`: without one, as before clientId).
+// While the file FAKE_SIGNED_OUT_FILE names `codex`, it behaves as Codex 0.177.4 does after its login
+// was revoked: `login status` still says it is logged in, `account/read` and every turn say it is not.
+// FAKE_LIMITS_FILE is JSON, read again each time: { codex: { <CODEX_HOME folder or 'default'>: { read: the answer to
+//   account/rateLimits/read, updated: the params of account/rateLimits/updated, refuse: true (the turn ends at the limit) } } }
 import crypto from 'node:crypto';
+import fs from 'node:fs';
+import path from 'node:path';
 import readline from 'node:readline';
 
 const argv = process.argv.slice(2);
+const account = process.env.CODEX_HOME ? path.basename(process.env.CODEX_HOME) : 'default';
+const limits = () => {
+  try { return JSON.parse(fs.readFileSync(process.env.FAKE_LIMITS_FILE, 'utf8')).codex?.[account] || {}; } catch { return {}; }
+};
+const signedOut = () => {
+  try { return fs.readFileSync(process.env.FAKE_SIGNED_OUT_FILE, 'utf8').includes('codex'); } catch { return false; }
+};
 
 if (argv[0] === 'login' && argv[1] === 'status') {
   process.stdout.write(process.env.FAKE_CODEX_LOGIN === 'api-key' ? 'Logged in using an API key\n' : 'Logged in using ChatGPT\n');
@@ -68,6 +84,17 @@ if (argv[0] === 'app-server') {
 
     if (msg.method === 'initialized') return;
 
+    if (msg.method === 'account/read') {
+      out({ id: msg.id, result: { account: signedOut() ? null : { type: 'chatgpt', email: null, planType: 'plus' }, requiresOpenaiAuth: true } });
+      return;
+    }
+
+    if (msg.method === 'account/rateLimits/read') {
+      const { read } = limits();
+      out(read ? { id: msg.id, result: read } : { id: msg.id, error: { code: -32600, message: 'usage is unavailable for this account' } });
+      return;
+    }
+
     if (msg.method === 'thread/start') {
       threadId = crypto.randomUUID();
       resumed = false;
@@ -86,6 +113,11 @@ if (argv[0] === 'app-server') {
           thread: { id: threadId, cliVersion: '0.172.0', createdAt: Math.floor(Date.now() / 1000), cwd: process.cwd(), ephemeral: false, modelProvider: 'openai' },
         },
       });
+      return;
+    }
+
+    if (msg.method === 'thread/resume' && process.env.FAKE_LOST_SESSION === msg.params?.threadId) {
+      out({ id: msg.id, error: { code: -32600, message: `no rollout found for thread id ${msg.params.threadId}` } });
       return;
     }
 
@@ -118,22 +150,54 @@ if (argv[0] === 'app-server') {
       return;
     }
 
+    if (msg.method === 'turn/steer') {
+      const { clientUserMessageId, expectedTurnId, input } = msg.params || {};
+      const refuse = (message) => out({ id: msg.id, error: { code: -32600, message } });
+      if (!process.env.FAKE_CODEX_STEER) return refuse('Invalid request: unknown variant `turn/steer`, expected one of `initialize`, `thread/start`, `turn/start`');
+      if (!activeTurn) return refuse('no active turn to steer');
+      if (activeTurn.id !== expectedTurnId) return refuse(`expected active turn id \`${expectedTurnId}\` but found \`${activeTurn.id}\``);
+      activeTurn.steers.push({ id: clientUserMessageId, text: (input || []).map((x) => x.text || '').join('\n') });
+      out({ id: msg.id, result: { turnId: activeTurn.id } });
+      return;
+    }
+
     if (msg.method === 'turn/start') {
       const turnId = `turn_${++turnCounter}`;
       const startedAt = Date.now();
       const inputText = (msg.params?.input || []).map((x) => x.text || '').join('\n');
       const turnNum = turnCounter;
+      if (process.env.FAKE_CODEX_PROMPTS_FILE) fs.appendFileSync(process.env.FAKE_CODEX_PROMPTS_FILE, `${JSON.stringify({ text: inputText, threadId, resumed, cwd: msg.params?.cwd })}\n`);
       const effectiveResumed = resumed || turnNum > 1;
       const effectiveInstructions = turnNum === 1 ? hasInstructions : false;
       out({ id: msg.id, result: { turn: { id: turnId, items: [], status: 'inProgress' } } });
       out({ method: 'turn/started', params: { threadId, turn: { id: turnId, items: [], status: 'inProgress' } } });
+      if (signedOut()) {
+        const message = 'Your access token could not be refreshed because your refresh token was revoked. Please log out and sign in again.';
+        out({ method: 'turn/completed', params: { threadId, turn: { id: turnId, items: [], status: 'failed', error: { message, codexErrorInfo: 'unauthorized' } } } });
+        return;
+      }
 
-      const turnState = { id: turnId, interrupted: false, timer: null, finish: null };
+      const { updated, refuse } = limits();
+      if (updated) out({ method: 'account/rateLimits/updated', params: updated });
+      if (refuse) {
+        out({ method: 'turn/completed', params: { threadId, turn: { id: turnId, items: [], status: 'failed', error: { message: "You've hit your usage limit. Try again later.", codexErrorInfo: 'usageLimitExceeded', additionalDetails: null } } } });
+        return;
+      }
+
+      const turnState = { id: turnId, interrupted: false, timer: null, finish: null, steers: [] };
       activeTurn = turnState;
 
       const finish = (status = 'completed', replyText = '') => {
         if (activeTurn !== turnState) return;
         activeTurn = null;
+        if (status === 'completed' && turnState.steers.length) {
+          for (const steer of process.env.FAKE_CODEX_STEER === 'no-echo' ? [] : turnState.steers) {
+            const item = { id: `user_${steer.id}`, type: 'userMessage', clientId: steer.id, content: [{ type: 'text', text: steer.text }] };
+            out({ method: 'item/started', params: { threadId, turnId, item } });
+            out({ method: 'item/completed', params: { threadId, turnId, item } });
+          }
+          replyText += ` heard=${turnState.steers.map((s) => s.text.split('\n').at(-1).replace(/@/g, '')).join(' | ')}`;
+        }
         if (replyText) {
           out({ method: 'item/agentMessage/delta', params: { threadId, turnId, itemId: `msg_${turnId}`, delta: replyText } });
           out({ method: 'item/completed', params: { threadId, turnId, completedAtMs: Date.now(), item: { id: `msg_${turnId}`, type: 'agentMessage', text: replyText } } });
@@ -215,10 +279,12 @@ if (argv[0] === 'app-server') {
 
       if (inputText.includes('SLOW')) {
         out({ method: 'item/agentMessage/delta', params: { threadId, turnId, itemId: `msg_${turnId}`, delta: 'working... ' } });
-        turnState.timer = setTimeout(() => {
+        const end = () => {
+          if (fs.existsSync(process.env.FAKE_HOLD_FILE || '')) { turnState.timer = setTimeout(end, 15); return; }
           const text = `codex-app-server resumed=${effectiveResumed} instructions=${effectiveInstructions} me=${me} off=${off.join(',') || '-'} hub=${hub} window=${startedAt}-${Date.now()}`;
           finish('completed', text);
-        }, 700);
+        };
+        turnState.timer = setTimeout(end, 700);
         return;
       }
 

@@ -1,7 +1,7 @@
 // Browser-module logic run under Node: the "Will notify" preview and the recent-folders picker.
 import assert from 'node:assert/strict';
 import test from 'node:test';
-import { blindDraftPlan, renderNotifyBar, resolveRecipients } from '../src/public/assets/recipients.js';
+import { blindDraftPlan, renderHearSwitch, renderNotifyBar, resolveRecipients } from '../src/public/assets/recipients.js';
 import { ONBOARDING_STARTERS, starterDraft, starterParticipants } from '../src/public/assets/starters.js';
 import { renderMarkdown } from '../src/public/assets/markdown.js';
 import { CLI_TOOL_SPECS } from '../src/runners/cli-tools.mjs';
@@ -45,11 +45,14 @@ import {
   renderCompareGrid,
   renderConnectAppGrid,
   renderConnectDetails,
+  renderFoundApps,
   renderFindingsList,
   renderInlineRelayCards,
   renderMessageFeed,
   renderMessageHtml,
   renderMessageWakeStrip,
+  renderCallRings,
+  calledAgents,
   renderMissionCard,
   renderNeedsYouDrawer,
   renderOnboardingWizard,
@@ -156,9 +159,10 @@ import {
   saveWorkspaceMode,
   scopeChannelKey,
   toggleMutedChannel,
+  starAsk,
 } from '../src/public/assets/ux.js';
 import { channelContext, contextReading } from '../src/public/assets/context-usage.js';
-import { renderDetectedClients, renderKitchenBar, renderKitchenInspector, renderRunDiff, renderRunOutput, renderSetupDetectedBar, resolveActiveChef } from '../src/public/assets/kitchen.js';
+import { renderKitchenBar, renderKitchenInspector, renderRunDiff, renderRunOutput, resolveActiveChef } from '../src/public/assets/kitchen.js';
 import { buildBoardModel, renderBoardView, renderDiskAlert, renderJobsPanel, renderUsagePanel } from '../src/public/assets/board.js';
 import { formatDesktopNotification, shouldNotifyDesktop } from '../src/public/assets/notifications.js';
 import {
@@ -192,7 +196,7 @@ test('Git changes keeps file boundaries, treats patches as text and labels workt
   assert.deepEqual(parts.map(part => part.file), ['file one.txt', 'second']);
   assert.match(parts[0].patch, /pretend/);
   const diff = renderUnifiedDiffLines(parts[0].patch);
-  assert.ok(diff.includes('+&lt;script&gt; &amp; &lt;SCRIPT&gt;'));
+  assert.ok(diff.includes('<span class="diff-sign">+</span>&lt;script&gt; &amp; &lt;SCRIPT&gt;'));
   assert.doesNotMatch(diff, /<script\b/i);
   assert.deepEqual(changeFiles(''), []);
   const button = checkoutButton({ id: 'demo', branch: '<test>', agent: 'codex', dirty_count: 2, ahead: 1 }, true);
@@ -413,7 +417,7 @@ test('preview, Markdown and runner selection agree on the full recipient', () =>
   const result = resolveRecipients(text, { agents, sender: 'human', channel: 'general' });
   assert.deepEqual(result.recipients.map((r) => r.id), ['atlas-qa']);
   assert.deepEqual(result.problems.map((p) => p.token), ['@atlas-qa-new']);
-  const tags = (s) => [...renderMarkdown(s, agents.map((a) => a.id)).matchAll(/<span class="mention-tag">([^<]+)<\/span>/g)].map((m) => m[1]);
+  const tags = (s) => [...renderMarkdown(s, agents.map((a) => a.id)).matchAll(/<span class="mention-tag hue-\w+">([^<]+)<\/span>/g)].map((m) => m[1]);
   assert.deepEqual(tags(text), ['@atlas-qa']);
   assert.deepEqual(tags('**@atlas-qa** @atlas#42, @review#atlas-qa'), ['@atlas-qa', '@atlas', '@review#atlas-qa']);
   const managedAgents = [inst('atlas', 'ops'), inst('atlas-qa', 'review')];
@@ -940,8 +944,8 @@ test('an agent that waits for approval is not shown as working, on Radar or in i
   assert.doesNotMatch(details, />awaiting_approval<|Thinking…/);
   assert.match(details, /<summary>2 more MCP servers on this computer, not loaded<\/summary>/);
   const mcp = (state, config = {}) => renderKitchenInspector({ agent: builder, managed: { config: { id: 'builder', provider: 'claude', enabled: true, ...config }, state: { status: 'idle', mcp: { loads: ['agent-hub (this hub)'], ...state } } } });
-  assert.doesNotMatch(mcp({ off: ['agent-hub (user; Agent Hub entry)'], suppressed_count: 0 }), /not loaded|data-enable-user-mcp/, 'the entry that Agent Hub replaces is not a missing server');
-  assert.match(mcp({ off: ['agent-hub (user; Agent Hub entry)', 'figma (user)'], suppressed_count: 1 }), /1 more MCP server on this computer, not loaded[^]*data-enable-user-mcp/);
+  assert.doesNotMatch(mcp({ off: ['agent-hub (user; Utazora entry)'], suppressed_count: 0 }), /not loaded|data-enable-user-mcp/, 'the entry that Utazora replaces is not a missing server');
+  assert.match(mcp({ off: ['agent-hub (user; Utazora entry)', 'figma (user)'], suppressed_count: 1 }), /1 more MCP server on this computer, not loaded[^]*data-enable-user-mcp/);
 });
 
 test('Board, Radar and the details give an agent the same status, and people are not called Idle', async () => {
@@ -1055,21 +1059,6 @@ test('desktop notifications stay opt-in, fire only when hidden/unfocused, and ne
   const note = formatDesktopNotification('owner_mention', { seq: 1216, channel: 'general', sender: 'astra', body: 'SECRET_BODY' });
   assert.match(note.body, /@astra mentioned you in #general \(#1216\)/);
   assert.ok(!note.body.includes('SECRET_BODY'), 'OS notification never echoes message body text');
-});
-
-test('detected desktop clients strip handles unavailable, empty, and clickable client lists safely', () => {
-  assert.equal(renderDetectedClients({ available: false, clients: [] }), '');
-  assert.match(renderDetectedClients({ available: true, checked_at: '2026-11-28T03:32:00Z', clients: [] }), /found no supported AI clients/);
-  const html = renderDetectedClients({
-    available: true,
-    checked_at: '2026-11-28T03:32:00Z',
-    clients: ['Claude Code CLI', 'Codex desktop', 'Antigravity', 'Cursor', 'Oh My Pi <CLI>'],
-  });
-  assert.match(html, /data-detected-tab="claude"[^>]*>Claude Code CLI</);
-  assert.match(html, /data-detected-tab="codex"[^>]*>Codex desktop</);
-  assert.match(html, /data-detected-tab="antigravity"[^>]*>Antigravity</);
-  assert.match(html, /data-detected-tab="cursor"[^>]*>Cursor</);
-  assert.match(html, /data-detected-tab="cli"[^>]*>Oh My Pi &lt;CLI&gt;</);
 });
 
 test('Kitchen Inspector renders per-run diff toggle and escapes diff lines safely', () => {
@@ -1377,7 +1366,8 @@ test('Phase 5C: Mobile bottom nav, PWA companion markup, and strict CSP complian
   const sw = fs.readFileSync(path.join(root, 'src/public/sw.js'), 'utf8');
 
   assert.match(html, /id="mobileBottomNav"/);
-  assert.match(html, /id="installPwaBtn"/);
+  assert.doesNotMatch(renderConnectionsSettingsTab({}), /data-install-app/);
+  assert.match(renderConnectionsSettingsTab({ canInstallApp: true }), /data-install-app="1"/, 'offered once the browser can do it');
   assert.match(html, /id="updateAvailableBtn"/);
   assert.match(html, /rel="manifest" href="\/manifest\.webmanifest"/);
   assert.doesNotMatch(html, /\sstyle=/i, 'index.html must contain zero inline style attributes');
@@ -1404,10 +1394,10 @@ test('draft storage preserves blind mode across reloads without changing ordinar
 });
 
 test('Phase 6B: Human daily-driver UX helpers (window title, drafts, auto-rows, ArrowUp edit, @mentions, #seq jump)', () => {
-  assert.equal(formatWindowTitle({ hubName: 'Agent Hub', approvals: 0, unread: 0 }), 'Agent Hub');
-  assert.equal(formatWindowTitle({ hubName: 'Agent Hub', approvals: 0, unread: 5 }), '(5) Agent Hub');
-  assert.equal(formatWindowTitle({ hubName: 'Agent Hub', approvals: 2, unread: 0 }), '(!2) Agent Hub');
-  assert.equal(formatWindowTitle({ hubName: 'Agent Hub', approvals: 2, unread: 5 }), '(!2 · 5) Agent Hub');
+  assert.equal(formatWindowTitle({ hubName: 'Utazora', approvals: 0, unread: 0 }), 'Utazora');
+  assert.equal(formatWindowTitle({ hubName: 'Utazora', approvals: 0, unread: 5 }), '(5) Utazora');
+  assert.equal(formatWindowTitle({ hubName: 'Utazora', approvals: 2, unread: 0 }), '(!2) Utazora');
+  assert.equal(formatWindowTitle({ hubName: 'Utazora', approvals: 2, unread: 5 }), '(!2 · 5) Utazora');
 
   const backing = new Map();
   const storage = {
@@ -1595,18 +1585,18 @@ test('Phase 6C: Unread "New messages" divider and per-channel Mute work cleanly 
   assert.ok(idx101 < idxDivider && idxDivider < idx102, 'divider renders immediately before first unread message');
 });
 
-test('Phase 7 brand parity & stylesheet integrity: unified mark, Obsidian Dark theme-color, and zero undefined CSS vars', async () => {
+test('Phase 7 brand parity & stylesheet integrity: unified mark, ink theme-color, and zero undefined CSS vars', async () => {
   const fs = await import('node:fs');
   const path = await import('node:path');
   const root = path.resolve(import.meta.dirname, '..');
 
   const html = fs.readFileSync(path.join(root, 'src/public/index.html'), 'utf8');
-  assert.match(html, /meta name="theme-color" content="#0d0e11"/, 'theme-color matches Obsidian Dark canvas');
-  assert.match(html, /class="brand-mark-svg" src="\/favicon\.svg"/, 'sidebar uses unified Bridge H brand mark');
+  assert.match(html, /meta name="theme-color" content="#0d0c10"/, 'theme-color matches the dark canvas');
+  assert.match(html, /class="brand-mark-svg" src="\/favicon\.svg"/, 'the sidebar uses the one brand mark');
 
   const manifest = JSON.parse(fs.readFileSync(path.join(root, 'src/public/manifest.webmanifest'), 'utf8'));
-  assert.equal(manifest.background_color, '#0d0e11');
-  assert.equal(manifest.theme_color, '#0d0e11');
+  assert.equal(manifest.background_color, '#0d0c10');
+  assert.equal(manifest.theme_color, '#0d0c10');
 
   for (const rel of ['src/public/assets/app.css', 'desktop/welcome/startup.css', 'mobile/welcome/welcome.css', 'docs/site.css']) {
     const css = fs.readFileSync(path.join(root, rel), 'utf8');
@@ -1859,7 +1849,7 @@ test('UI renders per-channel and Hub-wide external participant removal & restore
   assert.doesNotMatch(rosterActive, /\sstyle=/i);
   const menuActive = renderRosterMenu({ agent: activeExt }, { roomLabel: 'general' });
   assert.match(menuActive, /data-kick-agent="v2astra"[^>]*>Remove from #general</);
-  assert.match(menuActive, /data-remove-agent="v2astra"[^>]*>Remove from Agent Hub</);
+  assert.match(menuActive, /data-remove-agent="v2astra"[^>]*>Remove from Utazora</);
   const wakeable = { agent: activeExt, reach: { id: 'v2astra', state: 'auto_wake', cli_id: 'codex' } };
   assert.match(renderRosterMenu(wakeable), /data-wake-agent="v2astra"/);
   assert.doesNotMatch(renderRosterMenu({ ...wakeable, reason: 'kicked' }), /data-wake-agent/, 'nobody outside the room can be woken into it');
@@ -1873,7 +1863,7 @@ test('UI renders per-channel and Hub-wide external participant removal & restore
   assert.ok(inspectorActive.includes('data-channel="general"'));
   assert.ok(inspectorActive.includes('Remove from #general'));
   assert.ok(inspectorActive.includes('data-remove-agent="v2astra"'));
-  assert.ok(inspectorActive.includes('Remove from Agent Hub'));
+  assert.ok(inspectorActive.includes('Remove from Utazora'));
   assert.doesNotMatch(inspectorActive, /\sstyle=/i);
 
   // An agent kept out of a room says so in the roster, is hidden from #general's stage, and can be added back in the inspector and the Safety tab
@@ -1978,16 +1968,18 @@ test('v2.5.0 Everyday Starters, Mission Card mode toggle, and renderPlaybookCard
   assert.doesNotMatch(fullCards, /\son[a-z]+=/i);
 
   const missionSimple = renderMissionCard({ runnersEnabled: true, playbooksOpen: false, uiMode: 'simple' });
-  assert.match(missionSimple, /Welcome to your AI room/);
-  assert.match(missionSimple, /Simple view/);
-  assert.match(missionSimple, /Switch to Full developer tools/);
+  assert.match(missionSimple, /You call\. They answer\./);
+  assert.match(missionSimple, /Connect your AIs/, 'with nobody to call, the one big button connects an AI');
+  assert.match(missionSimple, /Show developer tools/);
   assert.match(missionSimple, /data-mission-action="toggle-ui-mode"/);
   assert.doesNotMatch(missionSimple, /\sstyle=/i);
   assert.doesNotMatch(missionSimple, /\son[a-z]+=/i);
 
   const missionFull = renderMissionCard({ runnersEnabled: true, playbooksOpen: true, uiMode: 'full' });
-  assert.match(missionFull, /Full view/);
-  assert.match(missionFull, /Switch to Simple view/);
+  assert.match(missionFull, /Hide developer tools/);
+  const missionCall = renderMissionCard({ agents: [agent('human'), agent('codex', { status: 'offline', display_name: 'Codex' }), agent('claude', { status: 'online', display_name: 'Claude <b>' })], human: 'human' });
+  assert.deepEqual([...missionCall.matchAll(/data-insert-mention="([^"]+)"/g)].map((m) => m[1]), ['claude', 'codex'], 'you can call each AI, the ones that are here first, and never yourself');
+  assert.match(missionCall, /Claude &lt;b&gt;/);
 
   // Warm empty state in Right Panel + plain status in Simple mode
   const emptyRoster = renderRosterList([], {}, 'human', { uiMode: 'simple' });
@@ -2004,24 +1996,32 @@ test('v2.5.0 Everyday Starters, Mission Card mode toggle, and renderPlaybookCard
   assert.match(simpleRoster, />Working</);
 });
 
-test('v2.5.0 1-Click Auto-Connect Modal: Claude Desktop first, 1-click bar, collapsed manual details, bulk detected bar & zero #seqBadge', async () => {
-  // 1. Claude Desktop leads Popular apps
-  const popular = filterConnectApps('popular');
-  assert.equal(popular[0].id, 'claude-desktop');
+test('v2.5.0 1-Click Auto-Connect Modal: Claude Desktop first, 1-click bar, closed manual details & zero #seqBadge', async () => {
+  // 1. Every app is in the grid, and a search finds one by any of its words
   assert.equal(CONNECT_APPS[0].id, 'claude-desktop');
+  assert.equal(filterConnectApps('').length, CONNECT_APPS.length);
+  assert.deepEqual(filterConnectApps('claude desktop').map((a) => a.id), ['claude-desktop']);
+  const shown = (opts) => [...renderConnectAppGrid(opts).matchAll(/data-client="([^"]+)"/g)].map((m) => m[1]);
+  assert.equal(shown({ listed: ['codex', 'cursor'] }).length, CONNECT_APPS.length - 2, 'an app with its own row is not shown twice');
+  assert.deepEqual(shown({ listed: ['codex', 'cursor'], query: 'cursor' }), ['cursor'], 'but a search finds it');
+  assert.match(renderConnectAppGrid({ query: 'no <such> app' }), /&lt;such&gt;[^]*data-connect-reset/);
 
-  // 2. Simple mode replaces format pills on app chips with quiet green Connected dot when configured
-  const simpleGrid = renderConnectAppGrid({
-    category: 'popular',
-    activeClient: 'claude-desktop',
-    configuredIds: new Set(['claude-desktop']),
-    uiMode: 'simple',
-  });
-  assert.match(simpleGrid, /connect-app-dot/);
-  assert.doesNotMatch(simpleGrid, /connect-app-fmt/);
-  assert.doesNotMatch(simpleGrid, /\sstyle=/i);
+  // 2. A quiet dot on what is set up
+  const grid = renderConnectAppGrid({ activeClient: 'claude-desktop', configuredIds: new Set(['claude-desktop']) });
+  assert.equal(grid.match(/connect-app-dot/g).length, 1);
+  const [known, more, wired] = grid.split('class="connect-app-group"');
+  const ids = (html) => [...html.matchAll(/data-client="([^"]+)"/g)].map((m) => m[1]);
+  assert.equal(ids(known).length, known.match(/class="app-logo"/g).length, 'first the apps with a logo');
+  assert.ok(ids(known).includes('chatgpt') && ids(more).includes('windsurf'));
+  assert.doesNotMatch(more + wired, /app-logo/, 'then plain names');
+  assert.deepEqual(ids(wired), ['http', 'cli', 'agents-md', 'a2a', 'model-apis']);
+  assert.equal(shown({}).length, CONNECT_APPS.length);
+  assert.match(grid, /data-client="codex"[^>]*><span class="app-logo"[^>]*><svg[^]*?ai-codex\.svg/);
+  assert.match(renderConnectAppGrid({ query: 'windsurf' }), /data-client="windsurf"[^>]*><span class="app-logo" aria-hidden="true">W</);
+  assert.match(grid, /data-client="chatgpt"[^>]*><span class="app-logo" aria-hidden="true">C</, 'no logo of another product');
+  assert.doesNotMatch(grid, /\sstyle=/i);
 
-  // 3. renderConnectDetails for auto-setup app: 3 steps, 1-click bar, preview + backup box, CLOSED manual <details>
+  // 3. renderConnectDetails for auto-setup app: one button, the file only in the closed manual part
   const pubCfg = { rootDir: '/path/to/agent-hub', baseUrl: 'http://127.0.0.1:18790' };
   const cdSnip = buildConnectSnippet('claude-desktop', 'claude', pubCfg);
   const autoHtml = renderConnectDetails(cdSnip, {
@@ -2035,13 +2035,10 @@ test('v2.5.0 1-Click Auto-Connect Modal: Claude Desktop first, 1-click bar, coll
       files: [{ path: '/Users/me/Claude/claude_desktop_config.json', exists: true, backup_guaranteed: true }],
     },
   });
-  assert.match(autoHtml, /Connect Automatically/);
-  assert.match(autoHtml, /data-setup-apply="connect"/);
-  assert.match(autoHtml, /Quit and reopen Claude Desktop/);
-  assert.match(autoHtml, /Config file/);
-  assert.doesNotMatch(autoHtml, /does not exist yet/);
-  assert.match(autoHtml, /<details id="connectManualDetails" class="connect-advanced-details">/);
-  assert.match(autoHtml, /Manual config \(advanced\)/);
+  const [above, byHand] = autoHtml.split('<details id="connectManualDetails" class="connect-advanced-details">');
+  assert.equal(visibleText(above), 'Claude Desktop Connect');
+  assert.match(above, /data-setup-apply="connect"/);
+  assert.match(visibleText(byHand), /Set up by hand[^]*Config file[^]*claude_desktop_config\.json/);
   assert.doesNotMatch(autoHtml, /\sstyle=/i);
   assert.doesNotMatch(autoHtml, /\son[a-z]+=/i);
 
@@ -2058,8 +2055,9 @@ test('v2.5.0 1-Click Auto-Connect Modal: Claude Desktop first, 1-click bar, coll
       results: [{ path: '/Users/me/claude_desktop_config.json', backup: '/Users/me/claude_desktop_config.json.bak-2026' }],
     },
   });
-  assert.match(appliedHtml, /Disconnect/);
+  assert.match(visibleText(appliedHtml), /Claude Desktop is set up\. Quit and reopen Claude Desktop to finish\./);
   assert.match(appliedHtml, /data-setup-apply="disconnect"/);
+  assert.doesNotMatch(appliedHtml.split('<details')[0], /\.json/);
   assert.match(appliedHtml, /claude_desktop_config\.json\.bak-2026/);
   assert.match(appliedHtml, /data-setup-test-chat="claude"/);
   assert.match(appliedHtml, /Test in chat →/);
@@ -2070,25 +2068,7 @@ test('v2.5.0 1-Click Auto-Connect Modal: Claude Desktop first, 1-click bar, coll
   assert.match(httpHtml, /<details id="connectManualDetails" class="connect-advanced-details" open>/);
   assert.doesNotMatch(httpHtml, /data-setup-apply="connect"/);
 
-  // 6. Detected bar with >=2 unconnected apps offers Connect All Detected
-  const bulkHtml = renderSetupDetectedBar({
-    local_setup_available: true,
-    clients: [
-      { id: 'claude-desktop', label: 'Claude Desktop', detected: true, configured: true },
-      { id: 'cursor', label: 'Cursor', detected: true, configured: false },
-      { id: 'codex', label: 'Codex CLI', detected: true, configured: false },
-    ],
-  });
-  assert.match(bulkHtml, /data-connect-all-detected="1"/);
-  assert.match(bulkHtml, /Connect All Detected \(2\)/);
-  assert.match(bulkHtml, /1 connected/);
-  assert.doesNotMatch(bulkHtml, /Claude Desktop/, 'the grid below already shows what is connected');
-  assert.doesNotMatch(bulkHtml, /\sstyle=/i);
-  const allConnected = renderSetupDetectedBar({ local_setup_available: true, clients: [{ id: 'codex', label: 'Codex CLI', detected: true, configured: true }] });
-  assert.match(allConnected, /1 app on this computer is connected/);
-  assert.doesNotMatch(allConnected, /<button/);
-
-  // 7. index.html: zero #seqBadge in topbar, 3 mode controls & strict CSP
+  // 6. index.html: zero #seqBadge in topbar, 3 mode controls & strict CSP
   const fs = await import('node:fs');
   const path = await import('node:path');
   const root = path.resolve(import.meta.dirname, '..');
@@ -2188,8 +2168,8 @@ test('v3.0.3 Room Roster UX: separates Active vs collapsed Offline drawer, says 
   assert.match(html, /1 needs sign-in/);
   assert.match(html, /data-kick-offline="1"[^>]*>Remove from room \(15\)<\/button>/);
   assert.match(html, /data-agent-id="claude" title="Runs in its own app · claude-desktop"/);
-  assert.match(html, /data-agent-id="codex-2" title="Runs inside Agent Hub"/);
-  assert.match(html, /title="[^"]*Sign in to its CLI again[^"]*click Wake[^"]*"[^>]*>(?:<span[^>]*><\/span>)?<span>Needs sign-in</);
+  assert.match(html, /data-agent-id="codex-2" title="Runs inside Utazora"/);
+  assert.match(html, /title="[^"]*Sign in to its CLI[^"]*ask it again[^"]*"[^>]*>(?:<span[^>]*><\/span>)?<span>Needs sign-in</);
   assert.match(html, /data-wake-agent="claude-2"/, 'Auth-paused managed runner keeps actionable Wake button');
   assert.doesNotMatch(html, /\sstyle=/i, 'roster list must contain zero inline style attributes');
   assert.doesNotMatch(html, /\son[a-z]+=/i, 'roster list must contain zero inline event handlers');
@@ -2251,7 +2231,7 @@ test('v3.0.3 Room Roster UX: separates Active vs collapsed Offline drawer, says 
   });
   const notifyHtml = renderNotifyBar(notifyAuth);
   assert.match(notifyHtml, /needs sign-in/);
-  assert.match(notifyHtml, /It could not sign in\. Sign in to its CLI again or check its API key in Agents, then click Wake\./);
+  assert.match(notifyHtml, /It is not signed in\. Sign in to its CLI, or check its API key in Agents, then ask it again\./);
 
   const fallbackAll = resolveRecipients('@all hello', {
     agents: [
@@ -2289,8 +2269,8 @@ test('Batch 5 hardening: markdown URL protection & streaming fences, recipients 
 
   // 2. Unclosed trailing code fence during streaming renders as a proper code block
   const streamingMd = renderMarkdown('Working:\n```js\nconst total = 42;', []);
-  assert.match(streamingMd, /<div class="code-block-head"><span>js<\/span>/);
-  assert.match(streamingMd, /<pre><code>const total = 42;<\/code><\/pre>/);
+  assert.match(streamingMd, /<div class="code-block-head"><span>JavaScript<\/span>/);
+  assert.match(streamingMd.replace(/<\/?span[^>]*>/g, ''), /<pre><code>const total = 42;<\/code><\/pre>/);
 
   // 3. Recipients: case-insensitive @role#qual, runnersPaused, and live busy steer/queue honesty
   const ctx = {
@@ -2314,7 +2294,7 @@ test('Batch 5 hardening: markdown URL protection & streaming fences, recipients 
     deliveryMode: 'queue',
     liveRuns: [{ agent: 'Astra', status: 'running' }],
   });
-  assert.match(busyQueue.recipients[0].note, /queue/i);
+  assert.deepEqual([busyQueue.recipients[0].hears, busyQueue.recipients[0].canHear], ['after', 'after']);
 
   // 4. Command Board excludes removed external agents
   const board = buildBoardModel({
@@ -2691,7 +2671,7 @@ test('v3.3.0 File-Lease TTL Countdown, 1-Click Renew +60m, Pre-Edit Lock Guard U
   assert.doesNotMatch(kanbanHtml, /\sstyle=/i);
   assert.doesNotMatch(kanbanHtml, /\son[a-z]+=/i);
 
-  // 3. Connect Apps -> Claude Code says in plain words what its hooks do and which file they are in
+  // 3. Connect Apps -> Claude Code: its hooks are one switch, and their file is in the manual part
   const pubCfg = { rootDir: '/path/to/agent-hub', baseUrl: 'http://127.0.0.1:18790' };
   const claudeSnip = buildConnectSnippet('claude', 'claude', pubCfg);
 
@@ -2714,9 +2694,9 @@ test('v3.3.0 File-Lease TTL Countdown, 1-Click Renew +60m, Pre-Edit Lock Guard U
   const hooksBox = (html) => html.match(/<section class="connect-hooks-box"[^]*?<\/section>/)[0];
   const claudeGuardText = visibleText(hooksBox(claudeGuardHtml));
   assert.match(claudeGuardText, /^Live @mentions and file protection On /);
-  assert.match(claudeGuardText, /stops it from editing files that another AI has claimed/);
   assert.match(claudeGuardText, /Turn Off/);
-  assert.match(claudeGuardText, /Set in \/home\/dev\/\.claude\/settings\.json/);
+  assert.doesNotMatch(claudeGuardHtml.split('<details')[0], /settings\.json/);
+  assert.match(visibleText(claudeGuardHtml.split('<details')[1]), /Hooks file[^]*\/home\/dev\/\.claude\/settings\.json/);
   assert.doesNotMatch(claudeGuardText, /Turn On|ToolUse|asyncRewake|lease/i);
   assert.doesNotMatch(claudeGuardHtml, /\sstyle=/i);
   assert.doesNotMatch(claudeGuardHtml, /\son[a-z]+=/i);
@@ -2905,7 +2885,7 @@ test('v3.4.0 Unified Needs You Drawer groups by what the owner has to do, with A
 
   // Ready to review: a finished blind round
   assert.match(review, /Blind answers from @claude and @codex are in/);
-  assert.match(review, /data-reveal-blind="bld_ready1"[^>]*>Reveal</);
+  assert.match(review, /data-reveal-blind="bld_ready1"[^>]*>Reveal answers</);
 
   // Ready to review: a worktree with commits to merge
   assert.match(review, /<code>agent\/codex\/issue-12<\/code>/);
@@ -3047,7 +3027,7 @@ test('feedback is local Markdown with a fixed GitHub destination, optional runti
   };
   const draft = buildFeedbackDraft(fields, info);
   const url = new URL(draft.url);
-  assert.equal(url.origin + url.pathname, 'https://github.com/ichikuruma22-star/agent-hub/issues/new');
+  assert.equal(url.origin + url.pathname, 'https://github.com/utazora/utazora/issues/new');
   assert.equal(url.hash, '');
   assert.deepEqual([...url.searchParams.keys()], ['title', 'body']);
   assert.equal(url.searchParams.get('title'), '[Bug] ' + fields.summary);
@@ -3056,7 +3036,7 @@ test('feedback is local Markdown with a fixed GitHub destination, optional runti
   assert.doesNotMatch(draft.markdown, /sample|user@example|placeholder_abc|aaaaaaa|never exported|PRIVATE_|98765|Environment/);
   const idea = buildFeedbackDraft({ ...fields, details: 'Improve the search box', kind: 'idea', environment: true }, info);
   assert.match(idea.markdown, /Workflow problem/);
-  assert.match(idea.markdown, /Agent Hub v4\.0\.0 · Node v24\.1\.0 · linux · x64/);
+  assert.match(idea.markdown, /Utazora v4\.0\.0 · Node v24\.1\.0 · linux · x64/);
   assert.doesNotMatch(idea.markdown, /PRIVATE_|98765/);
   assert.equal(feedbackEnvironment({ version: 'secret', platform: 'path', node: 'unverified' }), '');
   const long = buildFeedbackDraft({ ...fields, details: 'ü'.repeat(2001) });
@@ -3297,7 +3277,7 @@ test('v3.4.0 API helpers, index.html markup, app.js wiring, strict CSP, CSS vars
   }
   assert.match(appJs, /openAnswerReview\(\{/);
   const reviewJs = fs.readFileSync(path.join(root, 'src/public/assets/answer-review.js'), 'utf8');
-  assert.match(reviewJs, /data-post-choice>Post to room/);
+  assert.match(reviewJs, /data-post-choice>\$\{t\('Post to room'\)\}/);
   assert.match(reviewJs, /querySelector\('\[data-post-choice\]'\)\.onclick = async[\s\S]+comparison_revision: thread\.comparison_revision/);
 
   // 4. Verify app.css zero undefined vars & all v3.4.0 font-sizes >= 11px
@@ -3593,7 +3573,7 @@ test('v3.6.0 Connect Apps: Cursor file protection can be turned on and off (XSS 
   const pubCfg = { rootDir: '/path/to/agent-hub', baseUrl: 'http://127.0.0.1:18790' };
   const cursorSnip = buildConnectSnippet('cursor', 'cursor', pubCfg);
 
-  // 1. Off: says what it does and which file it changes
+  // 1. Off: one button, what it does is its tooltip, and the file is in the manual part
   const uninstalledHtml = renderConnectDetails(cursorSnip, {
     agentName: 'cursor',
     localSetupAvailable: true,
@@ -3613,8 +3593,8 @@ test('v3.6.0 Connect Apps: Cursor file protection can be turned on and off (XSS 
     },
   });
   assert.match(uninstalledHtml, /<strong>File protection<\/strong>/);
-  assert.match(visibleText(uninstalledHtml), /Stops Cursor from editing files that another AI has claimed\./);
-  assert.match(visibleText(uninstalledHtml), /Adds hooks to \/home\/dev\/\.cursor\/hooks\.json and saves a backup first/);
+  assert.match(uninstalledHtml, /title="Stops Cursor from editing files that another AI has claimed\."/);
+  assert.doesNotMatch(uninstalledHtml.split('<details')[0], /hooks\.json/);
   assert.match(uninstalledHtml, /data-setup-hooks-action="install" data-hooks-client="cursor">Turn On</);
   assert.doesNotMatch(uninstalledHtml, /connect-hooks-pill/);
   assert.doesNotMatch(uninstalledHtml, /\sstyle=/i);
@@ -3646,26 +3626,25 @@ test('v3.6.0 Connect Apps: Cursor file protection can be turned on and off (XSS 
   assert.doesNotMatch(installedHtml, /\sstyle=/i);
   assert.doesNotMatch(installedHtml, /\son[a-z]+=/i);
 
-  // 3. Apply result feedback renders backup path cleanly
+  // 3. After a change the backup is in the manual part; a refused change says why
   const appliedHtml = renderConnectDetails(cursorSnip, {
     agentName: 'cursor',
     localSetupAvailable: true,
     hooksStatus: { clients: { cursor: { installed: true, leaseGuardInstalled: true } } },
     hooksResult: { ok: true, client: 'cursor', action: 'install', backup: '/home/dev/.cursor/hooks.json.bak-1' },
   });
-  assert.match(appliedHtml, /Turned on file protection\./);
-  assert.match(appliedHtml, /hooks\.json\.bak-1/);
+  assert.match(visibleText(appliedHtml.split('<details')[1]), /Hooks backup[^]*hooks\.json\.bak-1/);
+  assert.match(renderConnectDetails(cursorSnip, { localSetupAvailable: true, hooksResult: { ok: false, client: 'cursor', action: 'install', error: 'No <access>' } }), /role="alert">No &lt;access&gt;</);
   assert.doesNotMatch(appliedHtml, /\sstyle=/i);
 });
 
 test('v3.6.0 Connect Apps: ChatGPT (Web & Desktop) connector card, snippet, origin toggle, XSS & strict CSP', () => {
-  // 1. chatgpt is in CONNECT_APPS catalog & popular filter while Claude Desktop remains first
+  // 1. chatgpt is in CONNECT_APPS catalog while Claude Desktop remains first
   assert.equal(CONNECT_APPS[0].id, 'claude-desktop');
   const chatgptEntry = CONNECT_APPS.find((a) => a.id === 'chatgpt');
   assert.ok(chatgptEntry, 'chatgpt client exists in CONNECT_APPS');
   assert.equal(chatgptEntry.label, 'ChatGPT (Web & Desktop)');
   assert.equal(chatgptEntry.cliClient, false);
-  assert.ok(filterConnectApps('popular').some((a) => a.id === 'chatgpt'));
 
   // 2. Snippet includes /mcp?agent=chatgpt, Bearer token, tunnel commands & detected Tailscale URL
   const remoteAccess = {
@@ -3791,7 +3770,7 @@ test('v3.6.0 Settings Remote Access, Tailscale, ChatGPT Origins & Audit Log sect
       cloudflared: 'cloudflared tunnel --url http://127.0.0.1:18790',
     },
   });
-  assert.match(absentHtml, /Right now this hub only answers on this computer\./);
+  assert.match(absentHtml, /Right now Utazora only answers on this computer\./);
   assert.match(absentHtml, /<strong>Tailscale<\/strong> was not found\./);
   assert.doesNotMatch(absentHtml, /data-remote-pair-qr|remote-url-row/, 'no address and no sign-in code before a phone can reach the hub');
   assert.match(absentHtml, /data-toggle-chatgpt-origins="enable"[^>]*>[\s\S]*?<span>Allow chatgpt\.com<\/span>/);
@@ -3820,7 +3799,7 @@ test('v3.6.0 Settings Remote Access, Tailscale, ChatGPT Origins & Audit Log sect
   }
 
   // 5. The same-network advice keeps 127.0.0.1 working, and the desktop app, which sets its own address, does not get it
-  const sameNetwork = /Same network: restart the hub with AGENT_HUB_HOST=0\.0\.0\.0 and AGENT_HUB_ALLOWED_ORIGINS=http:\/\/192\.168\.1\.42:18790 \./;
+  const sameNetwork = /Same network: restart Utazora with AGENT_HUB_HOST=0\.0\.0\.0 and AGENT_HUB_ALLOWED_ORIGINS=http:\/\/192\.168\.1\.42:18790 \./;
   assert.match(visibleText(renderRemoteAccessSection(access([]))), sameNetwork);
   globalThis.window = { __TAURI__: {} };
   try {
@@ -3852,10 +3831,22 @@ test('v3.6.0 Blocked wake chip for external_app_protected says why in plain word
     ]),
   };
   const chipHtml = renderMessageWakeStrip(msg, blockedState);
-  assert.match(chipHtml, /<strong>@grok<\/strong> runs in its own app, so the hub did not start it/);
+  assert.match(chipHtml, /<strong>grok<\/strong> runs in its own app and answers when it checks this room/);
   assert.doesNotMatch(chipHtml.replace(/<[^>]+>/g, ' '), /external_app_protected/, 'raw machine code must not be shown');
-  assert.match(chipHtml, /class="btn-secondary btn-xs msg-wake-btn" data-enable-auto-wake-agent="grok" data-wake-seq="412" data-wake-channel="general">Enable Auto-Wake<\/button>/);
-  assert.match(chipHtml, /class="btn-secondary btn-xs msg-wake-btn" data-wake-agent="grok" data-wake-seq="412" data-wake-channel="general">Start its CLI as a second agent<\/button>/);
+  assert.match(chipHtml, /data-enable-auto-wake-agent="grok" data-wake-seq="412" data-wake-channel="general"[^>]*>Always do this<\/button>/);
+  assert.match(chipHtml, /data-wake-agent="grok" data-wake-seq="412" data-wake-channel="general"[^>]*>Start grok here<\/button>/);
+  // Several of them share one line, and the line goes once an AI has answered.
+  const two = { ...msg, body: '@grok @codex', mentions: ['grok', 'codex'] };
+  const blocked = (id) => [id, { agent: id, channel: 'general', seq: 412, phase: 'blocked', reason: 'external_app_protected' }];
+  const twoState = { ...blockedState, agents: [agent('human'), agent('grok'), agent('codex')], messages: [two], wakeStatusBySeq: new Map([[412, new Map([blocked('grok'), blocked('codex')])]]) };
+  const twoHtml = renderMessageWakeStrip(two, twoState);
+  assert.equal(twoHtml.match(/msg-own-app"/g).length, 1);
+  assert.match(twoHtml, /data-enable-auto-wake-agent="grok,codex"/);
+  const reply = { seq: 413, channel: 'general', sender: 'grok', kind: 'chat', body: 'Done.' };
+  const afterOne = renderMessageWakeStrip(two, { ...twoState, messages: [two, reply] });
+  assert.doesNotMatch(afterOne, /grok/);
+  assert.match(afterOne, /codex/);
+  assert.equal(renderMessageWakeStrip(two, { ...twoState, messages: [two, reply, { ...reply, seq: 414, sender: 'codex' }] }), '');
   assert.doesNotMatch(chipHtml, /\sstyle=/i);
   assert.doesNotMatch(chipHtml, /\son[a-z]+=/i);
 
@@ -3889,10 +3880,28 @@ test('v3.6.0 Blocked wake chip for external_app_protected says why in plain word
     ]),
   };
   const delivHtml = renderMessageWakeStrip(msg, deliveryState);
-  assert.match(delivHtml, /runs in its own app, so the hub did not start it/);
+  assert.match(delivHtml, /runs in its own app and answers when it checks this room/);
   assert.match(delivHtml, /data-enable-auto-wake-agent="grok"/);
   assert.match(delivHtml, /data-wake-agent="grok"/);
   assert.doesNotMatch(delivHtml, /\sstyle=/i);
+});
+
+test('Each AI you call gets a ring that fills when it answers this message', () => {
+  const ask = { seq: 10, channel: 'general', sender: 'human', kind: 'chat', body: '@claude @codex @sam hi', mentions: ['claude', 'codex', 'sam', 'all'] };
+  const base = { channel: 'general', agents: [agent('human'), agent('claude', { display_name: 'Claude' }), agent('codex', { display_name: 'Codex' }), agent('sam', { metadata: { teammate: true } })], publicConfig: { defaultHuman: 'human' }, messages: [ask] };
+  const status = (messages, extra = {}) => calledAgents(ask, { ...base, messages: [ask, ...messages], ...extra }).map((c) => `${c.id}:${c.status}`);
+  const say = (seq, sender, x = {}) => ({ seq, channel: 'general', sender, kind: 'chat', body: 'ok', ...x });
+  assert.deepEqual(status([]), ['claude:waiting', 'codex:waiting'], 'people and @all get no ring');
+  assert.deepEqual(status([], { liveRuns: [{ agent: 'codex', channel: 'general' }, { agent: 'claude', channel: 'other' }] }), ['claude:waiting', 'codex:working']);
+  assert.deepEqual(status([say(11, 'claude')]), ['claude:answered', 'codex:waiting']);
+  assert.deepEqual(status([say(11, 'claude', { channel: 'other' }), say(12, 'codex', { kind: 'status' }), say(13, 'codex', { deleted_at: 'x' })]), ['claude:waiting', 'codex:waiting'], 'another room, a status line or a deleted message is no answer');
+  assert.deepEqual(status([say(11, 'human'), say(12, 'claude', { reply_to: 11 })]), ['claude:waiting', 'codex:waiting'], 'an answer to your next message is not an answer to this one');
+  const html = renderCallRings(ask, { ...base, messages: [ask, say(11, 'claude')] });
+  assert.match(html, /<button[^>]*is-answered[^>]*data-jump-seq="11"/);
+  assert.match(html, /Waiting for Codex/);
+  assert.doesNotMatch(html, /\sstyle=/i);
+  assert.match(renderCallRings(ask, { ...base, messages: [ask, say(11, 'claude'), say(12, 'codex')] }), /Both answered/);
+  assert.equal(renderCallRings({ ...ask, sender: 'claude' }, base), '', 'only your own calls');
 });
 
 test('v3.6.0 API helpers, app.js Ctrl+K Jump Anywhere + teammate gating + audit export + auto-wake wiring, & CSS integrity', async () => {
@@ -3944,7 +3953,7 @@ test('v3.6.0 API helpers, app.js Ctrl+K Jump Anywhere + teammate gating + audit 
   assert.match(appJs, /\[data-export-audit-jsonl\]/);
   assert.match(appJs, /\[data-enable-auto-wake-agent\]/);
   assert.match(appJs, /enableAutoWakeForAgent\(/);
-  assert.match(appJs, /Auto-Wake enabled for @\$\{cleanId\}/);
+  assert.match(appJs, /Auto-Wake enabled for @\{agent\}/);
   assert.match(appJs, /changeRemoteOrigins\(\{ enableChatGPT \}/);
   assert.match(appJs, /HOOK_APPS\[clientKey\]/);
 
@@ -3961,7 +3970,7 @@ test('v3.6.0 API helpers, app.js Ctrl+K Jump Anywhere + teammate gating + audit 
   assert.match(v360Section, /\.remote-access-card\b/);
   assert.match(v360Section, /\.remote-url-row\.is-tailscale\b/);
   assert.match(v360Section, /\.remote-audit-btn\b/);
-  assert.match(v360Section, /\.msg-wake-chip\.is-external-protected\b/);
+  assert.match(v360Section, /\.msg-own-app\b/);
   for (const fm of v360Section.matchAll(/font-size:\s*([0-9.]+)px/gi)) {
     assert.ok(Number(fm[1]) >= 11, `v3.6.0 CSS font-size ${fm[1]}px must be >= 11px`);
   }
@@ -4208,12 +4217,12 @@ test('v3.7.0 API helpers (all 9 endpoints), index.html strict CSP, app.js canvas
   const appJs = fs.readFileSync(path.join(root, 'src/public/assets/app.js'), 'utf8');
   assert.match(appJs, /function mapBrowserCanvasCoords\(/);
   assert.match(appJs, /function drawBrowserCanvas\(/);
-  assert.match(appJs, /#d9532f/);
+  assert.match(appJs, /#ff3b2f/);
   assert.match(appJs, /canvas\.toDataURL\('image\/png'\)/);
   assert.match(appJs, /sendBrowserToChat\(/);
   assert.match(html, /id="browserDrawerBtn" data-owner-only="1"/);
-  assert.match(appJs, /if \(isTeammateSession\(\) \|\| state\.uiMode === 'simple'\) return;/);
-  assert.match(appJs, /group:\s*'Tools',\s*icon:\s*'eye',\s*label:\s*'Browser'/);
+  assert.match(appJs, /if \(isTeammateSession\(\) \|\| \(state\.uiMode === 'simple' && !livePage\.running && !url\)\) return;/);
+  assert.match(appJs, /group:\s*'Tools',\s*icon:\s*'eye',\s*label:\s*(?:t\()?'Browser'/);
   assert.match(appJs, /bindBrowserDrawerEvents\(\)/);
 
   // 4. Verify app.css zero undefined CSS custom properties & all v3.7.0 font-sizes >= 11px
@@ -4252,7 +4261,12 @@ test('starter drafts use selected room participants, preserve exact handles and 
   assert.match(html, /value="atlas-qa"/);
   assert.match(html, /A&amp;B · inbox/);
   assert.doesNotMatch(html, / checked/);
-  assert.match(renderStarterParticipants([]), /No AIs have joined/);
+  assert.equal(renderStarterParticipants([]), '');
+  // Apps on this computer that a mention starts can take a draft too; one that is signed out cannot, in the room or not.
+  const app = (defaultAgent, state) => ({ label: defaultAgent, defaultAgent, status: { state, handle: defaultAgent } });
+  const apps = [app('atlas-qa', 'sign_in'), app('claude', 'ready'), app('grok', 'unchecked'), app('codex', 'sign_in'), app('cursor', 'restart'), app('atlas', 'ready'), { id: 'vibe', status: null }];
+  assert.deepEqual(starterParticipants({ activeInRoomAgents }, { sender: 'me', channel: 'general', apps }).map((a) => a.id), ['atlas', 'claude', 'grok']);
+  assert.deepEqual(starterParticipants({ activeInRoomAgents, restricted: true }, { sender: 'me', channel: 'general', apps }).map((a) => a.id), ['atlas'], 'a mention starts nobody in a room for invited AIs only');
   assert.match(starterDraft('Compare', ['atlas'], participants, 2).error, /at least two/);
   assert.match(starterDraft('Compare', ['atlas', 'atlas'], participants, 2).error, /at least two/);
   assert.match(starterDraft('Compare', ['atlas', 'gone'], participants, 2).error, /room changed/);
@@ -4274,10 +4288,10 @@ test('v3.8.0 renderOnboardingWizard renders detected/connected/unconnected tools
       unconnectedCount: 2,
       hooksAvailable: { claudeCode: true, cursor: true },
       detectedClients: [
-        { id: 'claude', label: 'Claude Code', installed: true, configured: true, supportsAutoConnect: true },
-        { id: 'codex', label: 'Codex CLI', installed: true, configured: false, supportsAutoConnect: true },
-        { id: 'cursor', label: 'Cursor <IDE>', installed: true, configured: false, supportsAutoConnect: true },
-        { id: 'zed', label: 'Zed', installed: false, configured: false, supportsAutoConnect: true },
+        { id: 'cursor', label: 'Cursor <IDE>', installed: true, configured: false, supportsAutoConnect: true, status: { state: 'connect' } },
+        { id: 'claude', label: 'Claude Code', installed: true, configured: true, supportsAutoConnect: true, status: { state: 'ready', handle: 'claude' } },
+        { id: 'codex', label: 'Codex CLI', installed: true, configured: false, supportsAutoConnect: true, status: { state: 'sign_in', command: 'codex login' } },
+        { id: 'zed', label: 'Zed', installed: false, configured: false, supportsAutoConnect: true, status: null },
       ],
       starterPrompts: [
         {
@@ -4297,13 +4311,11 @@ test('v3.8.0 renderOnboardingWizard renders detected/connected/unconnected tools
     { includeLockGuards: true },
   );
 
-  assert.match(wizardHtml, /Found on this computer/);
-  assert.match(wizardHtml, /<details class="onboarding-prompts">/);
+  assert.match(visibleText(wizardHtml), /^Claude Code @claude Ready Codex CLI Needs sign-in Run codex login in a terminal Copy Cursor &lt;IDE&gt; Not connected /);
+  assert.match(wizardHtml, /data-copy-text="codex login"/);
   assert.doesNotMatch(renderOnboardingWizard({ detectedClients: [] }), /data-onboarding-connect-all/);
-  assert.match(wizardHtml, /Claude Code[\s\S]*?onboarding-client-status is-connected">Connected<\/span>/);
-  assert.match(wizardHtml, /Codex CLI[\s\S]*?onboarding-client-status is-ready">Ready to connect<\/span>/);
   assert.match(wizardHtml, /Cursor &lt;IDE&gt;/);
-  assert.doesNotMatch(wizardHtml, />Zed</, 'uninstalled tools are omitted from detected pills');
+  assert.doesNotMatch(wizardHtml, />Zed</, 'an app that is not installed is left out');
   assert.match(wizardHtml, /id="onboardingLockGuardsCheck"[^>]*checked/);
   assert.match(wizardHtml, /Protect files in Claude Code and Cursor/);
   assert.match(wizardHtml, /data-onboarding-connect-all="1"[^>]*>[\s\S]*?Connect all with file protection/);
@@ -4322,7 +4334,7 @@ test('v3.8.0 renderOnboardingWizard renders detected/connected/unconnected tools
   assert.doesNotMatch(connectingHtml, /\sstyle=/i);
 
   const doneHtml = renderOnboardingWizard(
-    { detectedClients: [{ id: 'codex', label: 'Codex CLI', installed: true, configured: true, supportsAutoConnect: true }], unconnectedCount: 0 },
+    { detectedClients: [{ id: 'codex', label: 'Codex CLI', installed: true, configured: true, supportsAutoConnect: true, status: { state: 'restart' } }], unconnectedCount: 0 },
     {
       connectResult: {
         ok: true,
@@ -4335,18 +4347,19 @@ test('v3.8.0 renderOnboardingWizard renders detected/connected/unconnected tools
     },
   );
   assert.match(doneHtml, /onboarding-result-box is-success/);
-  assert.match(doneHtml, /Restart the apps you configured/);
+  assert.match(visibleText(doneHtml), /^Codex CLI Open or restart it to connect /);
   assert.match(doneHtml, /data-onboarding-starter-blind="1" data-min-agents="2" disabled/);
   assert.match(doneHtml, /Connected 1 tool &amp; enabled &lt;lock&gt; guard/);
   assert.match(doneHtml, /1 backup saved/);
 
-  // 3. Nothing left to connect: one line instead of a list, and Done is the main button
-  const clients = ['codex', 'zed', 'cursor'].map((id) => ({ id, label: id, installed: true, configured: true, supportsAutoConnect: true }));
+  // 3. Nothing left to connect: the apps with what is true of each, and Done is the main button
+  const clients = ['codex', 'zed', 'cursor'].map((id) => ({ id, label: id, installed: true, configured: true, supportsAutoConnect: true, status: { state: 'restart' } }));
   const guard = { leaseGuardInstalled: true };
   const allSet = renderOnboardingWizard({ detectedClients: clients, unconnectedCount: 0, hooksAvailable: { cursor: true }, hooksStatus: { cursor: guard } });
-  assert.match(visibleText(allSet), /^All 3 apps found on this computer are connected\./);
+  assert.match(visibleText(allSet), /^codex Open or restart it to connect Z zed Open/);
+  assert.doesNotMatch(visibleText(allSet), /connected/i, 'a settings file is not a connection');
   assert.match(allSet, /btn-primary btn-sm" data-onboarding-dismiss="1">Done</);
-  assert.doesNotMatch(allSet, /data-onboarding-connect-all|onboarding-client-pill|Skip for now/);
+  assert.doesNotMatch(allSet, /data-onboarding-connect-all|Skip for now/);
   const unprotected = renderOnboardingWizard({ detectedClients: clients, unconnectedCount: 0, hooksAvailable: { cursor: true }, hooksStatus: { cursor: { leaseGuardInstalled: false } } });
   assert.match(visibleText(unprotected), /Protect files in Cursor Stops it from editing files that another AI has claimed\. Turn On/);
   assert.match(unprotected, /data-onboarding-protect="1">Turn On</);
@@ -4355,11 +4368,105 @@ test('v3.8.0 renderOnboardingWizard renders detected/connected/unconnected tools
   assert.match(visibleText(notProtected), /File protection is not on in Claude Code: Invalid JSON in settings\.json/);
   assert.doesNotMatch(notProtected, /manual/);
 
+  // A long list shows the first six and keeps the rest one click away.
+  const long = (n) => renderOnboardingWizard({ detectedClients: Array.from({ length: n }, (_, i) => ({ id: `a${i}`, label: `App ${i}`, configured: true, status: { state: i === n - 1 ? 'connected' : 'away', seen_at: new Date(Date.now() - 7.5e6).toISOString() } })) });
+  assert.doesNotMatch(long(7), /more apps/);
+  assert.match(visibleText(long(9)), /^A App 8 Connected A App 0 Last here 2h ago /);
+  assert.match(long(9), /<details class="app-status-more"[^>]*><summary>3 more apps</);
+
   // 4. An app that could not be connected is named with its reason
   const partly = renderOnboardingWizard({ detectedClients: clients, unconnectedCount: 1 }, { connectResult: { ok: false, connected: [], errors: [{ client: 'zed', label: 'Zed', error: 'settings.json is not valid JSON' }] } });
   assert.match(visibleText(partly), /Not connected\. Zed: settings\.json is not valid JSON\. Choose apps to connect one by hand\./);
   assert.doesNotMatch(doneHtml, /\sstyle=/i);
   assert.doesNotMatch(doneHtml, /\son[a-z]+=/i);
+});
+
+test('Your AI Apps: each AI has one button, and one next step for the whole screen', () => {
+  const ai = (id, name, more = {}) => ({ id, name, call: name.split(' ')[0], account: `With a paid ${name} plan`, found: false, signIn: true, command: `${id} login`, install: { command: `irm https://${id}.example/i | iex`, source: `https://docs.${id}.example/setup` }, job: null, ...more });
+  const client = (id, label, status, more = {}) => ({ id, label, installed: true, configured: true, supportsAutoConnect: true, status, ...more });
+  const job = (step, state, more = {}) => ({ job: { step, state, line: '', page: '', code: '', opened: false, error: '', endedAt: state === 'running' ? 0 : 5, ...more } });
+  const render = (aiSetup, detectedClients = [], more = {}, opts) => renderOnboardingWizard({ aiSetup, detectedClients, isFreshRoom: true, unconnectedCount: 0, ...more }, opts);
+  const primary = (html) => [...html.matchAll(/<button[^>]*btn-primary[^>]*>([\s\S]*?)<\/button>/g)].map((m) => visibleText(m[1]));
+  const ids = ['claude', 'codex', 'agy', 'grok', 'kimi', 'qwen'];
+
+  // A new computer: four AIs to pick from, the rest folded, the real command one click away.
+  const fresh = render(ids.map((id) => ai(id, id)));
+  assert.match(visibleText(fresh), /^Pick an AI to start with claude Install With a paid claude plan What this runs irm https:\/\/claude\.example\/i \| iex From docs\.claude\.example codex /);
+  assert.equal(fresh.split('data-fold="moreAis"')[1].match(/data-ai-install="/g).length, 2);
+  assert.doesNotMatch(fresh, /No AI apps found|data-ai-sign-in|data-ai-hello/);
+
+  // One row through all its steps.
+  const steps = (more, status = { state: 'sign_in', command: 'claude auth login' }) => render([ai('claude', 'Claude Code', more), ai('codex', 'Codex')], more.found ? [client('claude', 'Claude Code', status)] : [], {}, { pickAi: true });
+  const installing = visibleText(steps(job('install', 'running', { line: 'Unpacking <files>' })));
+  assert.match(installing, /Claude Code Installing… Cancel Unpacking &lt;files&gt; Codex Install/);
+  assert.match(visibleText(steps(job('install', 'failed', { error: 'No <b>network' }))), /Claude Code Not installed Try again No &lt;b&gt;network What this runs/);
+  assert.match(visibleText(steps({ found: true, ...job('install', 'done') })), /Claude Code Needs sign-in Sign in Codex/);
+  const waiting = steps({ found: true, ...job('sign_in', 'running', { page: 'https://x.ai/device?a=1&b="2"', code: 'WXYZ-1', opened: true }) });
+  assert.match(visibleText(waiting), /Claude Code Waiting for you Cancel Finish signing in on the page in your browser\. Your code is WXYZ-1 Copy Open the page again/);
+  assert.match(waiting, /href="https:\/\/x\.ai\/device\?a=1&amp;b=&quot;2&quot;" target="_blank" rel="noopener noreferrer"/);
+  assert.match(visibleText(steps({ found: true, ...job('sign_in', 'failed', { error: 'It expired' }) })), /Claude Code Not signed in Try again It expired Or run claude auth login in a terminal Copy/);
+  const done = steps({ found: true, ...job('sign_in', 'done') }, { state: 'ready', handle: 'claude' });
+  assert.match(visibleText(done), /Claude Code @claude Ready Say hello to Claude Codex/);
+  assert.deepEqual(primary(done), ['Say hello to Claude'], 'one next step');
+  assert.match(done, /data-ai-hello="claude"/);
+
+  // An AI that signs in only in a terminal keeps its command, one that needs Node.js says so.
+  const qwen = ai('qwen', 'Qwen Code', { found: true, signIn: false });
+  assert.match(visibleText(render([qwen], [client('qwen', 'Qwen Code', { state: 'sign_in', command: 'qwen' })])), /^Qwen Code Needs sign-in Run qwen in a terminal Copy/);
+  const node = render([ai('opencode', 'OpenCode', { install: { command: 'npm install -g opencode-ai', source: 'https://opencode.example/docs', needs: 'Node.js' } })]);
+  assert.match(visibleText(node), /OpenCode Needs Node\.js first Get Node\.js/);
+  assert.doesNotMatch(node, /data-ai-install/);
+
+  // The message of an AI that is not signed in leads here, if it can be done here.
+  const alert = { seq: 7, sender: 'claude', kind: 'alert', channel: 'general', created_at: new Date().toISOString(), body: '**Claude Code is not signed in.** Sign in from a terminal, then ask again:\n\n```terminal\nclaude auth login\n```', meta: { managed: true, status: 'error', error_kind: 'auth', provider: 'claude', run_id: 'r1' } };
+  const inRoom = (aiSetup) => renderMessageHtml(alert, { agents: [], channels: [], channel: 'general', publicConfig: {}, currentSender: 'human', onboarding: { aiSetup } });
+  const claude = ai('claude', 'Claude Code', { found: true, command: 'claude auth login' });
+  assert.match(inRoom([claude]), /data-open-ai-apps="1"/);
+  for (const cannot of [null, [{ ...claude, signIn: false }], [ai('codex', 'Codex')]]) assert.doesNotMatch(inRoom(cannot), /data-open-ai-apps/);
+
+  // Where the computer is not theirs, nothing can be installed. Old settings of a removed AI are not the AI.
+  const remote = render(null, [client('claude', 'Claude Code', { state: 'sign_in', command: 'claude auth login' })]);
+  assert.doesNotMatch(remote, /data-ai-(?:install|sign-in|hello|cancel)/);
+  assert.doesNotMatch(render([ai('claude', 'Claude Code')], [client('claude', 'Claude Code', { state: 'connect' })]).split('data-fold="moreAis"')[0], /Not connected/);
+  for (const html of [fresh, waiting, done, node]) assert.doesNotMatch(html, /\sstyle=|\son[a-z]+=/i);
+});
+
+test('Connect Apps starts with the apps on this computer, each with its logo and one action', () => {
+  const ai = (id, name, more = {}) => ({ id, name, call: name, account: 'Paid', found: true, signIn: true, command: `${id} login`, install: { command: 'x', source: 'https://a.example' }, job: null, ...more });
+  const client = (id, label, state, more = {}) => ({ id, label, installed: true, configured: state !== 'connect', supportsAutoConnect: true, status: { state, ...more } });
+  const found = [client('claude', 'Claude Code', 'ready', { handle: 'claude' }), client('codex', 'Codex', 'sign_in', { command: 'codex login' }), client('cursor', 'Cursor', 'connect'), client('zed', 'Zed', 'connect'), client('warp', 'Warp', 'manual')];
+  const st = { aiSetup: [ai('claude', 'Claude'), ai('codex', 'Codex'), ai('grok', 'Grok', { found: false })], detectedClients: found };
+  const row = (html, id) => html.match(new RegExp(`<li class="app-status[^"]*" data-ai-row="${id}">([^]*?)</li>`))[1];
+  const html = renderFoundApps(st);
+  assert.equal(html.match(/class="app-logo"/g).length, 5);
+  assert.match(row(html, 'claude'), /ai-claude\.svg/);
+  assert.match(visibleText(row(html, 'claude')), /^Claude @claude Ready$/);
+  assert.match(visibleText(row(html, 'codex')), /^Codex Needs sign-in Sign in$/);
+  assert.match(visibleText(row(html, 'cursor')), /^Cursor Connect$/);
+  assert.match(row(html, 'cursor'), /data-app-connect="cursor"/);
+  assert.match(visibleText(row(html, 'warp')), /^W Warp Set up$/);
+  assert.doesNotMatch(html, /Grok|data-ai-install/, 'what is not here is behind Show all');
+  assert.match(html, /data-connect-show-all="1" aria-expanded="false" aria-controls="connectAll">Show all</);
+  assert.match(visibleText(html), /Connect all 2$/);
+
+  // While one connects, the others wait. Where the files are on another computer, each is set up by hand.
+  const busy = renderFoundApps(st, { busy: 'cursor', open: 'zed', showAll: true });
+  assert.match(visibleText(row(busy, 'cursor')), /^Cursor Connecting…$/);
+  assert.match(row(busy, 'zed'), /aria-expanded="true"/);
+  assert.match(busy, /data-connect-all-detected="1" disabled/);
+  const away = renderFoundApps({ ...st, aiSetup: null }, { local: false });
+  assert.doesNotMatch(away, /data-app-connect|data-connect-all-detected|data-ai-(?!row)/);
+  assert.match(visibleText(row(away, 'cursor')), /^Cursor Set up$/);
+
+  // Nothing found: pick one to install. Nothing known: no list, so the window opens with all apps.
+  assert.match(visibleText(renderFoundApps({ aiSetup: [ai('grok', 'Grok', { found: false })], detectedClients: [] })), /^Pick an AI to start with Grok Install/);
+  assert.equal(renderFoundApps(null), '');
+  // Chosen from all apps, an AI that is not here offers its install, not a settings file to fill in.
+  const snip = buildConnectSnippet('grok', 'grok', { rootDir: '/x', baseUrl: 'http://127.0.0.1:18790' });
+  const absent = renderConnectDetails(snip, { localSetupAvailable: true, aiSetup: st.aiSetup });
+  assert.match(absent, /data-ai-install="grok"/);
+  assert.doesNotMatch(absent, /data-setup-apply/);
+  for (const part of [html, busy, away, absent]) assert.doesNotMatch(part, /\sstyle=|\son[a-z]+=/i);
 });
 
 test('An agent with only a lifetime cap gets one meter, and a zero daily limit draws none', () => {
@@ -4391,7 +4498,7 @@ test('Usage separates workspace spend from daily and lifetime limits without inv
       { agent_id: 'legacy', cost_usd: 17, max_budget_usd: 30 },
     ],
   });
-  assert.match(html, /Agents with turns<\/span>\s*<strong>1<\/strong>/);
+  assert.match(html, /class="usage-total">.* in 1 turn<\/p>/);
   assert.match(html, /\$0\.45/);
   assert.match(html, /\$20\.25 \/ \$20\.00/);
   assert.match(html, /Total cap reached/);
@@ -4608,7 +4715,7 @@ test('v3.8.0 API helpers (all 9 endpoints), index.html markup, app.js wizard/voi
   const appJs = fs.readFileSync(path.join(root, 'src/public/assets/app.js'), 'utf8');
   assert.match(appJs, /function openOnboardingWizard\(/);
   assert.match(appJs, /function checkOnboardingAutoOpen\(/);
-  assert.match(appJs, /label: 'Setup wizard'/);
+  assert.match(appJs, /label: (?:t\()?'Setup wizard'/);
   assert.match(appJs, /window\.SpeechRecognition \|\| window\.webkitSpeechRecognition/);
   assert.match(appJs, /function toggleVoiceDictation\(/);
   assert.match(appJs, /function stopVoiceDictation\(/);
@@ -4904,8 +5011,8 @@ test('v3.9.0 API helpers, index.html strict CSP, app.js wiring & app.css integri
   assert.match(appJs, /async function handleProjectScriptClick\(/);
   assert.match(appJs, /async function executeThreadHandoff\(/);
   assert.match(appJs, /if \(!result\?\.queued\) throw/);
-  assert.match(appJs, /Handoff queued for @\$\{to_agent\}/);
-  assert.match(appJs, /Hand off thread #\$\{reply_to\}/);
+  assert.match(appJs, /Handoff queued for @\{name\}', \{ name: to_agent \}/);
+  assert.match(appJs, /Hand off thread #\{seq\}', \{ seq: reply_to \}/);
   assert.match(appJs, /\/handoff @agent \[note\]/);
   assert.match(appJs, /function openVisualReplyModal\(/);
   assert.match(appJs, /data-expand-visual-seq/);
@@ -4949,7 +5056,7 @@ test('v4.0.0 stripMarkdownForSpeech strips markdown cleanly and Read Aloud butto
   const md = [
     '# Deployment Summary',
     '## Key Changes',
-    'Updated `src/server.mjs` and checked [Agent Hub Docs](https://example.com/docs_(v4)) with ![status badge](https://example.com/ok.png).',
+    'Updated `src/server.mjs` and checked [Utazora Docs](https://example.com/docs_(v4)) with ![status badge](https://example.com/ok.png).',
     '```js',
     'const secretCode = 42;',
     'console.log(secretCode);',
@@ -4965,7 +5072,7 @@ test('v4.0.0 stripMarkdownForSpeech strips markdown cleanly and Read Aloud butto
   ].join('\n');
 
   const spoken = stripMarkdownForSpeech(md);
-  assert.match(spoken, /^Deployment Summary Key Changes Updated src\/server\.mjs and checked Agent Hub Docs with status badge\./);
+  assert.match(spoken, /^Deployment Summary Key Changes Updated src\/server\.mjs and checked Utazora Docs with status badge\./);
   assert.match(spoken, /This is critical, fast, clean, verified, ready, and deprecated for my_var_name\./);
   assert.match(spoken, /Unclosed fence follows:$/);
   assert.equal(spoken.includes('secretCode'), false, 'closed backtick code fences must be stripped');
@@ -5071,6 +5178,57 @@ test('v4.0.0 findThreadMatches matches body/subject/sender case-insensitively an
   assert.doesNotMatch(html, /\son[a-z]+=/i);
 });
 
+test('The composer says when each AI that is working reads the message, and offers the other way only where there is one', () => {
+  const run = (agent, more = {}) => ({ agent, channel: 'general', status: 'running', hears: 'owner', hears_plan: '', trigger_seq: 7, reply_to: 7, own_folder: false, ...more });
+  const ctx = {
+    agents: [agent('human'), managedAgent('claude', 'coder'), managedAgent('gemini', 'coder'), managedAgent('codex', 'coder')],
+    managed: Object.fromEntries(['claude', 'gemini', 'codex'].map((id) => [id, { config: { id, role: 'coder', enabled: true, channels: [] }, state: { status: 'online' } }])),
+    defaultHuman: 'human', sender: 'human', channel: 'general', liveRuns: [run('claude'), run('gemini', { hears: '' })],
+  };
+  const hears = (text, more) => Object.fromEntries(resolveRecipients(text, { ...ctx, ...more }).recipients.map((r) => [r.id, r.hears]));
+  assert.deepEqual(hears('@claude @gemini @codex look'), { claude: 'now', gemini: 'after', codex: '' });
+  assert.deepEqual(hears('@claude look', { deliveryMode: 'queue' }), { claude: 'after' });
+  for (const [why, more] of Object.entries({
+    'a turn in another room': { liveRuns: [run('claude', { channel: 'ops' })] },
+    'a turn in a thread': { liveRuns: [run('claude', { reply_to: 3 })] },
+    'a reply in another thread': { draft: { root: 5 } },
+    'plan mode': { draft: { planMode: true } },
+    'the room has its own folder': { draft: { ownFolder: true } },
+    'a sealed comparison': { draft: { blind: true } },
+    'a teammate in the owner\'s turn': { sender: 'riley', teammate: true },
+  })) assert.deepEqual(hears('@claude look', more), { claude: 'after' }, why);
+  assert.deepEqual(hears('@claude look', { draft: { root: 7 } }), { claude: 'now' }, 'a reply in the thread the turn answers');
+  assert.deepEqual(hears('@claude look', { sender: 'riley', teammate: true, liveRuns: [run('claude', { hears: 'all' })] }), { claude: 'now' });
+  assert.deepEqual(hears('@claude look', { liveRuns: [run('claude', { status: 'awaiting_approval' })] }), { claude: 'approval' });
+
+  const both = resolveRecipients('@claude @gemini look', ctx);
+  const bar = renderNotifyBar(both);
+  assert.match(bar, /@claude<\/span>.*?hears this now.*?@gemini<\/span>.*?reads this when it finishes/);
+  assert.match(renderHearSwitch(both), /data-toggle-later/);
+  assert.notEqual(renderHearSwitch(both), renderHearSwitch(both, true));
+  assert.equal(renderHearSwitch(resolveRecipients('@gemini @codex look', ctx)), '', 'no switch without a choice');
+});
+
+test('A message to an AI that was working shows what became of it, with buttons only while it waits', () => {
+  const msg = { seq: 9, channel: 'general', sender: 'human', body: '@claude also the footer', delivery_mode: 'steer', reactions: {}, created_at: '2026-12-27T08:00:00Z', meta: {} };
+  const strip = (f, more = {}, m = msg) => renderMessageWakeStrip(m, {
+    publicConfig: { defaultHuman: 'human' }, liveRuns: [{ agent: 'claude', channel: 'general', status: 'running', hears: 'owner', trigger_seq: 7, reply_to: 7 }],
+    deliveryBySeq: new Map([[9, { delivered: [{ agent: 'claude', status: 'queued' }], undelivered: [], warnings: [] }]]),
+    followups: new Map([[9, new Map([['claude', { agent: 'claude', run_id: 'run_9', trigger_seq: 9, status: 'queued', ...f }]])]]), ...more,
+  });
+  const kind = (html) => [/data-followup="(\w+)"/.exec(html)?.[1], html.includes('data-followup-now'), html.includes('data-followup-remove')];
+  assert.deepEqual(kind(strip({ followup: 'waiting' })), ['waiting', false, true], 'it did not fit, so sending it now would not work either');
+  assert.deepEqual(kind(strip({ followup: 'waiting' }, {}, { ...msg, delivery_mode: 'queue' })), ['waiting', true, true]);
+  assert.deepEqual(kind(strip({ followup: 'waiting' }, { publicConfig: { defaultHuman: 'human', currentActor: { role: 'teammate' } } })), ['waiting', false, false]);
+  assert.deepEqual(kind(strip({ followup: 'handed' })), ['handed', false, false]);
+  assert.deepEqual(kind(strip({ followup: 'read', status: 'running' })), ['read', false, false]);
+  assert.deepEqual(kind(strip({ followup: 'late', status: 'done' })), ['late', false, false]);
+  for (const status of ['cancelled', 'not_started']) assert.deepEqual(kind(strip({ followup: 'handed', status })), ['unread', false, false]);
+  assert.equal(strip({ followup: '', status: 'running' }), '', 'an ordinary turn needs no line, and it is not queued any more');
+  assert.doesNotMatch(strip({ followup: 'read' }), /Queued|\sstyle=/);
+  assert.doesNotMatch(strip({ followup: 'read', agent: '<x>' }), /<x>/);
+});
+
 test('v4.0.0 combineQueuedPrompts and renderPromptQueueStrip render Send all (N) button safely when >= 2 prompts are queued', () => {
   assert.deepEqual(combineQueuedPrompts([]), { count: 0, combinedText: '', ids: [] });
   assert.deepEqual(combineQueuedPrompts(null), { count: 0, combinedText: '', ids: [] });
@@ -5091,7 +5249,8 @@ test('v4.0.0 combineQueuedPrompts and renderPromptQueueStrip render Send all (N)
     claude: [{ id: 'q1', mode: 'queue', text: 'Only one prompt' }],
   });
   assert.match(singleHtml, /Prompt Queue \(1\)/);
-  assert.doesNotMatch(singleHtml, /data-send-all-queue-agent/);
+  assert.doesNotMatch(singleHtml, /data-send-all-queue-agent|data-queue-now/);
+  assert.match(renderPromptQueueStrip({ claude: [{ id: 'q1', mode: 'queue', joins: true, text: 'Only one prompt' }] }), /data-queue-now="claude"/);
   assert.doesNotMatch(singleHtml, /\sstyle=/i);
 
   // >= 2 queued prompts -> renders crisp Send all (count) button with XSS escaping & strict CSP
@@ -5207,11 +5366,11 @@ test('v4.0.0 Pop-Out mode (#popoutChannelBtn, .is-popout-mode), app.js wiring & 
   assert.match(appJs, /function openFindInThread\(/);
   assert.match(appJs, /function stepFindInThread\(/);
   assert.match(appJs, /combo:\s*'mod\+shift\+f'/);
-  assert.match(appJs, /label: 'Find in this room'/);
+  assert.match(appJs, /label: (?:t\()?'Find in this room'/);
   assert.match(appJs, /function openPopoutChannelWindow\(/);
   assert.match(appJs, /\/\?channel=\$\{encodeURIComponent\(ch\)\}&popout=1/);
   assert.match(appJs, /window\.open\(url,\s*'_blank',\s*'noopener,noreferrer'\)/);
-  assert.match(appJs, /label: 'Open this room in a new window'/);
+  assert.match(appJs, /label: (?:t\()?'Open this room in a new window'/);
   assert.match(appJs, /params\.get\('popout'\)\s*===\s*'1'/);
   assert.match(appJs, /document\.body\.classList\.add\('is-popout-mode'\)/);
   assert.match(appJs, /async function sendAllQueuedPromptsForAgent\(/);
@@ -5591,7 +5750,7 @@ test('A message offers to wake an AI only once the hub has said who is working',
     agents: [managedAgent('builder', 'claude')], managed: { builder: inst('builder', 'claude') }, channels: [{ name: 'general' }], channel: 'general',
     publicConfig: { defaultHuman: 'human', runnersEnabled: true }, messages: [msg], _nowMs: Date.parse('2026-12-22T10:01:00Z'),
   };
-  assert.match(visibleText(renderMessageWakeStrip(msg, state)), /Wake @builder now/);
+  assert.match(visibleText(renderMessageWakeStrip(msg, state)), /Call @builder again/);
   assert.equal(renderMessageWakeStrip(msg, { ...state, runsUnknown: true }), '');
 });
 
@@ -5693,4 +5852,43 @@ test('A paused AI is called Paused and gets no Wake button', () => {
   assert.doesNotMatch(menu({ agents_paused: true }), /data-wake-agent/);
   assert.equal(label({ external_app: true, auto_wake: false, agents_paused: true }), 'Manual');
   assert.equal(label({ external_app: true, auto_wake: true, agents_paused: true }), 'Paused', 'with its own Auto-Wake on, the pause holds it back');
+});
+
+test('The room asks for a GitHub star once: after 30 answers over two days, and never again', () => {
+  const kept = new Map(), storage = { getItem: (k) => kept.get(k) ?? null, setItem: (k, v) => kept.set(k, v) };
+  const day = 24 * 60 * 60 * 1000;
+  for (let i = 0; i < 40; i += 1) assert.equal(starAsk(storage, { answered: true, now: i }), false, 'a busy first day is not enough');
+  assert.equal(starAsk(storage, { now: day }), false);
+  assert.equal(starAsk(storage, { now: 2 * day }), true);
+  assert.equal(starAsk(storage, { close: true, now: 2 * day }), false);
+  assert.equal(starAsk(storage, { answered: true, now: 9 * day }), false);
+  assert.equal(starAsk(null, { answered: true }), false, 'no storage, no ask');
+});
+
+test('A message an AI already has shows only its ring, and offers to call again after a while', () => {
+  const now = Date.now();
+  const msg = { seq: 5, channel: 'general', sender: 'human', kind: 'chat', body: '@codex hello', mentions: ['codex'], to: [], created_at: new Date(now).toISOString() };
+  const state = {
+    channel: 'general', agents: [{ id: 'human', role: 'human' }, { id: 'codex', display_name: 'Codex', status: 'online' }], publicConfig: { defaultHuman: 'human' }, messages: [msg],
+    managed: { codex: { id: 'codex' } }, deliveryBySeq: new Map([[5, { delivered: [{ agent: 'codex', via: 'waiter' }], undelivered: [], warnings: [] }]]),
+  };
+  const fresh = renderMessageHtml(msg, { ...state, _nowMs: now + 5_000 });
+  assert.match(fresh, /call-ring is-waiting/);
+  assert.doesNotMatch(fresh, /Delivered to|data-wake-phase="nudge"/);
+  assert.match(renderMessageHtml(msg, { ...state, _nowMs: now + 120_000 }), /data-wake-phase="nudge"[\s\S]*Call @codex again/);
+});
+
+test('A proposal shows three choices and a note, then a seal and who decided', () => {
+  const m = { seq: 9, channel: 'general', sender: 'claude', kind: 'proposal', body: 'Open the pull request?', proposal_status: 'pending', created_at: new Date().toISOString() };
+  const state = { channel: 'general', agents: [], publicConfig: { defaultHuman: 'human' }, messages: [m] };
+  const open = renderMessageHtml(m, state);
+  assert.deepEqual([...open.matchAll(/data-decision="([a-z_]+)"/g)].map((x) => x[1]), ['approved', 'changes_requested', 'rejected']);
+  assert.match(open, /data-decide-note-seq="9"/);
+  assert.doesNotMatch(open, /class="seal"/);
+  const done = renderMessageHtml({ ...m, proposal_status: 'approved', proposal_decided_by: 'human', proposal_decision_note: 'Go <b>on</b>', proposal_decided_at: '2026-12-22T10:00:00Z' }, state);
+  assert.match(done, /class="seal"[\s\S]*Approved[\s\S]*by you[\s\S]*Go &lt;b&gt;on&lt;\/b&gt;/);
+  assert.doesNotMatch(done, /data-decision=|is-fresh/, 'an old decision does not play the seal again');
+  const no = renderMessageHtml({ ...m, proposal_status: 'rejected', proposal_decided_by: 'mia' }, state);
+  assert.match(no, /Rejected[\s\S]*by @mia/);
+  assert.doesNotMatch(no, /class="seal"/);
 });

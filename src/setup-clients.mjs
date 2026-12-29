@@ -1,5 +1,5 @@
 /**
- * Shared 36-client MCP Auto-Setup Engine for Agent Hub.
+ * Shared 36-client MCP Auto-Setup Engine for Utazora.
  *
  * Used by both `cli.mjs setup` and the loopback-only, owner-authenticated
  * `/api/setup/*` HTTP endpoints in `src/server.mjs`.
@@ -312,7 +312,7 @@ export function renderGooseExtensionLines(extKey, { nodePath, stdioArgs }, child
   const item = `${inner}  `;
   return [
     `${pad}${extKey}:`,
-    `${inner}name: "Agent Hub"`,
+    `${inner}name: "Utazora"`,
     `${inner}type: stdio`,
     `${inner}enabled: true`,
     `${inner}cmd: ${JSON.stringify(nodePath)}`,
@@ -328,7 +328,7 @@ export const removeGooseExtension = (content, extKey) => removeYamlMapEntry(cont
 
 export function renderContinueYaml({ nodePath, stdioArgs }) {
   return `${[
-    'name: Agent Hub',
+    'name: Utazora',
     `version: ${VERSION}`,
     'schema: v1',
     'mcpServers:',
@@ -436,7 +436,7 @@ const CLIENT_SPECS = [
   },
   {
     id: 'claude-desktop', group: 'core', label: 'Claude Desktop', agent: 'claude',
-    a: ['desktop'], r: 'Quit and reopen Claude Desktop',
+    a: ['desktop', 'claude-ai'], r: 'Quit and reopen Claude Desktop',
     u: ({ appSupport }) => [{ path: path.join(appSupport, 'Claude', 'claude_desktop_config.json'), format: 'json-mcpServers' }],
   },
   {
@@ -593,6 +593,13 @@ export function resolveSetupClientId(raw) {
   return key && hasOwn(CLIENT_ALIASES, key) ? CLIENT_ALIASES[key] : null;
 }
 
+/** The app behind the name it gave when it connected, such as `claude-ai` or `gemini-cli-mcp-client`. */
+export function clientIdFromName(name) {
+  const clean = String(name || '').trim().toLowerCase();
+  const key = Object.keys(CLIENT_ALIASES).filter((k) => clean.startsWith(k)).sort((a, b) => b.length - a.length)[0];
+  return key ? CLIENT_ALIASES[key] : null;
+}
+
 function stripTrailingSlashes(raw) {
   const s = String(raw || '');
   let end = s.length;
@@ -707,7 +714,7 @@ export function buildChatGptConnectorSnippet({ agent = 'chatgpt', port = 18790, 
   const safePort = Number.isInteger(portNum) && portNum >= 1 && portNum <= 65535 ? portNum : 18790;
   return [
     '# ChatGPT (Web & Desktop) — Custom MCP Connector (Developer Mode)',
-    '# 1. In Agent Hub -> Settings -> Connections -> Remote Access, start a Quick Tunnel (needs cloudflared).',
+    '# 1. In Utazora -> Settings -> Connections -> Remote Access, start a Quick Tunnel (needs cloudflared).',
     `#    OR run: tailscale funnel ${safePort}`,
     '#    and click "Allow Tailscale Address" there.',
     '# 2. In the same place, click "Allow chatgpt.com" (https://chatgpt.com and https://chat.openai.com).',
@@ -915,6 +922,32 @@ function detectClient(def, { scope, projectTargets, detectCli, env, platform }) 
   return { detected: detectedBy.length > 0, detectedBy };
 }
 
+const EMPTY_SETTINGS_RE = /^[\s{}]*(?:"?[\w.]+"?\s*:\s*)?[\s{}]*$/;
+
+/**
+ * False when nothing in the app's folder is from the app itself: only the entry that Utazora added,
+ * or a skills folder, which other tools create for every app they know.
+ */
+function hasOwnFiles(def, targets) {
+  const inside = (dir) => fs.readdirSync(dir).some((name) => isFromApp(path.join(dir, name)));
+  const isFromApp = (p) => {
+    const target = targets.find((t) => t.path === p);
+    if (target) {
+      const rest = computeClientMutation({ targetPath: p, format: target.format, uninstall: true });
+      return !rest.changed || !EMPTY_SETTINGS_RE.test(rest.nextContent);
+    }
+    if (/^skills$|\.bak(?:-|$)/i.test(path.basename(p))) return false;
+    return targets.some((t) => t.path.startsWith(p + path.sep)) ? inside(p) : true;
+  };
+  return def.detectPaths().some((p) => {
+    try {
+      return fs.statSync(p).isDirectory() ? inside(p) : isFromApp(p);
+    } catch (err) {
+      return err.code !== 'ENOENT'; // a file that cannot be read is there all the same
+    }
+  });
+}
+
 export function listSetupClients(options = {}) {
   const { platform, env, scope, detectCli, defs } = resolveSetupEnv(options);
   const clients = defs.map((def, idx) => {
@@ -942,6 +975,7 @@ export function listSetupClients(options = {}) {
       ...(snippet ? { snippet } : {}),
       detected,
       detectedBy,
+      installed: detectedBy.some((by) => by !== 'config') || (detected && hasOwnFiles(def, userTargets)),
       configured: configuredPaths.length > 0,
       configuredPaths,
       restartHint: getClientRestartHint(def.id, def.label),
@@ -1050,6 +1084,39 @@ export function setupClients(options = {}) {
   }
 
   return { ok: results.every((r) => r.status !== 'error'), action: uninstall ? 'uninstall' : 'install', scope, dry_run: dryRun, results };
+}
+
+// The programs AI apps start from the desktop app's own folder, as written into their settings. Up to 4.4 it was called Agent Hub.
+const APP_FOLDER = String.raw`[\\/]+(?:Agent Hub|Utazora)(?:\.app[\\/]+Contents[\\/]+Resources)?[\\/]+runtime`;
+const APP_PROGRAM_RE = new RegExp(
+  String.raw`(?<=")(?:[A-Za-z]:)?[\\/][^"\r\n]*?${APP_FOLDER}[\\/]+((?:mcp-stdio|cli)\.mjs|node[\\/][^"\r\n]*?node(?:\.exe)?)(?=\\?")`, 'g');
+
+/**
+ * An update or a move of the desktop app can leave nothing in the folder that AI apps were connected with.
+ * Those are pointed to this app's folder. Everything else in their settings stays.
+ */
+export function repairAppPaths({ rootDir, homeDir = os.homedir(), appDataDir, env = process.env, platform = process.platform }) {
+  if (!new RegExp(`${APP_FOLDER}$`).test(rootDir)) return [];
+  const defs = buildClientDefinitions({ homeDir, cwd: homeDir, platform, appDataDir, env });
+  const files = new Set([...defs.flatMap((def) => def.userPaths().map((t) => t.path)), ...Object.values(resolveHooksPaths({ homeDir }))]);
+  const repaired = [];
+  for (const file of files) {
+    try {
+      if (!fs.existsSync(file)) continue;
+      const before = fs.readFileSync(file, 'utf8');
+      const after = before.replace(APP_PROGRAM_RE, (written, program) => {
+        const escaped = written.includes('\\\\');
+        const now = path.join(rootDir, ...program.split(/[\\/]+/));
+        if (fs.existsSync(escaped ? written.replaceAll('\\\\', '\\') : written) || !fs.existsSync(now)) return written;
+        return escaped ? now.replaceAll('\\', '\\\\') : normalizePosixPath(now);
+      });
+      if (after === before) continue;
+      backupFile(file);
+      writeFileAtomically(file, after);
+      repaired.push(file);
+    } catch { /* Settings that cannot be read or written stay as they are. */ }
+  }
+  return repaired;
 }
 
 // ---------------------------------------------------------------------------

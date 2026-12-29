@@ -136,7 +136,7 @@ jobs:
           npm install --prefix test/browser --no-save --no-package-lock --ignore-scripts --no-fund --no-audit playwright@1.63.0
           node test/browser/node_modules/playwright/cli.js install --with-deps --only-shell chromium webkit
       - name: Exercise a temporary room at phone sizes
-        run: node --no-warnings --test test/browser/room.mjs
+        run: node --no-warnings --import ./test/tidy.mjs --test test/browser/room.mjs
 
   # main requires "test (ubuntu-latest, 24)", so a docs-only change still runs that one.
   test:
@@ -153,6 +153,14 @@ jobs:
       - uses: actions/setup-node@v7
         with:
           node-version: ${{ matrix.node-version }}
+      - name: Build the terminal program, so the tests open real terminals
+        run: node scripts/build-terminal.mjs
+      - name: Run Rust unit tests and Clippy lints (terminal)
+        if: matrix.node-version == 24
+        shell: bash
+        run: |
+          cargo test --locked --manifest-path pty/Cargo.toml
+          cargo clippy --locked --all-targets --manifest-path pty/Cargo.toml -- -D warnings
       - name: Run zero-dependency test suite
         if: matrix.os != 'ubuntu-latest' || matrix.node-version != 24
         run: npm test
@@ -203,6 +211,7 @@ jobs:
       - name: Prepare desktop & mobile assets
         run: |
           node scripts/prepare-desktop.mjs
+          node scripts/build-terminal.mjs
           node scripts/stage-desktop-runtime.mjs
           node scripts/prepare-mobile.mjs
       - name: Run Rust unit tests and Clippy lints (desktop)
@@ -242,6 +251,7 @@ jobs:
         shell: bash
         run: |
           node scripts/prepare-desktop.mjs
+          node scripts/build-terminal.mjs
           node scripts/stage-desktop-runtime.mjs
       - name: Run Rust unit tests (desktop)
         working-directory: desktop

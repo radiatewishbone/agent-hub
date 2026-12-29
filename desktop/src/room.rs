@@ -13,19 +13,18 @@ use std::{
 };
 use tauri::webview::Cookie;
 
-pub const NODE_DOWNLOAD_URL: &str = "https://nodejs.org/en/download";
 pub const MIN_NODE_VERSION: (u32, u32, u32) = (22, 13, 0);
 
 pub const OFFLINE: &str =
     "Your local room could not be reached. Click Start room again or check Room settings.";
 pub const UNEXPECTED: &str =
-    "The service on this port could not be verified as your Agent Hub room.";
+    "The service on this port could not be verified as your Utazora room.";
 pub const LOGIN_REJECTED: &str =
     "The Hub did not accept the connection. Check your room settings and try again.";
-pub const NODE_REQUIRED: &str =
-    "Node.js 22.13+ is needed to start your local room automatically.";
+pub const NODE_FAILED: &str =
+    "The Node.js that comes with Utazora did not start. Reinstall Utazora, or install Node.js 22.13 or newer.";
 pub const RUNTIME_MISSING: &str =
-    "The bundled Agent Hub runtime could not be found. Reinstall Agent Hub or choose a room folder in Room settings.";
+    "The bundled Utazora runtime could not be found. Reinstall Utazora or choose a room folder in Room settings.";
 pub const DIR_SERVER_MISSING: &str =
     "The configured room folder does not contain src/server.mjs. Choose another folder or use the built-in local room.";
 pub const START_FAILED: &str =
@@ -243,10 +242,6 @@ impl ConnectError {
         }
     }
 
-    fn install_node(detail: Option<String>) -> Self {
-        Self::fatal_with_action(NODE_REQUIRED, Some("install_node"), detail)
-    }
-
     fn into_failure(self) -> ConnectFailure {
         ConnectFailure {
             message: self.message,
@@ -259,6 +254,7 @@ impl ConnectError {
 struct HealthResponse {
     proof: Option<String>,
     pid: Option<u32>,
+    version: Option<String>,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -268,19 +264,8 @@ enum ProbeError {
     Fatal(&'static str),
 }
 
-#[derive(Clone, Debug, PartialEq, Eq)]
-pub struct NodeBinary {
-    pub path: PathBuf,
-    pub version: (u32, u32, u32),
-}
-
-#[derive(Clone, Debug, PartialEq, Eq)]
-pub enum NodeLookupError {
-    Missing,
-    TooOld { found: String },
-}
-
 struct LaunchSpec<'a> {
+    runtime_paths: &'a RuntimePaths,
     runtime_root: &'a Path,
     server_script: &'a Path,
     data_dir: &'a Path,
@@ -397,7 +382,6 @@ fn node_candidate_paths() -> Vec<PathBuf> {
     // 2. Check standard OS and version-manager install locations (GUI apps often miss shell PATH).
     #[cfg(target_os = "windows")]
     {
-        push_unique(PathBuf::from(r"C:\Program Files\nodejs\node.exe"));
         for var in ["ProgramFiles", "ProgramFiles(x86)"] {
             if let Some(base) = env::var_os(var) {
                 push_unique(PathBuf::from(base).join("nodejs").join("node.exe"));
@@ -608,35 +592,89 @@ fn probe_node_version(binary: &Path) -> Option<(u32, u32, u32)> {
     parse_node_version(&text)
 }
 
-/// Discovers a Node.js binary `>= 22.13.0` from PATH and standard platform install directories.
-pub fn find_node_binary() -> Result<NodeBinary, NodeLookupError> {
-    let mut best_old: Option<(u32, u32, u32)> = None;
-    for candidate in node_candidate_paths() {
-        if !is_executable_file(&candidate) {
-            continue;
-        }
-        let Some(version) = probe_node_version(&candidate) else {
-            continue;
-        };
-        if is_supported_node_version(version) {
-            return Ok(NodeBinary {
-                path: candidate,
-                version,
-            });
-        }
-        if best_old.is_none_or(|prev| version > prev) {
-            best_old = Some(version);
+/// Finds the Node.js that comes with the app, for the processor this build runs on.
+fn bundled_node(paths: &RuntimePaths) -> Option<PathBuf> {
+    let (root, _) = resolve_bundled_runtime(paths)?;
+    let arch = if cfg!(target_arch = "aarch64") {
+        "arm64"
+    } else {
+        "x64"
+    };
+    let file = if cfg!(windows) {
+        "node.exe"
+    } else {
+        "bin/node"
+    };
+    let node = root.join("node").join(arch).join(file);
+    if !node.is_file() {
+        return None;
+    }
+    #[cfg(windows)]
+    if let Some(dir) = &paths.local_data_dir {
+        let dir = strip_windows_verbatim_prefix(dir).join("node");
+        return Some(copy_node(&node, &dir).unwrap_or(node));
+    }
+    Some(node)
+}
+
+/// Copies Node.js out of the install folder. Windows cannot replace a program that is running, and the room
+/// and the apps connected to it keep Node running, so an update would fail on it.
+#[cfg(windows)]
+fn copy_node(installed: &Path, dir: &Path) -> std::io::Result<PathBuf> {
+    let copy = dir.join("node.exe");
+    let stamp = |path: &Path| path.metadata().and_then(|m| Ok((m.len(), m.modified()?)));
+    fs::create_dir_all(dir)?;
+    // Copies of an earlier version go once nothing runs them any more.
+    for old in fs::read_dir(dir)?.flatten().map(|entry| entry.path()) {
+        if old != copy {
+            let _ = fs::remove_file(old);
         }
     }
-    match best_old {
-        Some((maj, min, pat)) => Err(NodeLookupError::TooOld {
-            found: format!("v{maj}.{min}.{pat}"),
-        }),
-        None => Err(NodeLookupError::Missing),
+    if stamp(&copy).ok() == Some(stamp(installed)?) {
+        return Ok(copy);
+    }
+    let next = dir.join("node.next");
+    fs::copy(installed, &next)?;
+    if copy.exists() {
+        // A running program can be renamed, but not replaced.
+        let id = generate_nonce_hex().unwrap_or_default();
+        fs::rename(&copy, dir.join(format!("node.{id}.old")))?;
+    }
+    fs::rename(next, &copy)?;
+    Ok(copy)
+}
+
+fn runs_the_room(node: &Path) -> Option<(u32, u32, u32)> {
+    if !is_executable_file(node) {
+        return None;
+    }
+    probe_node_version(node).filter(|version| is_supported_node_version(*version))
+}
+
+/// Real terminals need a newer Node.js than the room itself.
+fn opens_terminals(version: (u32, u32, u32)) -> bool {
+    match version.0 {
+        22 => version >= (22, 21, 0),
+        24 => version >= (24, 9, 0),
+        major => major > 24,
     }
 }
 
-/// Resolves the bundled Agent Hub runtime root and its `src/server.mjs` entrypoint.
+/// A Node.js that is installed here keeps running the room. Without one, or with one too old for everything the app does,
+/// the app uses its own.
+fn find_node_binary(installed: Vec<PathBuf>, paths: &RuntimePaths) -> Option<PathBuf> {
+    let found = installed
+        .into_iter()
+        .find_map(|node| runs_the_room(&node).map(|version| (node, version)));
+    match found {
+        Some((node, version)) if opens_terminals(version) => Some(node),
+        older => bundled_node(paths)
+            .filter(|node| runs_the_room(node).is_some())
+            .or(older.map(|(node, _)| node)),
+    }
+}
+
+/// Resolves the bundled Utazora runtime root and its `src/server.mjs` entrypoint.
 pub fn resolve_bundled_runtime(paths: &RuntimePaths) -> Option<(PathBuf, PathBuf)> {
     let mut candidates = Vec::new();
     if let Some(res) = &paths.resource_dir {
@@ -671,7 +709,7 @@ pub fn resolve_bundled_runtime(paths: &RuntimePaths) -> Option<(PathBuf, PathBuf
     None
 }
 
-/// Connects to the local Agent Hub room (auto-starting it seamlessly when stopped),
+/// Connects to the local Utazora room (auto-starting it seamlessly when stopped),
 /// retrying transient errors with exponential backoff (`200ms -> 400ms -> 800ms -> 1500ms`).
 pub fn connect_with_retry<F>(
     config_dir: &Path,
@@ -693,7 +731,7 @@ where
     )
 }
 
-/// Safely stops a cryptographically verified local Agent Hub process owned by the
+/// Safely stops a cryptographically verified local Utazora process owned by the
 /// configured or built-in room, then restarts and reconnects to it.
 pub fn restart_and_connect<F>(
     config_dir: &Path,
@@ -807,6 +845,7 @@ where
                 on_status(ConnectStatus::starting(attempt));
                 launch_and_wait_for_health(
                     &LaunchSpec {
+                        runtime_paths,
                         runtime_root: &root,
                         server_script: &server_script,
                         data_dir: &data_dir,
@@ -870,7 +909,18 @@ where
     let nonce = generate_nonce_hex().map_err(ConnectError::fatal)?;
     let builtin_data_dir = runtime_paths.builtin_data_dir();
 
-    match probe_health(settings.port, Some(&nonce)) {
+    let mut found = probe_health(settings.port, Some(&nonce));
+    if let (Ok(health), Some(data_dir)) = (&found, builtin_data_dir.as_deref()) {
+        if is_our_older_room(health, data_dir, &nonce)
+            && replace_older_room(settings, runtime_paths, data_dir, || {
+                on_status(ConnectStatus::restarting(attempt))
+            })
+        {
+            found = Err(ProbeError::NotRunning);
+        }
+    }
+
+    match found {
         Ok(health) => {
             if let (Some(data_dir), Some(proof)) =
                 (builtin_data_dir.as_deref(), health.proof.as_deref())
@@ -891,16 +941,16 @@ where
                     // occupying this port with a different room token. Fail cleanly with settings
                     // guidance instead of silently dropping into an unauthenticated 401 trap.
                     return Err(ConnectError::fatal_with_action(
-                        "Another Agent Hub is already running on this port.",
+                        "Another Utazora is already running on this port.",
                         Some("open_settings"),
                         Some(format!(
-                            "Port {} is serving a different Agent Hub room. Switch ports in Room Settings, or point Room Settings to that Hub's data folder to sign in automatically.",
+                            "Port {} is serving a different Utazora room. Switch ports in Room Settings, or point Room Settings to that Hub's data folder to sign in automatically.",
                             settings.port
                         )),
                     ));
                 }
             }
-            // An external Agent Hub server is already listening on this port.
+            // An external Utazora server is already listening on this port.
             Ok(ConnectedRoom {
                 settings: settings.clone(),
                 cookie: None,
@@ -921,6 +971,7 @@ where
             on_status(ConnectStatus::starting(attempt));
             let health = launch_and_wait_for_health(
                 &LaunchSpec {
+                    runtime_paths,
                     runtime_root: &runtime_root,
                     server_script: &server_script,
                     data_dir: &data_dir,
@@ -992,17 +1043,10 @@ fn launch_and_wait_for_health(
         return Ok(health);
     }
 
-    let node = match find_node_binary() {
-        Ok(bin) => bin,
-        Err(NodeLookupError::Missing) => return Err(ConnectError::install_node(None)),
-        Err(NodeLookupError::TooOld { found }) => {
-            return Err(ConnectError::install_node(Some(format!(
-                "Found Node.js {found}. Upgrade to Node.js 22.13 or newer."
-            ))));
-        }
+    let Some(node) = find_node_binary(node_candidate_paths(), spec.runtime_paths) else {
+        return Err(ConnectError::fatal(NODE_FAILED));
     };
-
-    let node_path = strip_windows_verbatim_prefix(&node.path);
+    let node_path = strip_windows_verbatim_prefix(&node);
     let runtime_root = strip_windows_verbatim_prefix(spec.runtime_root);
     let server_script = strip_windows_verbatim_prefix(spec.server_script);
     let data_dir = strip_windows_verbatim_prefix(spec.data_dir);
@@ -1119,6 +1163,83 @@ fn launch_and_wait_for_health(
             std::thread::sleep(remaining);
         }
     }
+}
+
+/// True for a version from before this app. Anything that is not plain numbers counts as current.
+fn is_older_version(version: &str) -> bool {
+    let numbers = |text: &str| {
+        text.split('.')
+            .map(|part| part.parse::<u32>().ok())
+            .collect::<Option<Vec<_>>>()
+    };
+    match (numbers(version), numbers(env!("CARGO_PKG_VERSION"))) {
+        (Some(room), Some(app)) => room < app,
+        _ => false,
+    }
+}
+
+/// The room outlives the app window, so after an update the one from before may still run without its files.
+/// Only a room that proves it has this app's own token counts.
+fn is_our_older_room(health: &HealthResponse, data_dir: &Path, nonce: &str) -> bool {
+    health.version.as_deref().is_some_and(is_older_version)
+        && match (try_read_room_token(data_dir), health.proof.as_deref()) {
+            (Some(token), Some(proof)) => verify_health_proof(&token, nonce, proof),
+            _ => false,
+        }
+}
+
+/// Ends the room from before the update, so that this app can start its own. False when it has to stay.
+fn replace_older_room(
+    settings: &Settings,
+    runtime_paths: &RuntimePaths,
+    data_dir: &Path,
+    on_restart: impl FnOnce(),
+) -> bool {
+    let Some((runtime_root, _)) = resolve_bundled_runtime(runtime_paths) else {
+        return false;
+    };
+    let Some(node) = find_node_binary(node_candidate_paths(), runtime_paths) else {
+        return false;
+    };
+    on_restart();
+
+    // Lets the room finish what it is writing and end its AIs. It gives up by itself after some seconds.
+    let runtime_root = strip_windows_verbatim_prefix(&runtime_root);
+    let mut stop = Command::new(strip_windows_verbatim_prefix(&node));
+    stop.arg("--no-warnings")
+        .arg(runtime_root.join("cli.mjs"))
+        .arg("stop")
+        .current_dir(&runtime_root)
+        .env("AGENT_HUB_DATA_DIR", strip_windows_verbatim_prefix(data_dir))
+        .env("AGENT_HUB_HOST", "127.0.0.1")
+        .env("AGENT_HUB_PORT", settings.port.to_string())
+        .env_remove("AGENT_HUB_TOKEN")
+        .env_remove("AGENT_HUB_CONFIG")
+        .env_remove("AGENT_HUB_URL")
+        .env_remove("NODE_OPTIONS")
+        .stdin(Stdio::null())
+        .stdout(Stdio::null())
+        .stderr(Stdio::null());
+    #[cfg(windows)]
+    {
+        use std::os::windows::process::CommandExt;
+        stop.creation_flags(CREATE_NO_WINDOW);
+    }
+    let _ = stop.status();
+    stop_verified_local_hub(settings, runtime_paths);
+
+    // Windows could not remove the folder of the old app while its room ran in it. Only empty folders go.
+    #[cfg(windows)]
+    if let Some(programs) = runtime_root.parent().and_then(Path::parent) {
+        let old = programs.join("Agent Hub");
+        let _ = fs::remove_dir(old.join("runtime"));
+        let _ = fs::remove_dir(old);
+    }
+
+    matches!(
+        probe_health_with_timeout(settings.port, None, STARTUP_POLL_CONNECT_TIMEOUT),
+        Err(ProbeError::NotRunning)
+    )
 }
 
 fn stop_verified_local_hub(settings: &Settings, runtime_paths: &RuntimePaths) {
@@ -1276,7 +1397,15 @@ fn probe_health_with_timeout(
         .get("pid")
         .and_then(|v| v.as_u64())
         .and_then(|n| u32::try_from(n).ok());
-    Ok(HealthResponse { proof, pid })
+    let version = health
+        .get("version")
+        .and_then(|v| v.as_str())
+        .map(str::to_owned);
+    Ok(HealthResponse {
+        proof,
+        pid,
+        version,
+    })
 }
 
 fn login_with_token(
@@ -1766,9 +1895,9 @@ mod tests {
     fn strips_windows_verbatim_and_unc_prefixes_cleanly() {
         assert_eq!(
             strip_windows_verbatim_prefix(Path::new(
-                r"\\?\C:\Users\dev\AppData\Local\Agent Hub\runtime\src\server.mjs"
+                r"\\?\C:\Users\dev\AppData\Local\Utazora\runtime\src\server.mjs"
             )),
-            PathBuf::from(r"C:\Users\dev\AppData\Local\Agent Hub\runtime\src\server.mjs")
+            PathBuf::from(r"C:\Users\dev\AppData\Local\Utazora\runtime\src\server.mjs")
         );
         assert_eq!(
             strip_windows_verbatim_prefix(Path::new(r"\\?\UNC\server\share\dir")),
@@ -1780,9 +1909,9 @@ mod tests {
         );
         assert_eq!(
             strip_windows_verbatim_prefix(Path::new(
-                r"C:\Users\dev\AppData\Local\Agent Hub\runtime\src\server.mjs"
+                r"C:\Users\dev\AppData\Local\Utazora\runtime\src\server.mjs"
             )),
-            PathBuf::from(r"C:\Users\dev\AppData\Local\Agent Hub\runtime\src\server.mjs")
+            PathBuf::from(r"C:\Users\dev\AppData\Local\Utazora\runtime\src\server.mjs")
         );
         assert_eq!(
             strip_windows_verbatim_prefix(Path::new(r"\\server\share\dir")),
@@ -1805,8 +1934,8 @@ mod tests {
     #[test]
     fn runtime_paths_strip_windows_verbatim_prefixes_when_resolving() {
         let paths = RuntimePaths {
-            resource_dir: Some(PathBuf::from(r"\\?\C:\Users\dev\AppData\Local\Agent Hub")),
-            local_data_dir: Some(PathBuf::from(r"\\?\C:\Users\dev\AppData\Local\Agent Hub")),
+            resource_dir: Some(PathBuf::from(r"\\?\C:\Users\dev\AppData\Local\Utazora")),
+            local_data_dir: Some(PathBuf::from(r"\\?\C:\Users\dev\AppData\Local\Utazora")),
         };
         let builtin = paths.builtin_data_dir().unwrap();
         assert!(
@@ -1816,7 +1945,7 @@ mod tests {
         );
         assert_eq!(
             builtin,
-            PathBuf::from(r"C:\Users\dev\AppData\Local\Agent Hub")
+            PathBuf::from(r"C:\Users\dev\AppData\Local\Utazora")
                 .join("room")
                 .join("data")
         );
@@ -1848,6 +1977,79 @@ mod tests {
             );
             assert!(resolved_server.is_file());
         }
+    }
+
+    // Needs `node scripts/stage-desktop-runtime.mjs`, as every build and CI run does.
+    #[test]
+    fn a_computer_without_node_runs_the_room_with_the_node_of_the_app() {
+        let data = tempfile::tempdir().unwrap();
+        let paths = RuntimePaths {
+            resource_dir: Some(PathBuf::from(env!("CARGO_MANIFEST_DIR"))),
+            local_data_dir: Some(data.path().to_path_buf()),
+        };
+        // Nothing installed, or nothing that can run the room.
+        let unusable = vec![PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("Cargo.toml")];
+        for installed in [Vec::new(), unusable] {
+            let node = find_node_binary(installed, &paths).expect("the app has its own Node.js");
+            assert_eq!(probe_node_version(&node).map(|v| v.0), Some(24));
+            // Windows locks a running program, so it does not run from the install folder.
+            assert_eq!(node.starts_with(data.path()), cfg!(windows), "{node:?}");
+        }
+        // Someone who has Node.js keeps using it.
+        let own = bundled_node(&RuntimePaths::default()).unwrap();
+        assert_eq!(find_node_binary(vec![own.clone()], &paths), Some(own));
+    }
+
+    #[test]
+    fn terminals_need_a_newer_node_than_the_room() {
+        for version in [(22, 21, 0), (22, 22, 3), (24, 9, 0), (24, 11, 1), (25, 0, 0)] {
+            assert!(opens_terminals(version), "{version:?}");
+        }
+        for version in [(22, 13, 0), (22, 20, 9), (23, 11, 0), (24, 8, 0)] {
+            assert!(is_supported_node_version(version) && !opens_terminals(version), "{version:?}");
+        }
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn an_installed_node_without_terminals_gives_way_to_the_node_of_the_app() {
+        use std::os::unix::fs::PermissionsExt;
+        let data = tempfile::tempdir().unwrap();
+        let old = data.path().join("node");
+        fs::write(&old, "#!/bin/sh\necho v22.14.0\n").unwrap();
+        fs::set_permissions(&old, fs::Permissions::from_mode(0o755)).unwrap();
+        let with_own = RuntimePaths {
+            resource_dir: Some(PathBuf::from(env!("CARGO_MANIFEST_DIR"))),
+            local_data_dir: Some(data.path().to_path_buf()),
+        };
+        let node = find_node_binary(vec![old.clone()], &with_own).unwrap();
+        assert_eq!(probe_node_version(&node).map(|v| v.0), Some(24));
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn an_update_can_replace_node_while_the_room_runs() {
+        let install = tempfile::tempdir().unwrap();
+        let data = tempfile::tempdir().unwrap();
+        let installed = install.path().join("node.exe");
+        let staged = Path::new(env!("CARGO_MANIFEST_DIR")).join("runtime/node/x64/node.exe");
+        fs::copy(staged, &installed).unwrap();
+
+        let copy = copy_node(&installed, data.path()).unwrap();
+        let mut room = Command::new(&copy)
+            .args(["-e", "setInterval(() => {}, 1000)"])
+            .spawn()
+            .unwrap();
+        fs::write(&installed, "the next version").unwrap();
+        assert_eq!(copy_node(&installed, data.path()).unwrap(), copy);
+        assert_eq!(fs::read(&copy).unwrap(), b"the next version");
+        assert!(room.try_wait().unwrap().is_none(), "the room keeps running");
+
+        room.kill().unwrap();
+        room.wait().unwrap();
+        copy_node(&installed, data.path()).unwrap();
+        let files = fs::read_dir(data.path()).unwrap().count();
+        assert_eq!(files, 1, "the old copy is gone");
     }
 
     #[test]
@@ -2339,6 +2541,138 @@ mod tests {
             first_pid, second_pid,
             "Restart Local Hub must replace the running hub with a fresh process"
         );
+
+        drop(guard);
+        assert!(matches!(
+            probe_health_with_timeout(port, None, Duration::from_millis(300)),
+            Err(ProbeError::NotRunning)
+        ));
+    }
+
+    #[test]
+    fn only_plain_older_versions_count_as_older() {
+        for (version, older) in [
+            ("4.4.0", true),
+            ("4.10.2", true),
+            (env!("CARGO_PKG_VERSION"), false),
+            ("999.0.0", false),
+            ("4.4.0-beta.1", false),
+            ("", false),
+        ] {
+            assert_eq!(is_older_version(version), older, "{version}");
+        }
+    }
+
+    #[test]
+    fn a_room_from_before_an_update_gives_way_to_the_new_one() {
+        let probe = fixture_listener();
+        let port = probe.local_addr().unwrap().port();
+        drop(probe);
+
+        let repo_root = PathBuf::from(env!("CARGO_MANIFEST_DIR"))
+            .parent()
+            .expect("desktop crate lives under repo root")
+            .to_path_buf();
+        fn copy_tree(from: &Path, to: &Path) {
+            fs::create_dir_all(to).unwrap();
+            for entry in fs::read_dir(from).unwrap().flatten() {
+                let target = to.join(entry.file_name());
+                if entry.file_type().unwrap().is_dir() {
+                    copy_tree(&entry.path(), &target);
+                } else {
+                    fs::copy(entry.path(), target).unwrap();
+                }
+            }
+        }
+
+        // The same room, only with an older version number.
+        let old_app = tempfile::tempdir().unwrap();
+        copy_tree(&repo_root.join("src"), &old_app.path().join("src"));
+        for file in ["cli.mjs", "mcp-stdio.mjs"] {
+            fs::copy(repo_root.join(file), old_app.path().join(file)).unwrap();
+        }
+        fs::copy(
+            repo_root.join("package.json"),
+            old_app.path().join("package.json"),
+        )
+        .unwrap();
+        let config = old_app.path().join("src").join("config.mjs");
+        let text = fs::read_to_string(&config).unwrap();
+        let version = format!("VERSION = '{}'", env!("CARGO_PKG_VERSION"));
+        assert!(text.contains(&version));
+        fs::write(&config, text.replace(&version, "VERSION = '4.4.0'")).unwrap();
+
+        let config_dir = tempfile::tempdir().unwrap();
+        let local_data_dir = tempfile::tempdir().unwrap();
+        let settings = Settings {
+            port,
+            directory: None,
+            close_to_tray: true,
+        };
+        settings.save(config_dir.path(), false).unwrap();
+        let paths = |root: &Path| RuntimePaths {
+            resource_dir: Some(root.to_path_buf()),
+            local_data_dir: Some(local_data_dir.path().to_path_buf()),
+        };
+        let (old_paths, new_paths) = (paths(old_app.path()), paths(&repo_root));
+
+        struct HubGuard(Settings, RuntimePaths);
+        impl Drop for HubGuard {
+            fn drop(&mut self) {
+                stop_verified_local_hub(&self.0, &self.1);
+            }
+        }
+        let guard = HubGuard(settings, new_paths.clone());
+
+        let open = |runtime_paths: &RuntimePaths| {
+            let mut messages = Vec::new();
+            let room = connect_with_retry_budget(
+                config_dir.path(),
+                false,
+                runtime_paths,
+                Duration::from_secs(12),
+                || true,
+                |s| messages.push(s.message),
+            )
+            .expect("the room should open");
+            assert!(room.cookie.is_some());
+            let health = probe_health(port, None).ok().unwrap();
+            (health.version.unwrap(), health.pid.unwrap(), messages)
+        };
+        let data_dir = new_paths.builtin_data_dir().unwrap();
+
+        // The app before the update starts its room, and 4.4.0 did not look at versions.
+        let launched = launch_and_wait_for_health(
+            &LaunchSpec {
+                runtime_paths: &old_paths,
+                runtime_root: old_app.path(),
+                server_script: &old_app.path().join("src").join("server.mjs"),
+                data_dir: &data_dir,
+                port,
+            },
+            &generate_nonce_hex().unwrap(),
+        )
+        .ok()
+        .unwrap();
+        assert_eq!(launched.version.as_deref(), Some("4.4.0"));
+        let token = try_read_room_token(&data_dir).unwrap();
+
+        let (version, pid, messages) = open(&new_paths);
+        assert_eq!(version, env!("CARGO_PKG_VERSION"));
+        assert_ne!(Some(pid), launched.pid);
+        assert!(messages.iter().any(|m| m == "Restarting your local room…"));
+        assert_eq!(try_read_room_token(&data_dir).unwrap(), token);
+
+        // A room of the same version stays, and so does one that cannot prove it is ours.
+        let (_, same_pid, messages) = open(&new_paths);
+        assert_eq!(same_pid, pid);
+        assert!(!messages.iter().any(|m| m == "Restarting your local room…"));
+        let stranger = HealthResponse {
+            proof: Some("0".repeat(64)),
+            pid: Some(1),
+            version: Some("4.4.0".to_owned()),
+        };
+        assert!(!is_our_older_room(&stranger, &data_dir, "00"));
 
         drop(guard);
         assert!(matches!(

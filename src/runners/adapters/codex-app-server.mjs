@@ -1,4 +1,5 @@
 // Codex app-server adapter: one long-lived `codex app-server --stdio` JSON-RPC v2 session.
+import { planOf, readCodexLimits } from '../plan-limits.mjs';
 import { estimateTurnCost, resolveContextWindow } from '../presets.mjs';
 import { isInsideDir } from '../workspace.mjs';
 import { StdioSession, codexMcpFlags, emitToolResult, emitUsageEvent, normalizePlanItems, toolDuration } from './shared.mjs';
@@ -34,6 +35,7 @@ export class CodexAppServerSession extends StdioSession {
     super(opts, ['model', 'effort', 'approvalMode', 'planMode']);
     this.codexMcp = opts.codexMcp || {};
     this.readOnlyDirs = opts.readOnlyDirs || [];
+    this.requireResume = Boolean(opts.requireResume);
     this.initialized = false;
     this.threadReady = false;
     this.activeTurnId = null;
@@ -48,7 +50,13 @@ export class CodexAppServerSession extends StdioSession {
     this.turnReady = false;
     this.initInfo = null;
     this.lastError = '';
+    this.steerMissing = false; // an older server without turn/steer
+    this.steers = new Map(); // id -> { read, accepted }
+    this.steerCalls = new Set();
   }
+
+  /** null: not yet, the turn is still being set up. */
+  get canSteer() { return this.steerMissing ? false : this.busy && this.turnReady && this.activeTurnId ? true : null; }
 
   #request(method, params, timeoutMs = 30000) {
     return this.rpcRequest(method, params, { timeoutMs, jsonrpc: false, label: 'codex app-server' });
@@ -100,6 +108,7 @@ export class CodexAppServerSession extends StdioSession {
     this.earlyNotifications = null;
     this.turnReady = false;
     this.lastError = '';
+    this.steers.clear();
 
     const overrides = turnOpts?.overrides && typeof turnOpts.overrides === 'object' ? turnOpts.overrides : {};
     const effectiveMode = overrides.planMode === true ? 'plan' : overrides.approvalMode || this.config.approvalMode;
@@ -111,11 +120,7 @@ export class CodexAppServerSession extends StdioSession {
     try {
       await this.#ensureThread();
       const serviceTier = this.config.speed === 'fast' ? 'priority' : this.config.speed === 'ultrafast' ? 'ultrafast' : null;
-      const input = [{ type: 'text', text }];
-      for (const img of Array.isArray(turnOpts?.images) ? turnOpts.images : []) {
-        if (img?.path) input.push({ type: 'localImage', path: img.path });
-        else if (img?.base64 && img?.mime) input.push({ type: 'image', url: `data:${img.mime};base64,${img.base64}` });
-      }
+      const input = this.#input(text, turnOpts?.images);
       // RPC replies and notifications can arrive in the same read. Wait for
       // the authoritative turn id before accepting early usage or completion.
       this.earlyNotifications = [];
@@ -134,17 +139,60 @@ export class CodexAppServerSession extends StdioSession {
       this.turnReady = true;
       for (const [method, params] of early) this.#onNotification(method, params);
       if (turnRes?.turn?.status && turnRes.turn.status !== 'inProgress') this.#finishTurn(turnRes.turn);
+      if (this.canSteer) this.emit('steerable');
     } catch (err) {
       this.earlyNotifications = null;
       if (this.busy) { this.busy = false; this.emit('turn_end', this.#buildTurnEnd(false, err.message || 'codex app-server turn failed')); }
     }
   }
 
+  /**
+   * Give the running turn one more message. True: the server has it. It has read it at `steered`.
+   * `turn/steer`: https://learn.chatgpt.com/docs/app-server. A turn that took a steer does not end before it has
+   * read it, and says so with a userMessage item that carries our id (codex-rs, tag rust-v0.177.4, core/src/tasks/mod.rs).
+   */
+  async steer(id, text, { images } = {}) {
+    if (!this.canSteer) return false;
+    const entry = { read: false, accepted: false };
+    this.steers.set(id, entry);
+    const call = this.#request('turn/steer', { threadId: this.sessionId, clientUserMessageId: id, expectedTurnId: this.activeTurnId, input: this.#input(text, images) }, 10_000);
+    this.steerCalls.add(call);
+    try {
+      await call;
+      entry.accepted = true;
+      return true;
+    } catch (err) {
+      const why = String(err.message || err);
+      if (/timed out/.test(why)) return true; // It may have it: the end of the turn tells.
+      if (/unknown variant|unknown method|method not found/i.test(why)) this.steerMissing = true;
+      this.steers.delete(id);
+      return false;
+    } finally {
+      this.steerCalls.delete(call);
+    }
+  }
+
+  #noteRead(id) {
+    const entry = this.steers.get(id);
+    if (!entry || entry.read) return;
+    entry.read = true;
+    this.emit('steered', { id });
+  }
+
+  #input(text, images) {
+    const input = [{ type: 'text', text }];
+    for (const img of Array.isArray(images) ? images : []) {
+      if (img?.path) input.push({ type: 'localImage', path: img.path });
+      else if (img?.base64 && img?.mime) input.push({ type: 'image', url: `data:${img.mime};base64,${img.base64}` });
+    }
+    return input;
+  }
+
   async #ensureThread() {
     if (this.initialized && this.threadReady && this.sessionId) return;
     await this.runOnce(async () => {
       if (!this.initialized) {
-        this.initInfo = await this.#request('initialize', { clientInfo: { name: 'agent-hub', title: 'Agent Hub', version: '1.0.0' }, capabilities: { experimentalApi: false } });
+        this.initInfo = await this.#request('initialize', { clientInfo: { name: 'agent-hub', title: 'Utazora', version: '1.0.0' }, capabilities: { experimentalApi: false } });
         this.writeJson({ method: 'initialized' });
         this.initialized = true;
       }
@@ -153,7 +201,10 @@ export class CodexAppServerSession extends StdioSession {
         const baseParams = { cwd: this.cwd, model: this.config.model || null, approvalPolicy, sandbox: codexSandboxMode(this.config.approvalMode) };
         let res = null;
         if (this.sessionId) {
-          try { res = await this.#request('thread/resume', { threadId: this.sessionId, ...baseParams }); } catch { this.sessionId = null; }
+          try { res = await this.#request('thread/resume', { threadId: this.sessionId, ...baseParams }); } catch (err) {
+            if (this.requireResume) throw new Error(`Could not resume the original session: ${err.message}`);
+            this.sessionId = null;
+          }
         }
         if (!res) res = await this.#request('thread/start', { ...baseParams, developerInstructions: this.systemPrompt || null });
         this.sessionId = res?.thread?.id || this.sessionId;
@@ -169,8 +220,18 @@ export class CodexAppServerSession extends StdioSession {
             transport: 'codex-app-server', at: new Date().toISOString(),
           },
         });
+        this.#askLimits();
       }
     });
+  }
+
+  /** How full the plan is. Codex answers this without spending any of it. */
+  async #askLimits(timeoutMs = 10_000) {
+    if (!planOf(this.config)) return;
+    try {
+      const said = readCodexLimits(await this.#request('account/rateLimits/read', {}, timeoutMs));
+      if (said) this.emit('limits', said);
+    } catch { /* an older Codex, or an API key without a plan */ }
   }
 
   respondPermission(requestId, decision) {
@@ -232,12 +293,17 @@ export class CodexAppServerSession extends StdioSession {
       case 'item/tool/requestUserInput':
         return this.#askPermission(msg, 'user_input', 'AskUserQuestion', { questions: Array.isArray(p.questions) ? p.questions : [] }, { toolUseId: p.itemId || null });
       default:
-        this.writeJson({ id: msg.id, error: { code: -32601, message: `Agent Hub does not handle '${msg.method}'` } });
+        this.writeJson({ id: msg.id, error: { code: -32601, message: `Utazora does not handle '${msg.method}'` } });
     }
   }
 
   #onNotification(method, params) {
     if (method === 'thread/started') return; // The thread/start RPC identifies our thread.
+    if (method === 'account/rateLimits/updated') { // It belongs to the account, not to a turn.
+      const said = readCodexLimits(params);
+      if (said) this.emit('limits', said);
+      return;
+    }
     if ((params.threadId && params.threadId !== this.sessionId) || (params.thread?.id && params.thread.id !== this.sessionId)) return;
     if (!['warning', 'configWarning', 'error'].includes(method)) {
       if (!this.busy || !this.threadReady) return;
@@ -284,6 +350,7 @@ export class CodexAppServerSession extends StdioSession {
       }
       case 'item/started': {
         const item = params.item || {};
+        if (item.type === 'userMessage') return this.#noteRead(item.clientId);
         if (item.id) this.toolStartedAt.set(item.id, Date.now());
         const emitTool = (name, input) => { this.lastEmittedTool = true; this.emit('tool', { id: item.id, name, input, summary: summarizeToolInput(name, input) }); };
         if (item.type === 'commandExecution') emitTool('exec_command', { command: item.command, cwd: item.cwd });
@@ -296,6 +363,7 @@ export class CodexAppServerSession extends StdioSession {
       }
       case 'item/completed': {
         const item = params.item || {};
+        if (item.type === 'userMessage') return this.#noteRead(item.clientId);
         if (item.type === 'contextCompaction') return this.#compacted(item.id || 'compaction');
         const durationMs = toolDuration(this.toolStartedAt, item.id);
         if (item.type === 'agentMessage') {
@@ -377,17 +445,23 @@ export class CodexAppServerSession extends StdioSession {
 
   #finishTurn(turn) {
     if (!this.busy) return;
+    this.activeTurnId = null; // from here on a steer is refused
+    if (this.steerCalls.size) return void Promise.allSettled([...this.steerCalls]).then(() => this.#finishTurn(turn));
     this.busy = false;
-    this.activeTurnId = null;
     this.#setModel(turn?.model);
     const status = turn.status || 'completed';
     const ok = status === 'completed';
+    if (ok) for (const [id, steer] of this.steers) if (steer.accepted) this.#noteRead(id);
     const details = [];
     const addDetail = (val) => { const s = String(val || '').slice(0, 240); if (s && !details.some((d) => d.includes(s))) details.push(s); };
     if (turn.error?.message) details.push(String(turn.error.message));
     if (turn.error?.codexErrorInfo) addDetail(typeof turn.error.codexErrorInfo === 'string' ? turn.error.codexErrorInfo : JSON.stringify(turn.error.codexErrorInfo));
     if (turn.error?.additionalDetails) addDetail(turn.error.additionalDetails);
     if (!details.length && this.lastError) details.push(this.lastError);
-    this.emit('turn_end', this.#buildTurnEnd(ok, ok ? null : details.join(' — ') || (status === 'interrupted' ? 'Interrupted by the human.' : `turn ${status}`)));
+    const end = this.#buildTurnEnd(ok, ok ? null : details.join(' — ') || (status === 'interrupted' ? 'Interrupted by the human.' : `turn ${status}`));
+    if (ok || turn.error?.codexErrorInfo !== 'usageLimitExceeded') return void this.emit('turn_end', end);
+    // First ask which limit it was and when it opens again.
+    this.emit('limits', { windows: [], reached: { id: '', label: '', resetsAt: null, at: new Date().toISOString() } });
+    this.#askLimits(3000).finally(() => this.emit('turn_end', { ...end, limitReached: true }));
   }
 }

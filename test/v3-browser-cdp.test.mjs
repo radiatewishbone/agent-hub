@@ -95,7 +95,7 @@ async function startMockCdpServer() {
     const { id, method, params = {} } = msg;
     calls.push({ method, params });
 
-    if (method === 'Page.enable' || method === 'Runtime.enable' || method === 'Log.enable' || method === 'Network.enable') {
+    if (method.endsWith('.enable') || ['Browser.setDownloadBehavior', 'Page.setInterceptFileChooserDialog'].includes(method)) {
       return sendJson(socket, { id, result: {} });
     }
 
@@ -839,7 +839,7 @@ test('v3.7.0 MCP 6 browser tools over POST /mcp (2026-07-28): inline image block
     assert.equal(imgBlock.mimeType, 'image/png');
     assert.equal(imgBlock.data, FULL_PNG_B64);
 
-    // Verify posted screenshot is readable via Agent Hub screenshot endpoint
+    // Verify posted screenshot is readable via Utazora screenshot endpoint
     const fetchedShot = await fetch(`${ctx.url}/api/messages/${sc.posted_seq}/screenshot?index=0`, {
       headers: ctx.ownerHeaders,
     });

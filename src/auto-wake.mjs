@@ -12,6 +12,7 @@ import path from 'node:path';
 import { normalizeAgent, normalizeChannel, nowIso } from './config.mjs';
 import { mentionPattern, mentionText } from './public/assets/mentions.js';
 import { resolveCommand } from './runners/env.mjs';
+import { accountFolder } from './runners/plan-limits.mjs';
 import { PROVIDERS } from './runners/schema.mjs';
 import { detectWorktreeKey, normalizeWorktreeKey } from './worktrees.mjs';
 
@@ -24,6 +25,7 @@ export const DEFAULT_AUTO_WAKE_CONFIG = Object.freeze({
 
 const DEFAULT_COOLDOWN_MS = 5000;
 const MAX_WAKE_DELAY_MS = 30_000;
+const JUST_SPOKE_MS = 3 * 60_000;
 const CIRCUIT_BREAKER_THRESHOLD = 3;
 const CLI_DETECT_CACHE_TTL_MS = 30_000;
 const MAX_STOP_CONTINUATIONS = 2;
@@ -196,7 +198,7 @@ function extractRawMentionTokens(text) {
   return out;
 }
 
-function pickApprovalModeForProvider(providerId) {
+export function pickApprovalModeForProvider(providerId) {
   const allowed = PROVIDERS[providerId]?.approvalModes || [];
   return ['auto_safe', 'auto-edits', 'ask'].find((m) => allowed.includes(m)) || allowed[0] || 'ask';
 }
@@ -239,6 +241,7 @@ export class AutoWakeEngine {
     this.claimedSeq = new Map();
     this.lastWokenSeq = new Map();
     this.agentLastWokenSeq = new Map();
+    this.lastSpokeAt = new Map();
     this.channelHops = new Map();
     this.lastWakeAt = new Map();
     this.consecutiveFailures = new Map();
@@ -443,6 +446,7 @@ export class AutoWakeEngine {
       if (
         cliId &&
         cId.startsWith(`${cliId}-`) &&
+        !accountFolder(c) && // @claude is the first account, never the one that is called @claude-work
         (!cRole || cRole === cId || cRole === cliDefaultRole || cRole === cliId || cRole === cleanHandle(c.provider))
       ) {
         return true;
@@ -506,9 +510,29 @@ export class AutoWakeEngine {
     return Boolean(clean && Object.hasOwn(this.settings.per_agent, clean) && this.settings.per_agent[clean] === true);
   }
 
-  #isShadowCloneBlocked(targetId, resolved, { manual = false } = {}) {
+  /** Its own window is open and in the middle of something: a task it reported, or files it claimed. */
+  #isBusyElsewhere(dbAgent, claimOwners = null) {
+    if (!dbAgent || dbAgent.status === 'offline' || dbAgent.status === 'idle') return false;
+    if (dbAgent.status === 'working' || dbAgent.status === 'busy') return true;
+    return (claimOwners || this.#claimOwners()).has(dbAgent.id);
+  }
+
+  #claimOwners() {
+    return new Set((this.db?.listClaims?.({ status: 'active' }) || []).map((c) => c.owner));
+  }
+
+  /** You called it by name, its own window is idle or closed, and its CLI is on this computer: it answers here. */
+  #answersHere(targetId, dbAgent, cliFound, claimOwners = null) {
+    const clean = cleanHandle(targetId);
+    return Boolean(cliFound && resolveCliSpec(clean) && !dbAgent?.metadata?.teammate) &&
+      this.#isPerAgentEnabled(clean, null) && !this.hasActivePushSubscriber(clean) && !this.#isBusyElsewhere(dbAgent, claimOwners);
+  }
+
+  /** `called`: a person or a built-in agent named it. Two apps that work in their own windows never start copies of each other. */
+  #isShadowCloneBlocked(targetId, resolved, { manual = false, called = false } = {}) {
     if (manual || !this.#hasExternalAgentFor(targetId, resolved?.dbAgent)) return false;
-    return !this.#isExplicitPerAgentOptIn(targetId) && resolved?.managed?.config?.id !== targetId;
+    if (this.#isExplicitPerAgentOptIn(targetId) || resolved?.managed?.config?.id === targetId) return false;
+    return !(called && this.#answersHere(targetId, resolved?.dbAgent, resolved?.cliFound));
   }
 
   #isManagedRunnerKickedInRoster(roster, targetId, managed = null, kickedSetOverride = null, memberSetOverride = null) {
@@ -783,7 +807,8 @@ export class AutoWakeEngine {
       this.circuitOpen.set(targetId, true);
       if (fatalAuth && clean !== targetId) this.circuitOpen.set(clean, true);
       const managedId = this.managedIdByTarget.get(targetId) || (this.autoCreatedRunners.has(clean) ? clean : null);
-      if (managedId && this.autoCreatedRunners.has(managedId) && typeof this.runnerManager?.updateAgent === 'function') {
+      // The runner already holds an agent without a sign-in, and lets it go on afterwards.
+      if (!fatalAuth && managedId && this.autoCreatedRunners.has(managedId) && typeof this.runnerManager?.updateAgent === 'function') {
         try {
           this.runnerManager.updateAgent(managedId, { enabled: false });
         } catch {
@@ -858,7 +883,8 @@ export class AutoWakeEngine {
     const defaultHuman = this.config?.defaultHuman || 'human';
     const aliases = this.config?.aliases || {};
     const senderClean = cleanHandle(msg.sender);
-    const rawTokens = extractRawMentionTokens(`${msg.subject || ''}\n${msg.body || ''}`);
+    // Text from outside calls nobody. Only the AIs that the message was given to count.
+    const rawTokens = msg.meta?.outside ? [] : extractRawMentionTokens(`${msg.subject || ''}\n${msg.body || ''}`);
     const rawToList = Array.isArray(msg.to) ? msg.to : [];
     const rawMentionsList = Array.isArray(msg.mentions) ? msg.mentions : [];
     const isAllToken = (v) => ALL_TOKENS.has(cleanHandle(v));
@@ -958,8 +984,13 @@ export class AutoWakeEngine {
     return this.db?.getChannel?.(channel)?.workspace_id || 'default';
   }
 
-  #watermarkKey(workspaceId, channel, agentId) {
-    return `${workspaceId}:${channel}:${agentId}`;
+  // A message from outside is answered on its own, so it neither replaces nor covers what is said in the room.
+  #watermarkKey(workspaceId, channel, agentId, msg = null) {
+    return `${workspaceId}:${channel}:${agentId}${msg?.meta?.outside ? ':outside' : ''}`;
+  }
+
+  #wakeKey(agentId, msg) {
+    return `${agentId}#${msg.channel}${msg.meta?.outside ? `#${msg.seq}` : ''}`;
   }
 
   #rosterOrDefault(channel, workspaceId) {
@@ -1032,6 +1063,7 @@ export class AutoWakeEngine {
 
     const defaultHuman = this.config?.defaultHuman || 'human';
     const isHuman = msg.meta?.actor === 'human' || (msg.sender === defaultHuman && !msg.meta?.managed);
+    if (!isHuman && msg.sender && !onlyTarget) setCapped(this.lastSpokeAt, msg.sender, Date.now());
     if (isHuman && !onlyTarget) this.channelHops.set(msg.channel, 0);
     if (msg.kind === 'status' || msg.kind === 'alert' || msg.kind === 'system') return outcomes;
 
@@ -1094,7 +1126,8 @@ export class AutoWakeEngine {
         outcomes.push({ agent: targetId, status: 'already_handled', reason: 'waiter', via: 'auto_wake' });
         continue;
       }
-      if (this.#isShadowCloneBlocked(targetId, resolved)) {
+      const called = (isHuman || fromManaged) && !viaBroadcastAll;
+      if (this.#isShadowCloneBlocked(targetId, resolved, { called })) {
         if (this.hasActivePushSubscriber(targetId)) {
           outcomes.push({ agent: targetId, status: 'already_handled', reason: 'push', via: 'auto_wake' });
         } else if (resolved.cliFound && resolveCliSpec(targetId)) {
@@ -1109,7 +1142,8 @@ export class AutoWakeEngine {
         continue;
       }
       // A paused built-in agent would not answer with Auto-Wake on either, so its pause is the reason to give.
-      const pauseReason = this.#pauseReasonFor(resolved.managed, { checkDisabled: true });
+      let pauseReason = this.#pauseReasonFor(resolved.managed, { checkDisabled: true });
+      if (pauseReason === 'auth_paused' && isHuman && !viaBroadcastAll && this.runnerManager.askSignedOutAgent?.(resolved.managed.config.id, msg)) pauseReason = null;
       if ((!this.settings.enabled || !this.#isPerAgentEnabled(targetId, resolved.cli?.id)) && !(resolved.managed && pauseReason)) {
         recordBlocked(targetId, 'auto_wake_disabled', viaBroadcastAll);
         continue;
@@ -1120,7 +1154,7 @@ export class AutoWakeEngine {
         recordBlocked(targetId, pauseReason, viaBroadcastAll);
         continue;
       }
-      if ((this.lastWokenSeq.get(this.#watermarkKey(workspaceId, msg.channel, targetId)) || 0) >= msg.seq) continue;
+      if ((this.lastWokenSeq.get(this.#watermarkKey(workspaceId, msg.channel, targetId, msg)) || 0) >= msg.seq) continue;
       if (this.#isClaimed(targetId, msg)) continue;
       if (this.circuitOpen.get(targetId)) {
         recordBlocked(targetId, 'circuit_open', viaBroadcastAll, 'failed', true);
@@ -1131,7 +1165,7 @@ export class AutoWakeEngine {
         continue;
       }
 
-      const pendingKey = `${targetId}#${msg.channel}`;
+      const pendingKey = this.#wakeKey(targetId, msg);
       if (this.inFlight.has(targetId)) {
         this.queuedAfterInFlight.set(pendingKey, { targetId, msg, isHuman, viaBroadcastAll });
         outcomes.push({ agent: targetId, status: 'queued', via: 'auto_wake' });
@@ -1142,7 +1176,9 @@ export class AutoWakeEngine {
       const elapsedMs = Math.max(0, Date.now() - lastWake);
       const remaining = lastWake ? Math.max(0, this.cooldownMs - elapsedMs) : 0;
       const rawGrace = this.settings.grace_ms;
-      const delayMs = Math.max(rawGrace, Math.min(MAX_WAKE_DELAY_MS, remaining));
+      // An app that just wrote here is probably still in its turn and may read this by itself, so it gets longer.
+      const justSpoke = this.#hasExternalAgentFor(targetId, resolved.dbAgent) && Date.now() - (this.lastSpokeAt.get(targetId) || 0) < JUST_SPOKE_MS;
+      const delayMs = Math.max(justSpoke ? Math.min(MAX_WAKE_DELAY_MS, rawGrace * 8) : rawGrace, Math.min(MAX_WAKE_DELAY_MS, remaining));
       // CE-13: reject invalid delay (including negative grace_ms) before mutating an active pending wake.
       if (!Number.isFinite(rawGrace) || rawGrace < 0 || delayMs > MAX_WAKE_DELAY_MS || delayMs < 0 || !Number.isFinite(delayMs)) {
         recordBlocked(targetId, 'invalid_wake_delay', viaBroadcastAll);
@@ -1156,6 +1192,7 @@ export class AutoWakeEngine {
         existing.channel = msg.channel;
         existing.seqs.push(msg.seq);
         existing.isHuman = existing.isHuman || isHuman;
+        existing.called = existing.called || called;
         existing.viaBroadcastAll = Boolean(existing.viaBroadcastAll && viaBroadcastAll);
         existing.rawTarget = rawTarget;
       }
@@ -1167,6 +1204,7 @@ export class AutoWakeEngine {
         channel: msg.channel,
         seqs: [msg.seq],
         isHuman,
+        called,
         pushActive,
         viaBroadcastAll,
         rawTarget,
@@ -1194,7 +1232,7 @@ export class AutoWakeEngine {
     if (this.closed) return;
     const { msg, isHuman } = entry;
     const workspaceId = this.#workspaceForChannel(msg.channel);
-    const wmKey = this.#watermarkKey(workspaceId, msg.channel, targetId);
+    const wmKey = this.#watermarkKey(workspaceId, msg.channel, targetId, msg);
     const resolvedNow = this.resolveTarget(targetId);
     const roster = this.db?.getChannelRoster?.(msg.channel, workspaceId) || null;
     const cancel = (reason, phase = 'cancelled') =>
@@ -1203,7 +1241,7 @@ export class AutoWakeEngine {
     if (this.#isRosterBlocked(roster, targetId, resolvedNow, { rawTarget: entry.rawTarget || targetId, viaBroadcastAll: Boolean(entry.viaBroadcastAll) })) {
       return cancel('channel_roster_blocked');
     }
-    if (this.#isShadowCloneBlocked(targetId, resolvedNow, { manual: false })) return cancel('external_app_protected');
+    if (this.#isShadowCloneBlocked(targetId, resolvedNow, { called: entry.called })) return cancel('external_app_protected', 'blocked');
     const pauseReason = this.#pauseReasonFor(resolvedNow?.managed);
     if (pauseReason) return cancel(pauseReason);
     if (!this.settings.enabled || !this.#isPerAgentEnabled(targetId, resolveCliSpec(targetId)?.id)) return cancel('disabled');
@@ -1212,10 +1250,10 @@ export class AutoWakeEngine {
     if (this.circuitOpen.get(targetId)) return cancel('circuit_open', 'failed');
     if (this.#isHopCapReached(msg, isHuman)) return cancel('max_hops_reached');
     if (this.inFlight.has(targetId)) {
-      this.queuedAfterInFlight.set(`${targetId}#${msg.channel}`, entry);
+      this.queuedAfterInFlight.set(this.#wakeKey(targetId, msg), entry);
       return;
     }
-    await this.#executeWake(targetId, msg, { manual: false, isHuman });
+    await this.#executeWake(targetId, msg, { manual: false, isHuman, called: entry.called });
   }
 
   /** Explicit 1-click "Wake now": bypasses grace, cooldown, toggles, and resets circuit breaker. */
@@ -1284,13 +1322,14 @@ export class AutoWakeEngine {
     return this.#executeWake(targetId, msg, { manual: true, isHuman: true });
   }
 
-  #ensureManagedRunnerFor(resolved, channel, { manual = false } = {}) {
+  #ensureManagedRunnerFor(resolved, channel, { manual = false, called = false } = {}) {
     if (!this.runnerManager) throw new Error('Managed runners are disabled (AGENT_HUB_RUNNERS=0)');
     const targetId = resolved.id;
     const wsId = this.#workspaceForChannel(channel);
     const roster = this.db?.getChannelRoster?.(channel, wsId) || null;
 
-    if (!manual && this.#isShadowCloneBlocked(targetId, resolved, { manual: false })) {
+    const blocked = this.#isShadowCloneBlocked(targetId, resolved, { manual, called });
+    if (blocked) {
       throw new Error(`External MCP app @${targetId} owns this handle (shadow CLI clone blocked)`);
     }
     let existing = resolved.managed || this.#findManagedRunnerFor(targetId, resolved.cli);
@@ -1300,9 +1339,6 @@ export class AutoWakeEngine {
 
     if (existing) {
       const id = existing.config.id;
-      if (!manual && id !== targetId && this.#hasExternalAgentFor(targetId, resolved.dbAgent) && !this.#isExplicitPerAgentOptIn(targetId)) {
-        throw new Error(`Managed runner @${id} cannot steal @${targetId} from external MCP app`);
-      }
       if (!manual && existing.state?.auth_paused) throw new Error(`Managed runner @${id} is paused after auth error`);
 
       const patch = {};
@@ -1358,11 +1394,11 @@ export class AutoWakeEngine {
     return created;
   }
 
-  async #executeWake(targetId, msg, { manual = false, isHuman = false } = {}) {
+  async #executeWake(targetId, msg, { manual = false, isHuman = false, called = false } = {}) {
     if (this.closed) return { ok: false, agent: targetId, reason: 'closed' };
     const channel = msg.channel || 'general';
     const seq = msg.seq ?? null;
-    const wmKey = this.#watermarkKey(this.#workspaceForChannel(channel), channel, targetId);
+    const wmKey = this.#watermarkKey(this.#workspaceForChannel(channel), channel, targetId, msg);
     const prevWm = this.lastWokenSeq.get(wmKey) || 0;
     const prevAgentWm = this.agentLastWokenSeq.get(targetId) || 0;
 
@@ -1375,7 +1411,7 @@ export class AutoWakeEngine {
       this.#emitWakeStatus({ agent: targetId, channel, seq, phase: 'waking', ...(manual ? { manual: true } : {}) });
 
       if (this.runnerManager?.paused) throw new Error('Managed runners are paused');
-      const managed = this.#ensureManagedRunnerFor(this.resolveTarget(targetId), channel, { manual });
+      const managed = this.#ensureManagedRunnerFor(this.resolveTarget(targetId), channel, { manual, called });
       const managedId = managed?.config?.id || targetId;
 
       this.activeWakeTargets.set(managedId, targetId);
@@ -1449,18 +1485,18 @@ export class AutoWakeEngine {
         Date.now() - seenMs <= onlineWindowMs &&
         ['online', 'working', 'busy'].includes(rec.dbAgent?.status || '');
       if (rec.dbAgent?.metadata?.teammate) {
-        return extOnline ? { state: 'listening', detail: 'Has Agent Hub open.' } : { state: 'manual', detail: 'Sees messages when they open Agent Hub.' };
+        return extOnline ? { state: 'listening', detail: 'Has Utazora open.' } : { state: 'manual', detail: 'Sees messages when they open Utazora.' };
       }
-      if (extOnline) return { state: 'listening', detail: 'Its app is open. It sees messages when it next checks Agent Hub, and Auto-Wake does not start a second copy.' };
+      if (extOnline) return { state: 'listening', detail: 'Working in its own app. It sees messages when it next checks Utazora.' };
       return {
         state: 'manual',
         detail: wakeable && resolveCliSpec(id) && !this.runnerManager?.paused
-          ? 'Its app is not connected. It sees messages when it next checks Agent Hub, or you can start its CLI as a second agent.'
-          : 'Its app is not connected. It sees messages when it next checks Agent Hub.',
+          ? 'Its app is not connected. It sees messages when it next checks Utazora, or you can start its CLI as a second agent.'
+          : 'Its app is not connected. It sees messages when it next checks Utazora.',
       };
     }
     if (waiterActive) return { state: 'listening', detail: listeningDetail };
-    if (authPaused) return { state: 'manual', detail: 'It could not sign in. Sign in to its CLI again or check its API key in Agents, then click Wake.' };
+    if (authPaused) return { state: 'manual', detail: 'It is not signed in. Sign in to its CLI, or check its API key in Agents, then ask it again.' };
     if (budgetPaused) return { state: 'manual', detail: 'It reached its spending cap. Raise or clear the cap in Agents.' };
     if (managedListeningInChannel) {
       return {
@@ -1473,11 +1509,11 @@ export class AutoWakeEngine {
       return { state: 'auto_wake', detail: 'Idle. An @mention starts it.' };
     }
     if (wakeable && this.runnerManager?.paused) return { state: 'manual', agentsPaused: true, detail: 'All agents are paused. Resume them in Settings, under Safety & Approvals.' };
-    if (wakeable && !runnersAvailable) return { state: 'manual', detail: 'Built-in agents are off, so Agent Hub cannot start it.' };
+    if (wakeable && !runnersAvailable) return { state: 'manual', detail: 'Built-in agents are off, so Utazora cannot start it.' };
     if (wakeable && circuitOpen) return { state: 'manual', detail: 'Its last wakes failed, so Auto-Wake stopped trying. Click Wake to retry.' };
     if (wakeable && !this.settings.enabled) return { state: 'manual', detail: 'Auto-Wake is off. Turn it on, or click Wake to start it.' };
     if (wakeable && !perAgentEnabled) return { state: 'manual', detail: 'Auto-Wake is off for this agent. Click Wake to start it.' };
-    return { state: 'manual', detail: 'Its app is not connected. It sees messages when it next checks Agent Hub.' };
+    return { state: 'manual', detail: 'Its app is not connected. It sees messages when it next checks Utazora.' };
   }
 
   getReachability(arg1 = {}, arg2 = null) {
@@ -1567,6 +1603,7 @@ export class AutoWakeEngine {
       addWithSpec(rId, spec, { managed_id: mapped?.config?.id || null, managed: mapped });
     }
 
+    const claimOwners = this.#claimOwners();
     const agents = [];
     for (const rec of entries.values()) {
       const { id, cli_id: cliId, managed } = rec;
@@ -1578,10 +1615,11 @@ export class AutoWakeEngine {
       const wakeable = Boolean(cliId || managedId);
       const externalApp = this.#hasExternalAgentFor(id, rec.dbAgent);
       const exactManaged = managed?.config?.id === id ? managed : null;
-      const effectiveManaged = exactManaged || (!externalApp ? managed : null);
+      const answersHere = externalApp && this.#answersHere(id, rec.dbAgent, Boolean(cliId), claimOwners);
+      const effectiveManaged = exactManaged || (!externalApp || answersHere ? managed : null);
       const authPaused = Boolean(effectiveManaged?.state?.auth_paused || (rec.dbAgent?.metadata?.managed && rec.dbAgent?.metadata?.auth_paused));
       const budgetPaused = Boolean(effectiveManaged?.state?.budget_paused);
-      const isExternalUnopted = externalApp && !this.#isExplicitPerAgentOptIn(id) && !exactManaged;
+      const isExternalUnopted = externalApp && !answersHere && !this.#isExplicitPerAgentOptIn(id) && !exactManaged;
 
       let membership = 'default';
       if (kickedSet.has(id)) membership = 'kicked';
@@ -1657,7 +1695,7 @@ export class AutoWakeEngine {
   // ---------------- P3 Turn-Boundary HTTP Hook Handlers (<2ms) ----------------
 
   #formatHookMentions(agentId, messages) {
-    const header = `[Agent Hub] ${messages.length} unread @mention${messages.length === 1 ? '' : 's'} for @${agentId}:`;
+    const header = `[Utazora] ${messages.length} unread @mention${messages.length === 1 ? '' : 's'} for @${agentId}:`;
     const lines = [header];
     let chars = header.length;
     let last;
@@ -1801,7 +1839,7 @@ export class AutoWakeEngine {
     const c = conflicts[0];
     const expirySuffix = c.expires_at ? `, expires ${c.expires_at}` : '';
     const wtSuffix = callerWt !== 'main' ? ` in worktree '${callerWt}'` : '';
-    const reason = `Agent Hub file lock conflict: @${c.owner} holds an active exclusive lease on '${c.matched_pattern || c.scope_key}' (scope '${c.scope_key}'${expirySuffix})${wtSuffix}. Coordinate in Agent Hub or edit a different file.`;
+    const reason = `Utazora file lock conflict: @${c.owner} holds an active exclusive lease on '${c.matched_pattern || c.scope_key}' (scope '${c.scope_key}'${expirySuffix})${wtSuffix}. Coordinate in Utazora or edit a different file.`;
     const hookSpecificOutput = { hookEventName: 'PreToolUse', permissionDecision: 'deny', permissionDecisionReason: reason };
     return cursorFormat ? { permission: 'deny', user_message: reason, hookSpecificOutput } : { hookSpecificOutput };
   }

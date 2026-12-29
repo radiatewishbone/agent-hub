@@ -1,5 +1,5 @@
 /**
- * Agent Hub v3.5.0 — Multi-Human Teammate Invite Links, 1-Click Scope Run-in-Worktree,
+ * Utazora v3.5.0 — Multi-Human Teammate Invite Links, 1-Click Scope Run-in-Worktree,
  * and Readable SOUL.md Room Persona Memory verification suite.
  */
 import assert from 'node:assert/strict';
@@ -31,7 +31,7 @@ function rmSafe(dir) {
 function initTempGitRepo(dir) {
   execFileSync('git', ['init', '-b', 'main'], { cwd: dir, stdio: 'ignore' });
   execFileSync('git', ['config', 'user.email', 'test@agent-hub.local'], { cwd: dir, stdio: 'ignore' });
-  execFileSync('git', ['config', 'user.name', 'Agent Hub Test'], { cwd: dir, stdio: 'ignore' });
+  execFileSync('git', ['config', 'user.name', 'Utazora Test'], { cwd: dir, stdio: 'ignore' });
   fs.writeFileSync(path.join(dir, '.gitignore'), '.env.local\nnode_modules/\n', 'utf8');
   fs.writeFileSync(path.join(dir, 'README.md'), '# Multiplayer Repo\n', 'utf8');
   fs.mkdirSync(path.join(dir, 'src'), { recursive: true });
@@ -334,7 +334,9 @@ test('v3.5.0 GET /join, POST /api/auth/invite, currentActor identity & owner coo
     assert.equal(badJoin.status, 401);
     assert.match(badJoin.headers.get('content-type') || '', /text\/html/i);
     assert.match(badJoin.headers.get('content-security-policy') || '', /script-src 'self'/);
-    assert.match(badJoin.text, /Invalid, expired, or revoked invite link\./);
+    assert.match(badJoin.text, /<html[^>]* data-notice="invite"/);
+    const badCode = await ctx.req('GET', '/pair?code=000000', undefined, { cookie: '', redirect: 'manual' });
+    assert.deepEqual([badCode.status, badCode.headers.get('cache-control'), /<html[^>]* data-notice="code"/.test(badCode.text)], [401, 'no-store', true]);
 
     // Valid GET /join sets HttpOnly SameSite=Lax invite cookie, registers teammate agent, and 302 -> /
     const goodJoin = await ctx.req('GET', `/join?invite=${encodeURIComponent(rawToken)}`, undefined, {

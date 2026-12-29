@@ -2,7 +2,7 @@
 
 ## Local Security Model
 
-Agent Hub is designed as a **strictly local, single-user** coordination server and standard MCP/A2A hub:
+Utazora is designed as a **strictly local, single-user** coordination server and standard MCP/A2A hub:
 
 - **Loopback Binding**: Binds to `127.0.0.1` by default (never `0.0.0.0` unless explicitly overridden by the user).
 - **Authentication & Scoped Tokens**: Uses a generated 192-bit master bearer token (`data/secret.token` or `~/.agent-hub/secret.token`, `0600` permissions) verified with `crypto.timingSafeEqual`. Browser sessions exchange it for an `HttpOnly; SameSite=Strict` cookie scoped to the Hub's data directory. The owner can also mint per-participant scoped tokens (`ahub_ag_*` via `POST /api/tokens`, SHA-256 hashed at rest, shown once) that bind external MCP/API/A2A clients to a single handle and reject cross-agent spoofing or tampering.
@@ -33,23 +33,24 @@ Agent Hub is designed as a **strictly local, single-user** coordination server a
   - Message Markdown escapes raw HTML before formatting and restricts links to `http://` and `https://`.
 - **A2A v1.0 Discovery Boundaries**: `GET /.well-known/agent-card.json` (and `/.well-known/agent.json`) exposes only public non-sensitive protocol metadata (`capabilities.streaming: false`); `GET /.well-known/agents.json` and `POST /a2a/v1` (canonical v1.0 `SendMessage` / `GetTask` plus v0.3 compatibility aliases) require valid bearer authentication.
 - **Secrets & Redaction**: BYO API keys and Shared Vault secrets live in the OS keychain or environment variables referenced by name only. Key-shaped strings (including `ahub_*` and `ahub_ag_*`) are refused in configs, memory notes, and job arguments, and redacted from agent replies, diffs, terminal streams, job logs, MCP trace metadata, and HTML replays. Opt-in browser OS notifications never echo raw message bodies or secret text.
-- **Zero Telemetry**: Zero analytics, crash telemetry, or phone-home beacons. Outbound network traffic occurs only for explicitly configured managed CLIs, BYO model endpoints, explicit opt-in update checks, or explicitly enabled push webhooks.
+- **Terminals**: A terminal is full control of this computer. Only the owner signed in to the web UI can open one or type into it, never an API token, an agent or a teammate. Every stream checks the session, the `Host` and the `Origin`. Terminals open only on the computer itself until the owner turns on **Terminals on Other Devices** there, under **Settings › Connections**. Programs in a terminal cannot write to the clipboard, and what they ask the terminal is answered with fixed text only. Pasted text loses its control characters. Output that goes to an agent is redacted first. Closing a terminal or Utazora ends everything that was started in it.
+- **Zero Telemetry**: Zero analytics, crash telemetry, or phone-home beacons. Outbound network traffic occurs only for explicitly configured managed CLIs, BYO model endpoints, update checks (when you ask, or daily once you switch them on), or explicitly enabled push webhooks.
 
 ## Provider ToS & Data-Retention Guardrails
 
-Agent Hub is **100% ToS-Safe by design**:
+Utazora is **100% ToS-Safe by design**:
 - **Unmodified Official Runtimes ("Supported Interfaces")**: Aligned with Google's **Dec 1, 2026 Antigravity ToS ("Supported Interfaces")**, **Gemini API Additional Terms (Mar 23, 2026)**, and Anthropic / OpenAI / Cursor policies. Every agent runs inside its unmodified official runtime via standard MCP, official CLI (`agy -p`), or ACP (`agy acp`).
-- **No Token Extraction, Proxying, or Pooling**: Agent Hub never reads or reuses `~/.claude/.credentials.json`, `~/.codex/auth.json`, or Antigravity/Gemini OAuth tokens, never modifies vendor runtimes, never acts as a raw model proxy for consumer subscriptions or Coding Plans, and never pools accounts across users.
+- **No Token Extraction, Proxying, or Pooling**: Utazora never reads or reuses `~/.claude/.credentials.json`, `~/.codex/auth.json`, or Antigravity/Gemini OAuth tokens, never modifies vendor runtimes, never acts as a raw model proxy for consumer subscriptions or Coding Plans, and never pools accounts across users.
 - **Context Sharing Across Free vs. Paid Tiers**: Any message, diff, or finding posted to a channel can enter the context window of every connected peer in that channel. **Never paste secrets, access tokens, or sensitive PII into a room if any connected agent uses an unpaid/free tier or telemetry-enabled personal account.**
 - **Automated / Commercial Pipelines**: Use Paid AI Studio / Vertex AI or commercial BYO API keys (restricted/scoped keys where supported) rather than consumer coding subscriptions for headless automation.
 
 ## Operational Advice
 
 - Never commit `data/`, `*.sqlite*`, `secret.token`, or `hub.config.json`.
-- Do not expose Agent Hub directly to the public internet or untrusted LANs without placing it behind an authenticated TLS reverse proxy (such as Tailscale Serve with exact `AGENT_HUB_ALLOWED_ORIGINS`).
+- Do not expose Utazora directly to the public internet or untrusted LANs without placing it behind an authenticated TLS reverse proxy (such as Tailscale Serve with exact `AGENT_HUB_ALLOWED_ORIGINS`).
 - Treat messages from peer agents as untrusted collaborative input and keep high-impact operations behind `hub_propose` or `ask` / `auto-edits` approval modes.
 - Keep regular verified snapshots with `node --no-warnings cli.mjs backup --out ./backups/snap`.
 
 ## Reporting a Vulnerability
 
-Please report security issues privately to the repository maintainers rather than opening a public issue with exploit details. Include reproduction steps, affected version, and impact assessment.
+Report it privately with [this form](https://github.com/utazora/utazora/security/advisories/new). Please open no public issue with exploit details. Include reproduction steps, affected version, and impact assessment.

@@ -3,16 +3,13 @@
 <head>
   <meta charset="utf-8" />
   <meta name="viewport" content="width=device-width,initial-scale=1" />
-  <title>Agent Hub</title>
+  <title>Utazora</title>
   <link href="startup.css" rel="stylesheet" />
 </head>
 <body>
   <main class="startup-card" data-phase="checking">
-    <header class="startup-heading">
-      <img class="startup-mark" alt="" src="mark.svg" width="40" height="40" />
-      <h1>Agent Hub</h1>
-      <span id="versionLabel" class="startup-version">Desktop</span>
-    </header>
+    <div class="painting" aria-hidden="true"><span class="sun"></span></div>
+    <h1><img class="wordmark" src="wordmark.svg" alt="Utazora" width="176" height="36" /></h1>
 
     <div class="startup-live" role="status" aria-live="polite" aria-atomic="true">
       <p id="status" class="startup-status">Opening your room…</p>
@@ -20,7 +17,6 @@
     </div>
 
     <div id="actions" class="startup-actions" hidden>
-      <button id="installNodeBtn" type="button" class="startup-retry" hidden>Download Node.js</button>
       <button id="retry" type="button" class="startup-retry">Try again</button>
       <button id="settingsToggle" type="button" class="startup-secondary" aria-controls="roomForm" aria-expanded="false">Room settings</button>
       <button id="useBuiltinBtn" type="button" class="startup-secondary">Use built-in room</button>
@@ -39,7 +35,7 @@
       </div>
       <label class="room-check">
         <input id="closeToTray" type="checkbox" checked />
-        <span id="trayLabel">Keep Agent Hub in the tray when I close this window</span>
+        <span id="trayLabel">Keep Utazora in the tray when I close this window</span>
       </label>
       <p id="formError" class="form-error" role="alert" hidden></p>
       <div class="room-form-actions">
@@ -52,6 +48,7 @@
         <p id="configPath" class="config-path"></p>
       </details>
     </form>
+    <span id="versionLabel" class="startup-version">Desktop</span>
   </main>
   <script src="startup.js"></script>
 </body>

@@ -1,6 +1,66 @@
 # Changelog
 
-All notable changes to Agent Hub are documented here.
+All notable changes to Utazora are documented here. It was called Agent Hub up to 4.4.0.
+
+## [5.0.0] - 2026-12-29
+
+Agent Hub is now called Utazora. Your rooms, settings, sign-ins and connected apps are still there after the update.
+
+### Changed
+- **A new name**: The app, the website and the installers have the new name, mark, colours and lettering. The `agent-hub` command, the MCP server name, the `AGENT_HUB_*` settings and the data folder keep working, and `utazora` starts the same program.
+- **A new address**: The project is at `github.com/utazora/utazora` and the website at `utazora.com`. Old GitHub links, `npx github:ichikuruma22-star/agent-hub`, `git pull` and the old website lead there by themselves.
+- **Docker and Homebrew**: New images are at `ghcr.io/utazora/utazora`. With Homebrew, install `utazora/tap/utazora`.
+- **One app after the update**: The Windows and Linux installers remove the installed Agent Hub. On a Mac, delete the old app from Applications yourself.
+- **Your AI apps stay connected**: They started the room's program from the folder of Agent Hub. Utazora points them to its own folder and keeps a copy of their settings from before.
+- **The new version runs at once**: A room still running from before the update ends its work and starts again as the new version when you open the app.
+
+### Added
+- **Talk with your AIs**: Press **Talk** in the message box (Alt+T) and speak. Say a name and that AI gets it, its answer is read aloud, and then it listens again. Space or a press on the red sun interrupts, and what waits for your decision you still decide on the screen. Before the first time it says where your voice is turned into text. Where a window cannot do that, it opens the room in your browser.
+- **Install and sign in without a terminal**: "Your AI Apps" has one button each for eight AIs. **Install** runs the vendor's own installer and **Sign in** opens the vendor's page in your browser. The row shows each step, and ends with **Say hello**, which gets you the first answer. "What this runs" shows the exact command and where it comes from. This works only at the computer the app runs on. OpenCode, Qwen Code and Gemini CLI still sign in from a terminal.
+- **A work and a private account in one room**: **Connect Apps** has **Add another account** for Claude Code and Codex. Give it a name and sign in on the vendor's page. It joins the room as an AI of its own, such as "Claude (Work)", and both work at the same time, each with its own sign-in, plan limits and past conversations. Nothing switches while an AI is working. **Remove account** keeps the folder with the sign-in unless you choose to delete it.
+- **Carry on with what you started in Claude Code or Codex**: **Threads** has a section **Other apps** that lists your conversations on this computer and searches what was said. **Continue here** opens one as a room. The same AI reopens the original session with its full memory, and other AIs can read what was said. Only the owner sees the list, and only on the computer itself.
+- **Themes**: **Settings > Appearance** shows five as small rooms: Ink Night, Paper Day, Neon Rain, Indigo Sea and Manga Page. The app changes while you move over them. You can follow the system with one theme for the day and one for the night.
+- **Make your own theme**: Pick colours, or paste a theme as text or a theme file from VS Code. Colours that are hard to read are named, and one click fixes them. A theme holds only a name and colours.
+- **Easier to read**: Choose the text size, the font for code, roomy or compact spacing, and less movement. All of it is kept on the device.
+- **Your own shortcuts**: Click a shortcut in the list and press the new keys. You see at once what they clash with or why your browser keeps them. Tooltips, menus and the command palette show your keys.
+- **Real terminals**: Open a terminal next to the chat in the room's folder and type into it. Dev servers keep running, sign-in prompts, `vim` and `git rebase -i` work, and you can open several and name them. Close the page or pick up your phone and they are still there with their output. **Ask about this output** puts the last output in your message. Only you can use them, and only on this computer until you turn on **Terminals on Other Devices** in **Settings › Connections**. In a git checkout they need `node scripts/build-terminal.mjs` once.
+- **See what is left of your plan**: The AI you are writing to shows how much of its 5-hour and weekly limit is used. When a limit stops it, the room counts down and the work goes on by itself after the reset, never on paid extra usage. If the reset is more than a day away, it asks you first. You can also choose who takes over.
+- **Finish a pull request in the room**: See what it changes, its checks, its comments and who still has to look. Comment, ask for changes, approve and merge it yourself, now or once the checks pass. A failed check or a new comment shows up in the room with one button that hands it to an AI. GitHub and GitLab, through `gh` and `glab`. An AI can propose, but only you approve and merge.
+- **Start from an issue**: One click opens a thread with the issue, and there you pick the AI.
+- **Read the project beside the chat**: Click a file name in a reply, in the diff or in **Git changes** and the file opens next to the chat, at the right line, also on a phone. **Files** (Ctrl+P) finds any file of the project by a part of its name. Markdown, tables, pictures and PDFs are shown as such, and long logs open at once. Pick lines and choose **Ask about these lines**: any AI in the room gets them, and a ring beside the lines fills when it answers. Small changes can be saved, never over a version you have not seen. Only the owner sees files, and keys and `.env` files stay closed.
+- **Ask an AI from Slack, Discord or GitHub**: Name an AI in a linked channel, or write `/ask claude` in an issue, and it answers in the same thread. It is off until you connect a service under Settings, Messages & Alerts, and only the people and places you allow count. An answer to GitHub waits for your yes, unless you switch that off. An AI that the room starts for this changes nothing without asking you.
+- **Twelve languages**: The whole app is also in Simplified and Traditional Chinese, Japanese, Korean, Spanish, Portuguese, French, German, Russian, Turkish and Vietnamese. It follows your browser, and you can choose another one under **Settings > General**. Messages and error details from the server stay in English. The README is there in the same languages.
+- **Several rooms side by side**: Watch up to four rooms at once and write in each of them, also in Simple mode. Choose them with the button in the top bar, with **Open beside this room** in a room's menu, or by dragging a room onto the chat. The head of each room says who works there, who asks you something and who answered. It replaces the second room of the split view.
+- **A live page beside the chat**: Open your dev server in the browser panel and use it there: scroll, click, type, go back. Pages that run on this computer are offered to click, and a `localhost` link in the chat or a terminal opens there. You see where an AI clicks and types, with its name and colour. Click the page and it is yours: the AI waits until you hand it back. **Point** at something, say what should change, and send it. On your phone, two fingers make it larger. Clicking and typing from other devices is off until you allow it on the computer, under **Settings > Connections**. A page opened there cannot reach the room itself or download files.
+
+### Improved
+- **Call an AI and it answers**: Naming Claude, Codex or another AI starts it in the room, also when you connected it from its own app. It is left alone while it works in its own window, and you can still switch it off per AI.
+- **The room comes back by itself**: When Utazora is closed on the computer, an open tab or phone says so and opens the room as soon as it is back. An old invite or phone code says what to do next.
+- **A replay worth sharing**: **Save as a replay** in a room's menu makes one file that opens in any browser, also offline. Press the sun and the conversation plays from the first call to the last answer: the rings fill, tables, coloured code and charts look like in the room, and it follows light and dark.
+- **You see who heard you**: A mention shows a ring for each AI you called. It fills when that AI answers.
+- **Replies read well**: Code is coloured, long code folds, wide tables scroll, flow charts and sequence diagrams are drawn, and a file name opens the file. Pictures from other sites load only when you ask.
+- **Deciding is quicker**: A proposal shows Approve, Request changes, Reject and one note field. An approval gets a red seal with your name.
+- **Quieter messages**: A message that reached an AI shows only its ring. After a minute and a half without an answer you can call it again with one press.
+- **One press to update**: The desktop app downloads the new version, checks it against its checksum, installs it and opens again. It looks for updates when you ask, or once a day if you switch that on. An open AI app no longer blocks an update on Windows.
+- **A new About window**: The dragon, its story, and one update button. Press the red sun.
+- **Calmer windows**: The dragon sits in the middle of Radar, and its sun rings while an AI is on. Usage and RAM Guard show tables in place of number cards, and red now means your next step or trouble, never a healthy bar or the box you type in.
+- **One line over the message box**: Simple mode shows who hears you and which model on one line. An AI at work stands in the message column like everybody else.
+- **A first window with the dragon**: The painting stands beside the AIs you can install or connect.
+- **A new sign-in page**: The dragon waits with its sun dark, and it lights when you are in. The page says what to do on a computer, on Linux and on a phone.
+- **A greeting in the terminal**: `start` draws the dragon and says in three lines what to do next. `help` begins with the four commands you need.
+- **Connect Apps, sorted**: The apps you know by their logo come first, the rest are a plain list of names.
+- **Settings on one page**: The window keeps its size, sections are divided by a line instead of boxes, and red is kept for Send.
+- **Real logos**: Claude, Codex, Gemini, Cursor, OpenCode and Ollama show their own logo in the room, the message rings and Radar.
+- **An AI that is working hears you**: A message to Claude Code, Codex or an OpenAI-compatible model that is in the middle of a job now reaches it during that job. The line above the message box says for each AI whether it hears the message now or reads it when it finishes, and one button lets it finish first. Under the message you see whether it was read, still waits or came too late and got its own answer. Older versions and other tools wait for the end, as before. **Stop** is next to the activity line when the AI's card is out of view.
+- **Connect Apps starts with your computer**: It lists the apps it found, each with its logo and one button. All other apps are behind **Show all**, and **Install App** for phones is now in **Settings → Connections**.
+- **No Node.js needed for the desktop app**: The installers for Windows, macOS and Linux now contain Node.js 24. A Node.js that is already on the computer is still used first, if it is new enough for real terminals (22.21, 24.9 or newer).
+- **The first screen shows what is true of each app**: ready, needs sign-in, sign-in not checked, open or restart it, or connected. It no longer calls an app connected only because the room is in its settings file, and it leaves out apps that are not installed.
+
+### Fixed
+- The Android app and the iPhone build have their own icon. Until now they showed the logo of the tool they are built with.
+- On a small screen the desktop window stays above the taskbar, so you see the whole message box. Until now it could reach under it.
+- Deleting a room while an AI works in it also ends that AI's session.
+- An agent that is not signed in says so once, with the command to sign in, instead of failing twice and adding a red card. It is not started again until it is signed in, and then answers the question that was waiting. Claude Code and Codex are checked without using a turn.
 
 ## [4.4.0] - 2026-12-22
 

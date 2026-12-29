@@ -1,5 +1,6 @@
 // Pure daily-driver UX helpers (draft persistence, window title badges, textarea sizing,
 // ArrowUp last-message lookup, safe 2-step delete arming) — unit-testable under Node.
+import { t } from './i18n.js';
 import { mentionPattern, mentionText } from './mentions.js';
 
 export const DRAFTS_STORAGE_KEY = 'ahub_drafts_v1';
@@ -11,12 +12,18 @@ export const ACTIVE_WORKSPACE_STORAGE_KEY = 'ahub_workspace_v1';
 export const WORKSPACE_MODE_STORAGE_KEY = 'ahub_workspace_mode_v1';
 export const RIGHT_PANEL_WIDTH_STORAGE_KEY = 'ahub_right_panel_w_v1';
 export const SPLIT_MODE_STORAGE_KEY = 'ahub_split_mode_v1';
+export const SIDE_ROOMS_STORAGE_KEY = 'ahub_side_rooms_v1';
 export const DESKTOP_SHELL_SESSION_KEY = 'ahub_desktop_shell_v1';
+
+const STAR_ASK_STORAGE_KEY = 'ahub_star_ask_v1';
+const UPDATES_STORAGE_KEY = 'ahub_updates_v1';
+const STAR_ASK_ANSWERS = 30;
+const STAR_ASK_AGE_MS = 2 * 24 * 60 * 60 * 1000;
 
 const MAX_SAVED_CHANNELS = 80;
 const MAX_DRAFT_LENGTH = 12000;
 const MAX_TRACKED_READ_CHANNELS = 160;
-const SPLIT_MODES = new Set(['off', 'diff', 'terminal', 'room']);
+const SPLIT_MODES = new Set(['off', 'diff', 'terminal']);
 const NON_WAKEABLE = new Set(['system', 'all', 'everyone', 'team', '*']);
 const LIVE_RUN_STATUSES = new Set(['running', 'queued', 'starting', 'awaiting_approval']);
 const WAKE_ACTIVE_PHASES = new Set(['grace', 'waking', 'failed']);
@@ -34,6 +41,27 @@ const writeJson = (s, key, val, empty = false) => {
   if (typeof s?.setItem !== 'function') return;
   safe(() => (empty && typeof s.removeItem === 'function' ? s.removeItem(key) : s.setItem(key, JSON.stringify(val))));
 };
+
+/** Asks for a GitHub star once, after the room has been useful for a while. Returns whether to show it now. */
+export function starAsk(storage, { answered = false, close = false, now = Date.now() } = {}) {
+  const seen = readPlainObj(storage, STAR_ASK_STORAGE_KEY) || { answers: 0, since: now };
+  if (seen.done) return false;
+  if (close || answered) writeJson(storage, STAR_ASK_STORAGE_KEY, close ? { done: true } : { ...seen, answers: Math.min(seen.answers + 1, STAR_ASK_ANSWERS) });
+  return !close && seen.answers + (answered ? 1 : 0) >= STAR_ASK_ANSWERS && now - seen.since >= STAR_ASK_AGE_MS;
+}
+/** The daily look for a new version, off until somebody switches it on. `due` tells whether a day has passed. */
+export function dailyUpdates(storage, { on, checked = false, now = Date.now() } = {}) {
+  const saved = readPlainObj(storage, UPDATES_STORAGE_KEY) || {};
+  const next = { ...saved, ...(on === undefined ? {} : { on }), ...(checked ? { at: now } : {}) };
+  if (on !== undefined || checked) writeJson(storage, UPDATES_STORAGE_KEY, next);
+  return { on: Boolean(next.on), due: Boolean(next.on) && !(now - (next.at || 0) < 86_400_000) };
+}
+/** Whether this version runs here for the first time after another one. */
+export function isNewVersion(storage, version) {
+  const saved = readPlainObj(storage, UPDATES_STORAGE_KEY) || {};
+  if (saved.version !== version) writeJson(storage, UPDATES_STORAGE_KEY, { ...saved, version });
+  return Boolean(saved.version && saved.version !== version);
+}
 const putCapped = (obj, k, v, max) => {
   delete obj[k];
   obj[k] = v;
@@ -87,8 +115,8 @@ export function isChannelMuted(mutedSet, channel = '', workspaceId = 'default') 
   return Boolean(key && hasEntry(mutedSet, key));
 }
 
-export function formatWindowTitle({ hubName = 'Agent Hub', approvals = 0, unread = 0 } = {}) {
-  const base = String(hubName || 'Agent Hub').trim() || 'Agent Hub';
+export function formatWindowTitle({ hubName = 'Utazora', approvals = 0, unread = 0 } = {}) {
+  const base = String(hubName || 'Utazora').trim() || 'Utazora';
   const ap = Math.max(0, Number(approvals) || 0);
   const count = Math.max(0, Number(unread) || 0);
   if (ap > 0 && count > 0) return `(!${ap} · ${count}) ${base}`;
@@ -230,6 +258,26 @@ export function loadSplitMode(storage) {
 export const saveSplitMode = (storage, mode) =>
   persist(storage, SPLIT_MODE_STORAGE_KEY, SPLIT_MODES.has(mode) ? mode : 'off');
 
+/** The rooms somebody put side by side in a project session: the open one, those beside it, and the width of the first. */
+export function loadSideRooms(storage, workspaceId = 'default') {
+  const saved = readPlainObj(storage, SIDE_ROOMS_STORAGE_KEY)?.[workspaceId];
+  const rooms = Array.isArray(saved?.rooms) ? [...new Set(saved.rooms.filter((name) => name && typeof name === 'string'))] : [];
+  const share = Number(saved?.share);
+  return { main: typeof saved?.main === 'string' ? saved.main : '', rooms, share: share > 0 && share < 1 ? share : 0 };
+}
+export function saveSideRooms(storage, workspaceId = 'default', { main = '', rooms = [], share = 0 } = {}) {
+  const all = readPlainObj(storage, SIDE_ROOMS_STORAGE_KEY) || {};
+  if (rooms.length || share) putCapped(all, workspaceId, { main, rooms, ...(share ? { share: Number(share.toFixed(3)) } : {}) }, 40);
+  else delete all[workspaceId];
+  writeJson(storage, SIDE_ROOMS_STORAGE_KEY, all, !Object.keys(all).length);
+}
+/** The split view once had a second room. Says once whether somebody left it switched on. */
+export function takeOldSecondRoom(storage) {
+  if (readStore(storage, SPLIT_MODE_STORAGE_KEY) !== 'room') return false;
+  saveSplitMode(storage, 'off');
+  return true;
+}
+
 export function isDesktopShell(win = typeof window !== 'undefined' ? window : null) {
   if (!win) return false;
   let detected = Boolean(win.__TAURI_INTERNALS__ || win.__TAURI__)
@@ -324,7 +372,7 @@ export function findUnansweredWakeTargets(
   msg,
   {
     messages = [], liveRuns = [], wakeStatusForSeq = null, reachability = null,
-    channelRoster = null, managed = {}, defaultHuman = 'human', currentSender = '',
+    channelRoster = null, managed = {}, defaultHuman = 'human', currentSender = '', followups = null,
     nowMs = Date.now(), nudgeDelayMs = 6000, maxAgeMs = 30 * 60 * 1000,
   } = {},
 ) {
@@ -351,6 +399,7 @@ export function findUnansweredWakeTargets(
       .map((o) => low(o.sender)).filter(Boolean),
   );
   for (const id of getBlindRound(msg)?.submitted || []) replied.add(low(id));
+  for (const [id, f] of followups?.get(seqNum) || []) if (f.followup) replied.add(low(id)); // its own line says what became of it
   const running = new Set(
     asArr(liveRuns)
       .filter((r) => r?.agent && inCh(r) && LIVE_RUN_STATUSES.has(String(r.status || 'running').toLowerCase()))
@@ -507,18 +556,28 @@ export function mergeBlindRoundIntoMessages(messages = [], payload = {}, { revea
 }
 
 export function formatLeaseExpiry(expiresAt, nowMs = Date.now()) {
-  if (expiresAt === null || expiresAt === undefined || expiresAt === '') return { text: 'No expiry', tone: 'neutral' };
+  if (expiresAt === null || expiresAt === undefined || expiresAt === '') return { text: t('No expiry'), tone: 'neutral' };
   const expMs = typeof expiresAt === 'number'
     ? expiresAt : expiresAt instanceof Date ? expiresAt.getTime() : Date.parse(String(expiresAt).trim());
-  if (!Number.isFinite(expMs)) return { text: 'No expiry', tone: 'neutral' };
+  if (!Number.isFinite(expMs)) return { text: t('No expiry'), tone: 'neutral' };
   const diffMs = expMs - (Number.isFinite(Number(nowMs)) ? Number(nowMs) : Date.now());
-  if (diffMs <= 0) return { text: 'Expired', tone: 'expired' };
+  if (diffMs <= 0) return { text: t('Expired'), tone: 'expired' };
   const mins = Math.floor(diffMs / 60000);
-  if (diffMs < 15 * 60000) return { text: `Expires in ${Math.max(1, mins)}m`, tone: 'soon' };
-  if (diffMs < 60 * 60000) return { text: `Expires in ${mins}m`, tone: 'ok' };
+  if (diffMs < 15 * 60000) return { text: t('Expires in {m}m', { m: Math.max(1, mins) }), tone: 'soon' };
+  if (diffMs < 60 * 60000) return { text: t('Expires in {m}m', { m: mins }), tone: 'ok' };
   const hours = Math.floor(mins / 60);
   const rem = mins % 60;
-  return { text: rem === 0 ? `Expires in ${hours}h` : `Expires in ${hours}h ${rem}m`, tone: 'ok' };
+  return { text: rem === 0 ? t('Expires in {h}h', { h: hours }) : t('Expires in {h}h {m}m', { h: hours, m: rem }), tone: 'ok' };
 }
 export const isActiveClaim = (claim) =>
   claim?.status === 'active' && !claim.expired && formatLeaseExpiry(claim.expires_at).tone !== 'expired';
+
+export const HEARS_TEXT = { now: t('hears this now'), approval: t('hears this once its request is answered'), after: t('reads this when it finishes') };
+
+/** When an AI that is working reads a message sent now. The hub decides the same way (#fits in runners/manager.mjs). */
+export function hearsWhen(run, { channel, root = null, planMode = false, ownFolder = false, isOwner = false, blind = false } = {}) {
+  const who = planMode ? run?.hears_plan : run?.hears;
+  const sameThread = root ? root === run?.reply_to : run?.reply_to === run?.trigger_seq;
+  if (blind || !who || (who === 'owner' && !isOwner) || run.channel !== channel || !sameThread || Boolean(run.own_folder) !== Boolean(ownFolder)) return 'after';
+  return run.status === 'awaiting_approval' ? 'approval' : 'now';
+}

@@ -3,16 +3,17 @@
 <head>
   <meta charset="utf-8" />
   <meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover, interactive-widget=resizes-content" />
-  <meta name="theme-color" content="#0d0e11" />
+  <meta name="theme-color" content="#0d0c10" />
   <meta name="apple-mobile-web-app-capable" content="yes" />
   <meta name="apple-mobile-web-app-status-bar-style" content="black-translucent" />
-  <meta name="apple-mobile-web-app-title" content="Agent Hub" />
-  <title>Agent Hub</title>
+  <meta name="apple-mobile-web-app-title" content="Utazora" />
+  <title>Utazora</title>
   <link rel="manifest" href="/manifest.webmanifest" />
   <link rel="icon" type="image/svg+xml" href="/favicon.svg" />
   <link rel="icon" type="image/png" sizes="192x192" href="/assets/app-icon-192.png" />
   <link rel="apple-touch-icon" href="/assets/app-icon-192.png" />
   <link rel="stylesheet" href="/assets/app.css" />
+  <script src="/assets/looks-boot.js"></script>
 </head>
 <body>
   <div id="appShell" class="app-shell">
@@ -24,10 +25,10 @@
       <div class="brand-bar">
         <div class="brand-mark">
           <img class="brand-mark-svg" src="/favicon.svg" alt="" width="24" height="24" />
-          <span id="hubNameEl" class="brand-title">Agent Hub</span>
+          <span id="hubNameEl" class="brand-title is-wordmark">Utazora</span>
           <span id="connIndicator" class="conn-indicator conn-connecting" title="Connecting…" aria-label="Connection status"><span class="conn-dot" aria-hidden="true"></span><span id="connStatusText" class="conn-label">Syncing</span></span>
         </div>
-        <button type="button" id="versionBadge" class="brand-ver-btn" title="About Agent Hub" aria-label="About Agent Hub">v…</button>
+        <button type="button" id="versionBadge" class="brand-ver-btn" title="About Utazora" aria-label="About Utazora">v…</button>
       </div>
 
       <div id="workspaceBar" class="workspace-bar" aria-label="Project session switcher">
@@ -107,6 +108,15 @@
       <div id="channelList" class="channel-list" role="navigation" aria-label="Rooms"></div>
 
       <div class="sidebar-footer">
+        <div id="updateReady" class="star-ask hidden">
+          <a id="updateReadyText" href="https://github.com/utazora/utazora/releases" target="_blank" rel="noopener noreferrer"></a>
+          <button type="button" id="updateReadyBtn" class="btn-primary btn-xs">Update</button>
+          <button type="button" id="updateReadyClose" class="ghost-icon-btn" aria-label="Hide"><span data-icon="close"></span></button>
+        </div>
+        <div id="starAsk" class="star-ask hidden">
+          <a id="starAskLink" href="https://github.com/utazora/utazora" target="_blank" rel="noopener noreferrer"><span data-icon="star"></span>Star Utazora on GitHub</a>
+          <button type="button" id="starAskClose" class="ghost-icon-btn" aria-label="Don’t ask again"><span data-icon="close"></span></button>
+        </div>
         <div id="bridgeFooterRow" class="bridge-row hidden">
           <span id="bridgeStat" class="mono-meta">bus: 0 in / 0 out</span>
           <button type="button" id="syncBtn" class="btn-secondary btn-xs" title="Scan configured file-bus inbox">Sync Bus</button>
@@ -115,7 +125,7 @@
           <span data-icon="sparkles"></span>
           <span>Workflows</span>
         </button>
-        <button type="button" id="agentsBtn" data-owner-only="1" class="btn-secondary btn-sm full-width agents-btn hidden" title="Run AI assistants inside Agent Hub">
+        <button type="button" id="agentsBtn" data-owner-only="1" class="btn-secondary btn-sm full-width agents-btn hidden" title="Run AI assistants inside Utazora">
           <span data-icon="bot"></span>
           <span id="agentsBtnLabel">Agents</span>
           <span id="agentsBtnStatus" class="agents-btn-status hidden"></span>
@@ -133,7 +143,7 @@
             <span data-icon="settings"></span>
           </button>
           <button type="button" id="cmdPaletteBtn" class="ghost-icon-btn" title="Command palette (Ctrl+K)" aria-label="Open command palette">
-            <span class="kbd-mini" id="cmdPaletteKey">Ctrl+K</span>
+            <span class="kbd-mini" id="cmdPaletteKey" data-keys="mod+k">Ctrl+K</span>
           </button>
         </div>
       </div>
@@ -167,7 +177,7 @@
 
           <span id="teammateBadge" class="teammate-pill hidden" title="Signed in via teammate invite"></span>
 
-          <button type="button" id="updateAvailableBtn" class="update-pill hidden" title="Agent Hub was updated; click to reload">
+          <button type="button" id="updateAvailableBtn" class="update-pill hidden" title="Utazora was updated; click to reload">
             <span id="updateAvailableText">Update ready · Reload</span>
           </button>
 
@@ -210,8 +220,8 @@
             <span data-icon="terminal"></span>
           </button>
 
-          <button type="button" id="splitViewBtn" class="ghost-icon-btn topbar-ghost-btn chat-only desktop-topbar-tool" data-dev-only="1" aria-pressed="false" title="Split view (Ctrl+\)" aria-label="Split view">
-            <span data-icon="columns"></span>
+          <button type="button" id="splitViewBtn" data-owner-only="1" class="ghost-icon-btn topbar-ghost-btn chat-only desktop-topbar-tool" data-dev-only="1" aria-pressed="false" title="Diff or terminal beside the chat (Ctrl+\)" aria-label="Diff or terminal beside the chat">
+            <span data-icon="panelRight"></span>
           </button>
 
           <button type="button" id="popoutChannelBtn" class="btn-secondary btn-xs chat-only desktop-topbar-tool popout-channel-btn" title="Pop out this room in a new window" aria-label="Pop out this room in a new window">
@@ -232,13 +242,15 @@
             <span id="soundToggleIcon" data-icon="volumeOff"></span>
           </button>
 
-          <button type="button" id="exportReplayBtn" class="topbar-ghost-btn desktop-topbar-tool" data-dev-only="1" title="Export this room as a replay (.html)">
+          <button type="button" id="exportReplayBtn" class="topbar-ghost-btn desktop-topbar-tool" data-dev-only="1" title="Save this room as a replay that anybody can open">
             <span data-icon="play"></span>
             <span class="hide-narrow">Replay</span>
           </button>
         </div>
 
         <div class="topbar-end">
+          <button type="button" id="sideRoomsBtn" class="ghost-icon-btn topbar-ghost-btn chat-only" aria-haspopup="menu" aria-pressed="false" title="Rooms side by side" aria-label="Rooms side by side"><span data-icon="columns"></span></button>
+          <button type="button" id="filesBtn" data-owner-only="1" class="ghost-icon-btn topbar-ghost-btn" title="Files of this project (Ctrl+P)" aria-label="Files"><span data-icon="folder"></span></button>
           <button type="button" id="rosterToggleBtn" class="ghost-icon-btn topbar-ghost-btn roster-toggle-all" title="Show or hide the people in this room" aria-label="Show or hide the people in this room">
             <span data-icon="users"></span>
             <span id="onlineCountPill" class="mini-count"></span>
@@ -251,6 +263,10 @@
           </div>
         </div>
             <div id="mobileOverflowMenu" class="mobile-overflow-menu hidden" role="menu" aria-label="More actions">
+              <button type="button" class="mobile-overflow-item" data-mobile-proxy="filesBtn" data-owner-only="1" role="menuitem">
+                <span data-icon="folder"></span>
+                <span>Files</span>
+              </button>
               <button type="button" class="mobile-overflow-item" data-mobile-proxy="stopAllBtn" role="menuitem">
                 <span data-icon="stop"></span>
                 <span>Stop all agents</span>
@@ -283,9 +299,9 @@
                 <span data-icon="terminal"></span>
                 <span>Terminal</span>
               </button>
-              <button type="button" class="mobile-overflow-item chat-only" data-dev-only="1" data-mobile-proxy="splitViewBtn" role="menuitem">
-                <span data-icon="columns"></span>
-                <span>Split view</span>
+              <button type="button" class="mobile-overflow-item chat-only" data-dev-only="1" data-mobile-proxy="splitViewBtn" data-owner-only="1" role="menuitem">
+                <span data-icon="panelRight"></span>
+                <span>Diff or terminal beside the chat</span>
               </button>
               <button type="button" class="mobile-overflow-item" data-dev-only="1" data-mobile-proxy="inspectorToggleBtn" data-owner-only="1" role="menuitem">
                 <span data-icon="activity"></span>
@@ -297,11 +313,15 @@
               </button>
               <button type="button" class="mobile-overflow-item" data-dev-only="1" data-mobile-proxy="exportReplayBtn" role="menuitem">
                 <span data-icon="play"></span>
-                <span>Export replay</span>
+                <span>Save as a replay</span>
               </button>
               <button type="button" id="mobilePopoutBtn" class="mobile-overflow-item chat-only" data-mobile-proxy="popoutChannelBtn" role="menuitem">
                 <span data-icon="externalLink"></span>
                 <span>Pop out room</span>
+              </button>
+              <button type="button" id="pullsBtn" data-owner-only="1" class="mobile-overflow-item" role="menuitem">
+                <span data-icon="pullRequest"></span>
+                <span>Pull requests</span>
               </button>
               <button type="button" id="changesBtn" data-owner-only="1" class="mobile-overflow-item" role="menuitem">
                 <span data-icon="gitDiff"></span>
@@ -355,12 +375,17 @@
 
       <!-- RECONNECT RESILIENCE BANNER -->
       <div id="reconnectBanner" class="reconnect-banner hidden" role="status" aria-live="polite">
-        <span id="reconnectBannerText">Reconnecting to local Agent Hub…</span>
+        <span id="reconnectBannerText">Reconnecting to local Utazora…</span>
         <button type="button" id="reconnectNowBtn" class="btn-secondary btn-xs">Reconnect now</button>
       </div>
 
       <!-- RESTART RECOVERY (requests the hub could not finish) -->
       <div id="recoveryBanner" class="recovery-banner hidden" role="region" aria-label="Requests that did not finish"></div>
+
+      <!-- ROOMS SIDE BY SIDE: the open room is the first one, side-rooms.js puts the others beside it -->
+      <div id="roomStage" class="room-stage">
+      <div id="mainRoom" class="main-room">
+      <header id="mainRoomHead" class="room-head"></header>
 
       <!-- SUB-THREAD / PULL-BACK CONTEXT BAR -->
       <div id="subthreadBar" class="subthread-bar hidden" role="region" aria-label="Sub-thread context"></div>
@@ -380,13 +405,11 @@
         <section id="splitPane" class="split-pane hidden" data-dev-only="1" aria-label="Secondary split pane">
           <div class="split-pane-head">
             <div class="segmented-toggle" role="group" aria-label="Split pane content">
-              <button type="button" class="segmented-btn" data-split-tab="room" aria-pressed="false">Second room</button>
               <button type="button" class="segmented-btn" data-split-tab="diff" aria-pressed="false">Diff</button>
               <button type="button" class="segmented-btn" data-split-tab="terminal" aria-pressed="false">Terminal</button>
             </div>
-            <select id="splitChannelSelect" class="field-select compact hidden" aria-label="Secondary room"></select>
             <span class="flex-1"></span>
-            <button type="button" id="closeSplitBtn" class="ghost-icon-btn" title="Close split view (Ctrl+\)" aria-label="Close split view">
+            <button type="button" id="closeSplitBtn" class="ghost-icon-btn" title="Close (Ctrl+\)" aria-label="Close">
               <span data-icon="close"></span>
             </button>
           </div>
@@ -488,7 +511,7 @@
               <input id="claimProjectInput" class="field-input" type="text" placeholder="e.g. api-server" />
             </label>
             <label class="field-label">
-              <span>Owner</span>
+              <span>In charge</span>
               <select id="claimOwnerSelect" class="field-select"></select>
             </label>
             <label class="field-label">
@@ -560,7 +583,7 @@
             </select>
             <select id="findingStatusFilter" class="field-select" aria-label="Filter by status">
               <option value="all">All statuses</option>
-              <option value="open">Open</option>
+              <option value="open">Still open</option>
               <option value="draft">Draft</option>
               <option value="valid">Valid</option>
               <option value="submitted" data-dev-only="1">Submitted</option>
@@ -660,7 +683,7 @@
             <label class="field-label">
               <span>Status</span>
               <select id="findingStatusInput" class="field-select">
-                <option value="open">Open</option>
+                <option value="open">Still open</option>
                 <option value="draft">Draft</option>
                 <option value="valid">Valid</option>
                 <option value="submitted" data-dev-only="1">Submitted</option>
@@ -671,7 +694,7 @@
               </select>
             </label>
             <label class="field-label">
-              <span>Owner</span>
+              <span>In charge</span>
               <select id="findingOwnerSelect" class="field-select"></select>
             </label>
           </div>
@@ -703,7 +726,7 @@
       </section>
 
       <!-- WORKTREE TERMINAL DRAWER (v3.0) -->
-      <section id="terminalDrawer" class="terminal-drawer hidden" data-dev-only="1" aria-label="Worktree terminal"></section>
+      <section id="terminalDrawer" class="terminal-drawer hidden" data-dev-only="1" aria-label="Terminal"></section>
 
       <!-- COMPOSER -->
       <div id="composerWrap" class="composer-wrap">
@@ -743,12 +766,6 @@
                 <input id="reqAckToggle" type="checkbox" />
                 <span>Require ack</span>
               </label>
-
-              <label class="sr-only" for="deliveryModeSelect" data-dev-only="1">Delivery mode</label>
-              <select id="deliveryModeSelect" class="field-select compact" data-dev-only="1" title="Follow-up delivery mode when an agent is working">
-                <option value="steer">Steer</option>
-                <option value="queue">Queue</option>
-              </select>
 
               <button type="button" id="toggleFilesBtn" class="btn-secondary btn-xs" data-dev-only="1" title="Attach file paths">
                 <span data-icon="paperclip"></span>
@@ -808,6 +825,7 @@
             <svg class="icon" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.75" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><rect x="9" y="2" width="6" height="11" rx="3"/><path d="M5 10a7 7 0 0 0 14 0"/><path d="M12 17v5"/><path d="M8 22h8"/></svg>
           </button>
           <textarea id="msgInput" class="composer-box" rows="2" aria-autocomplete="list" aria-controls="mentionPopup" aria-label="Message room" placeholder="Message or @mention"></textarea>
+          <div class="talk-way"><button type="button" id="talkBtn" class="talk-btn" title="Talk with your AIs (Alt+T)"><span class="talk-btn-sun" aria-hidden="true"></span><span>Talk</span></button></div>
           <button type="button" id="composerOptionsBtn" class="ghost-icon-btn composer-opt-btn" aria-expanded="false" aria-controls="composerOptions" title="More options: post as, category, subject, files, voice" aria-label="More options">
             <span data-icon="sliders"></span>
           </button>
@@ -816,6 +834,10 @@
             <span data-icon="send"></span>
           </button>
         </div>
+      </div>
+      <div id="roomGrip" class="room-grip" role="separator" tabindex="0" aria-orientation="vertical" aria-valuemin="15" aria-valuemax="80" title="Drag to change the width. Double-click to reset." aria-label="Width of the first room"></div>
+      </div>
+      <div id="sideRooms" class="side-rooms"></div>
       </div>
     </main>
 
@@ -968,6 +990,9 @@
 
         <div id="diffBody" class="diff-mode-body"></div>
       </div>
+
+      <!-- FILE VIEWER MODE (file-viewer.js) -->
+      <div id="fileMode" class="right-panel-body file-mode hidden" data-owner-only="1" aria-label="Files"></div>
     </aside>
 
     <!-- MOBILE BOTTOM QUICK-VIEW BAR (<= 780px) -->
@@ -1004,12 +1029,12 @@
       </div>
       <div class="browser-drawer-head-right">
         <div id="browserModeTabs" class="segmented-toggle browser-mode-tabs" role="tablist" aria-label="Browser preview modes">
-          <button type="button" class="segmented-btn active" data-browser-mode="inspect" role="tab" aria-selected="true">Inspect</button>
+          <button type="button" class="segmented-btn active" data-browser-mode="interact" role="tab" aria-selected="true">Use</button>
+          <button type="button" class="segmented-btn" data-browser-mode="inspect" role="tab" aria-selected="false">Point</button>
           <button type="button" class="segmented-btn" data-browser-mode="annotate" role="tab" aria-selected="false">
             <span>Annotate</span>
             <span id="browserAnnotateBadge" class="browser-tab-count hidden">0</span>
           </button>
-          <button type="button" class="segmented-btn" data-browser-mode="interact" role="tab" aria-selected="false">Interact</button>
           <button type="button" class="segmented-btn" data-browser-mode="console" role="tab" aria-selected="false">
             <span>Console</span>
             <span id="browserConsoleBadge" class="browser-tab-count is-error hidden">0</span>
@@ -1022,19 +1047,20 @@
     </header>
 
     <form id="browserUrlForm" class="browser-toolbar" autocomplete="off">
+      <div class="browser-nav">
+        <button type="button" id="browserBackBtn" class="ghost-icon-btn hidden" title="Back (Alt+Left)" aria-label="Back"><span data-icon="chevronLeft"></span></button>
+        <button type="button" id="browserForwardBtn" class="ghost-icon-btn is-forward hidden" title="Forward (Alt+Right)" aria-label="Forward"><span data-icon="chevronLeft"></span></button>
+        <button type="button" id="browserReloadBtn" class="ghost-icon-btn hidden" title="Reload (F5)" aria-label="Reload"><span data-icon="refresh"></span></button>
+      </div>
       <label class="sr-only" for="browserUrlInput">Preview URL</label>
-      <input id="browserUrlInput" class="field-input compact mono-input browser-url-input" type="text" inputmode="url" spellcheck="false" value="http://localhost:3000" placeholder="http://localhost:3000" aria-label="Preview URL" />
+      <datalist id="browserAddresses"></datalist>
+      <input list="browserAddresses" id="browserUrlInput" class="field-input compact mono-input browser-url-input" type="text" inputmode="url" spellcheck="false" value="http://localhost:3000" placeholder="http://localhost:3000" aria-label="Preview URL" />
       <button type="submit" id="browserOpenBtn" class="btn-primary btn-xs">Open</button>
-      <label class="sr-only" for="browserViewportSelect">Viewport preset</label>
-      <select id="browserViewportSelect" class="field-select compact browser-viewport-select" aria-label="Viewport preset">
-        <option value="1280x800" selected>Desktop 1280×800</option>
-        <option value="768x1024">Tablet 768×1024</option>
-        <option value="390x844">Mobile 390×844</option>
-      </select>
       <button type="button" id="browserRefreshBtn" class="btn-secondary btn-xs" title="Show the page as it is now, without reloading it">
         <span data-icon="image"></span>
         <span>New Screenshot</span>
       </button>
+      <a id="browserOutsideLink" class="ghost-icon-btn hidden" target="_blank" rel="noopener noreferrer" title="Open in Your Browser" aria-label="Open in Your Browser"><span data-icon="externalLink"></span></a>
       <button type="button" id="browserStopBtn" class="btn-ghost-danger btn-xs" title="Close the page and stop the browser">
         <span data-icon="stop"></span>
         <span>Stop</span>
@@ -1042,30 +1068,40 @@
     </form>
 
     <div class="browser-stage-wrap">
-      <div id="browserStage" class="browser-stage" data-mode="inspect">
+      <div id="browserStage" class="browser-stage" data-mode="interact">
         <canvas id="browserCanvas" class="browser-canvas hidden" width="1280" height="800" aria-label="Page preview"></canvas>
         <div id="browserStagePlaceholder" class="browser-stage-placeholder" role="status" aria-live="polite">
           <span class="browser-stage-icon" data-icon="eye" aria-hidden="true"></span>
           <strong id="browserStageTitle" class="browser-stage-title">No page open yet</strong>
-          <p id="browserStageDesc" class="browser-stage-desc">Enter the address of your app and click Open. You can inspect elements, mark up the screenshot and send both to a room.</p>
+          <p id="browserStageDesc" class="browser-stage-desc">Enter the address of your app and click Open. Use the page here, or point at something and say what should change.</p>
+          <div id="browserSites" class="browser-sites hidden" role="group" aria-label="Pages on this computer"></div>
         </div>
         <div id="browserLoadingBar" class="browser-loading-bar hidden" role="status" aria-live="polite">Loading the page…</div>
       </div>
+    </div>
+
+    <div id="browserLineBar" class="browser-line hidden">
+      <div id="browserLine" class="browser-line-text" role="status"></div>
+      <label class="sr-only" for="browserViewportSelect">Viewport preset</label>
+      <select id="browserViewportSelect" class="field-select compact browser-viewport-select" aria-label="Viewport preset">
+        <option value="fit">Fits the Panel</option>
+        <option value="1280x800" selected>Desktop 1280×800</option>
+        <option value="768x1024">Tablet 768×1024</option>
+        <option value="390x844">Mobile 390×844</option>
+        <option id="browserOtherSize" value="" hidden></option>
+      </select>
     </div>
 
     <div id="browserInspectorPane" class="browser-inspector-pane" aria-label="Browser inspector and annotation controls"></div>
   </aside>
 
   <!-- AUTH MODAL -->
-  <dialog id="authDialog" class="modal-dialog" aria-labelledby="authTitle">
-    <div class="modal-card">
-      <div class="modal-head">
-        <h2 id="authTitle">Sign in to Agent Hub</h2>
-      </div>
-      <p id="authOsDesc" class="modal-desc">
-        Open the <strong>Agent Hub</strong> desktop app to sign in automatically, or sign in to this browser session using your local token file.
-      </p>
-      <p class="modal-desc" id="authFileHelp">Choose <code>secret.token</code> from this Hub’s <code>data</code> folder.</p>
+  <dialog id="authDialog" class="modal-dialog auth-page" aria-labelledby="authTitle">
+    <div class="room-painting" aria-hidden="true"><span class="room-sun"></span></div>
+    <div class="auth-form">
+      <h2 id="authTitle">Sign in to Utazora</h2>
+      <p id="authOsDesc" class="modal-desc">The <strong>Utazora</strong> app signs you in by itself. Open it on this computer.</p>
+      <p class="modal-desc" id="authFileHelp">To stay in this browser, choose the file <code>secret.token</code> from the room’s <code>data</code> folder.</p>
       <button id="authChooseFile" type="button" class="btn-primary full-width" aria-describedby="authFileHelp">Choose sign-in file</button>
       <input id="authFile" type="file" accept=".token" hidden />
       <details class="auth-manual">
@@ -1097,11 +1133,11 @@
         <div class="settings-body">
           <section id="settingsTabGeneral" class="settings-pane">
             <form id="settingsGeneralForm" class="settings-card">
-              <h3>This Hub</h3>
+              <h3>This Room</h3>
               <div class="form-grid two-col">
                 <label class="field-label">
-                  <span>Hub name</span>
-                  <input id="setHubName" class="field-input" type="text" maxlength="64" placeholder="Agent Hub" />
+                  <span>Name</span>
+                  <input id="setHubName" class="field-input" type="text" maxlength="64" placeholder="Utazora" />
                 </label>
                 <label class="field-label">
                   <span>Your handle</span>
@@ -1114,7 +1150,7 @@
             </form>
 
             <section class="settings-card">
-              <h3>Appearance</h3>
+              <h3>This Window</h3>
               <div class="settings-row-item">
                 <div>
                   <strong>View</strong>
@@ -1126,11 +1162,15 @@
                 </div>
               </div>
               <div class="settings-row-item">
-                <strong>Color theme</strong>
-                <button type="button" id="themeToggleBtn" class="btn-secondary btn-xs" aria-label="Switch color theme">
-                  <span id="themeIcon" data-icon="sun"></span>
-                  <span id="themeLabelText">Switch theme</span>
-                </button>
+                <strong>Language</strong>
+                <select id="languageSelect" class="field-select compact" aria-label="Language"></select>
+              </div>
+              <div class="settings-row-item">
+                <div>
+                  <strong>Theme</strong>
+                  <p id="themeNameText" class="mono-meta"></p>
+                </div>
+                <button type="button" id="openLooksBtn" class="btn-secondary btn-xs">Change</button>
               </div>
               <div class="settings-row-item">
                 <div>
@@ -1159,7 +1199,7 @@
               <h3>About</h3>
               <div class="settings-row-item">
                 <div>
-                  <strong>Agent Hub <span id="settingsAboutVersion" class="settings-about-ver">v…</span></strong>
+                  <strong>Utazora <span id="settingsAboutVersion" class="settings-about-ver">v…</span></strong>
                   <p class="mono-meta">Runs on this computer. MIT license, no telemetry.</p>
                 </div>
                 <button type="button" id="settingsAboutBtn" class="btn-secondary btn-xs">System Info</button>
@@ -1171,6 +1211,7 @@
             </section>
           </section>
 
+          <section id="settingsTabLooks" class="settings-pane hidden"></section>
           <section id="settingsTabDynamic" class="settings-pane hidden"></section>
         </div>
       </div>
@@ -1204,7 +1245,7 @@
         <input id="wsDescInput" class="field-input" type="text" maxlength="240" placeholder="What this session works on…" />
       </label>
       <div id="wsStarterSection" class="ws-starter-section hidden">
-        <span class="field-label-text">Add agents to this session (they run inside Agent Hub)</span>
+        <span class="field-label-text">Add agents to this session (they run inside Utazora)</span>
         <div id="wsStarterProviders" class="ws-starter-list"></div>
       </div>
       <div id="wsDlgErr" class="form-error" role="alert"></div>
@@ -1374,33 +1415,29 @@
       <div class="modal-head">
         <div>
           <h2 id="connectTitle">Connect Your AI Apps</h2>
-          <p class="modal-desc tight">Pick an app you already use and click Connect. Agent Hub edits its settings file and keeps a backup.</p>
         </div>
         <button type="button" id="closeConnectBtn" class="ghost-icon-btn" aria-label="Close dialog">
           <span data-icon="close"></span>
         </button>
       </div>
 
-      <div id="detectedClientsBar" class="detected-clients-bar hidden" aria-label="Detected installed AI apps on this computer"></div>
+      <div id="connectFound"></div>
 
-      <div class="connect-controls">
-        <div class="connect-toolbar">
-          <div class="connect-search-shell">
-            <span class="search-icon" data-icon="search"></span>
-            <input id="connectSearchInput" class="connect-search-input" type="search" placeholder="Find an app or model…" aria-label="Search supported apps and models" autocomplete="off" />
-            <button type="button" id="connectSearchClear" class="search-clear hidden" aria-label="Clear app search">&times;</button>
-          </div>
+      <div id="connectAll" class="connect-controls hidden">
+        <div class="connect-search-shell">
+          <span class="search-icon" data-icon="search"></span>
+          <input id="connectSearchInput" class="connect-search-input" type="search" placeholder="Find an app or model…" aria-label="Search supported apps and models" autocomplete="off" />
+          <button type="button" id="connectSearchClear" class="search-clear hidden" aria-label="Clear app search">&times;</button>
         </div>
-        <div id="connectCategoryPills" class="connect-cat-pills" role="group" aria-label="Filter apps by category"></div>
         <div id="connectAppGrid" class="connect-app-grid" role="tablist" aria-label="Supported AI apps and protocols"></div>
       </div>
 
       <div id="connectDetailCard" class="connect-detail-slot"></div>
 
+      <div id="connectMore" class="hidden">
       <details id="windowSetup" class="connect-advanced-details">
         <summary>Give a second window its own @name</summary>
         <form id="windowSetupForm" class="connect-advanced-body">
-          <p class="modal-desc tight">Already connected? Paste these instructions into the other AI window so you can message it separately.</p>
           <div class="window-identity-fields">
             <label>Handle
               <input id="windowHandle" type="text" class="field-input compact" placeholder="atlas-qa" autocapitalize="off" autocomplete="off" spellcheck="false" aria-describedby="windowSetupHint" />
@@ -1441,23 +1478,12 @@
               </div>
             </div>
             <code id="mintedTokenValue" class="minted-token-code"></code>
-            <p class="field-hint">Agent Hub keeps only a hash of it. The setup text above includes this token until you close this dialog.</p>
+            <p class="field-hint">Utazora keeps only a hash of it. The setup text above includes this token until you close this dialog.</p>
           </div>
           <div id="scopedTokenList" class="scoped-token-list"></div>
         </section>
       </details>
-
-      <section id="pwaCompanionSection" class="pwa-companion-box" aria-label="Phone and mobile companion">
-        <div class="pwa-companion-head">
-          <div>
-            <h3 class="scoped-tokens-title">Phone and Tablet</h3>
-            <p class="modal-desc tight">Open this hub on your phone, then choose <strong>Share → Add to Home Screen</strong> (iOS) or <strong>Install app</strong> (Android). Settings → Connections lists the addresses that work.</p>
-          </div>
-          <button type="button" id="installPwaBtn" class="btn-primary btn-xs hidden">Install app</button>
-        </div>
-      </section>
-
-      <p class="connect-footnote mono-meta">Agent Hub runs on this computer. Your accounts stay in their own apps, and nothing is sent to us.</p>
+      </div>
     </div>
   </dialog>
 
@@ -1473,7 +1499,7 @@
               <span id="agentsSpendText">$0.00 · 0 tok</span>
             </button>
           </div>
-          <p class="modal-desc tight">These run inside Agent Hub. @mention one in a room to start it.</p>
+          <p class="modal-desc tight">These run inside Utazora. @mention one in a room to start it.</p>
         </div>
         <button type="button" id="closeAgentsBtn" class="ghost-icon-btn" aria-label="Close dialog">
           <span data-icon="close"></span>
@@ -1539,8 +1565,8 @@
             <div class="field-label" id="acCwdWrap">
               <label for="acCwd">Working folder</label>
               <div class="model-input-row">
-                <input id="acCwd" class="field-input mono-input flex-1" type="text" placeholder="The Agent Hub folder" />
-                <button id="acHubFolder" type="button" class="btn-secondary btn-xs">Hub folder</button>
+                <input id="acCwd" class="field-input mono-input flex-1" type="text" placeholder="The Utazora folder" />
+                <button id="acHubFolder" type="button" class="btn-secondary btn-xs">Utazora folder</button>
               </div>
               <div class="folder-shortcuts">
                 <select id="acRecentFolders" class="field-select hidden" aria-label="Recent working folders"></select>
@@ -1549,6 +1575,10 @@
             <label class="field-label" id="acMaxBudgetWrap">
               <span>Spending cap (USD, optional)</span>
               <input id="acMaxBudget" class="field-input mono-input" type="number" min="0.01" max="10000" step="0.01" placeholder="No cap" />
+            </label>
+            <label class="field-label" id="acTakeOverWrap">
+              <span>When its plan is used up</span>
+              <select id="acTakeOver" class="field-select"></select>
             </label>
           </div>
 
@@ -1574,7 +1604,7 @@
             <div class="byo-head">
               <div class="byo-head-title">
                 <span class="field-label-text">Model provider</span>
-                <span id="acByoCapBadge" class="tag-pill hub-tools-pill" title="Can use the Agent Hub tools: read and post in rooms, scopes, ledger and memory">Hub tools</span>
+                <span id="acByoCapBadge" class="tag-pill hub-tools-pill" title="Can use the Utazora tools: read and post in rooms, scopes, ledger and memory">Room tools</span>
               </div>
               <div class="preset-search-shell">
                 <span class="search-icon" data-icon="search"></span>
@@ -1658,6 +1688,12 @@
                 <span>Compact the session at (tokens)</span>
                 <input id="acAutocompact" class="field-input mono-input" type="number" min="100000" step="50000" placeholder="Tool's default" />
               </label>
+              <label class="field-label hidden" id="acAccountFolderWrap">
+                <span>Account</span>
+                <select id="acAccount" class="field-select" hidden></select>
+                <input id="acAccountFolder" class="field-input mono-input" type="text" placeholder="Path of a folder with its own sign-in" aria-label="Account folder" aria-describedby="acAccountFolderHint" />
+                <span id="acAccountFolderHint" class="field-hint">Empty is your usual account.</span>
+              </label>
               <label class="field-label hidden" id="acTransportWrap">
                 <span>Session transport</span>
                 <select id="acTransport" class="field-select"></select>
@@ -1693,7 +1729,7 @@
             <div class="check-grid">
               <label class="check-row" id="acHubToolsWrap">
                 <input id="acHubTools" type="checkbox" checked />
-                <span>Give it Agent Hub tools (notes, claims, room history)</span>
+                <span>Give it Utazora tools (notes, claims, room history)</span>
               </label>
               <label class="check-row" id="acUserMcpWrap">
                 <input id="acUserMcp" type="checkbox" />
@@ -1814,44 +1850,29 @@
           <span data-icon="close"></span>
         </button>
       </div>
-      <div class="shortcuts-grid">
-        <section class="shortcuts-group">
-          <h3>Navigation</h3>
-          <dl class="shortcuts-list">
-            <div><dt><kbd>Ctrl</kbd>+<kbd>K</kbd> / <kbd>⌘</kbd>+<kbd>K</kbd></dt><dd>Command palette. Type <code>#123</code> to go to a message.</dd></div>
-            <div data-dev-only="1"><dt><kbd>Ctrl</kbd>/<kbd>⌘</kbd>+<kbd>1</kbd> .. <kbd>5</kbd></dt><dd>Rooms, Board, Scopes, Ledger, Radar</dd></div>
-            <div data-owner-only="1" data-dev-only="1"><dt><kbd>Ctrl</kbd>/<kbd>⌘</kbd>+<kbd>6</kbd></dt><dd>Routines</dd></div>
-            <div data-owner-only="1" data-dev-only="1"><dt><kbd>Ctrl</kbd>/<kbd>⌘</kbd>+<kbd>Shift</kbd>+<kbd>D</kbd></dt><dd>Git Diff</dd></div>
-            <div data-owner-only="1" data-dev-only="1"><dt><kbd>Ctrl</kbd>/<kbd>⌘</kbd>+<kbd>J</kbd> / <kbd>Ctrl</kbd>+<kbd>`</kbd></dt><dd>Terminal</dd></div>
-            <div data-dev-only="1"><dt><kbd>Ctrl</kbd>/<kbd>⌘</kbd>+<kbd>\</kbd></dt><dd>Split view</dd></div>
-            <div data-owner-only="1" data-dev-only="1"><dt><kbd>Ctrl</kbd>/<kbd>⌘</kbd>+<kbd>Shift</kbd>+<kbd>U</kbd></dt><dd>Go to the next agent waiting on you</dd></div>
-            <div data-owner-only="1" data-dev-only="1"><dt><kbd>Ctrl</kbd>/<kbd>⌘</kbd>+<kbd>Shift</kbd>+<kbd>L</kbd></dt><dd>MCP Inspector</dd></div>
-            <div><dt><kbd>Ctrl</kbd>/<kbd>⌘</kbd>+<kbd>Shift</kbd>+<kbd>F</kbd></dt><dd>Find in this room</dd></div>
-            <div><dt><kbd>/</kbd> / <kbd>c</kbd></dt><dd>Search / write a message</dd></div>
-            <div><dt><kbd>?</kbd> / <kbd>Esc</kbd></dt><dd>This list / close or cancel</dd></div>
-          </dl>
-        </section>
-        <section class="shortcuts-group">
-          <h3>Messages</h3>
-          <dl class="shortcuts-list">
-            <div><dt><kbd>Enter</kbd> / <kbd>Shift</kbd>+<kbd>Enter</kbd></dt><dd>Send / new line</dd></div>
-            <div><dt><kbd>Alt</kbd>+<kbd>V</kbd> / <kbd>Space</kbd></dt><dd>Dictate while held. <kbd>Esc</kbd> discards it.</dd></div>
-            <div data-owner-only="1"><dt><kbd>Ctrl</kbd>/<kbd>⌘</kbd>+<kbd>Shift</kbd>+<kbd>X</kbd></dt><dd>Stop every running and queued agent</dd></div>
-            <div data-owner-only="1"><dt><code>/stop all</code>, <code>/ram</code></dt><dd>Stop every agent, open RAM Guard</dd></div>
-            <div><dt><kbd>↑</kbd> (empty box)</dt><dd>Edit your last message in this room</dd></div>
-            <div data-owner-only="1" data-dev-only="1"><dt><kbd>Tab</kbd> (empty box)</dt><dd>Switch between Plan (read-only) and Build</dd></div>
-            <div data-owner-only="1" data-dev-only="1"><dt><kbd>Ctrl</kbd>/<kbd>⌘</kbd>+<kbd>Shift</kbd>+<kbd>M</kbd> / <kbd>E</kbd> / <kbd>A</kbd></dt><dd>Next model / reasoning effort / permission mode</dd></div>
-            <div><dt><kbd>Ctrl</kbd>+<kbd>Enter</kbd></dt><dd>Save an edited message</dd></div>
-            <div><dt><code>@name</code></dt><dd>Suggests agents, and files in Full mode</dd></div>
-            <div data-owner-only="1" data-dev-only="1"><dt><code>/diff</code>, <code>/terminal</code>, <code>/compact</code>, <code>/rewind</code></dt><dd>Git Diff, terminal, compact the session, go back to a checkpoint</dd></div>
-            <div data-owner-only="1" data-dev-only="1"><dt><code>/handoff @agent [note]</code></dt><dd>Hand this thread to another agent</dd></div>
-            <div data-owner-only="1" data-dev-only="1"><dt><code>/secrets</code>, <code>/worktrees</code>, <code>/skills</code></dt><dd>Secrets, worktrees, skills</dd></div>
-            <div data-dev-only="1"><dt><code>/usage</code></dt><dd>Tokens and spend</dd></div>
-            <div data-owner-only="1"><dt><code>/compare</code>, <code>/memory [note]</code></dt><dd>Compare answers, save a note</dd></div>
-            <div><dt><code>/memory</code>, <code>/help</code></dt><dd>Open Memory, list every command</dd></div>
-          </dl>
-        </section>
+      <div class="keys-head">
+        <label class="thread-finder">
+          <span data-icon="search"></span>
+          <input type="search" maxlength="60" placeholder="Search by name or keys" aria-label="Search shortcuts" autofocus />
+        </label>
+        <button type="button" class="btn-secondary btn-sm" data-keys-reset-all="1" hidden>Reset All</button>
       </div>
+      <div class="keys-grid"></div>
+      <section class="shortcuts-group">
+        <h3>Type in the Message Box</h3>
+        <dl class="shortcuts-list">
+          <div><dt><code>@name</code></dt><dd>Suggests agents, and files in Full mode</dd></div>
+          <div data-dev-only="1"><dt><code>/usage</code></dt><dd>Tokens and spend</dd></div>
+          <div><dt><code>/memory</code>, <code>/help</code></dt><dd>Open Memory, list every command</dd></div>
+          <div data-owner-only="1"><dt><code>/stop all</code>, <code>/ram</code></dt><dd>Stop every agent, open RAM Guard</dd></div>
+          <div data-owner-only="1"><dt><code>/compare</code>, <code>/memory [note]</code></dt><dd>Compare answers, save a note</dd></div>
+          <div data-owner-only="1" data-dev-only="1"><dt><code>/diff</code>, <code>/terminal</code></dt><dd>Git Diff, terminal</dd></div>
+          <div data-owner-only="1" data-dev-only="1"><dt><code>/compact</code>, <code>/rewind</code></dt><dd>Compact the session, go back to a checkpoint</dd></div>
+          <div data-owner-only="1" data-dev-only="1"><dt><code>/handoff @agent [note]</code></dt><dd>Hand this thread to another agent</dd></div>
+          <div data-owner-only="1" data-dev-only="1"><dt><code>/secrets</code>, <code>/worktrees</code>, <code>/skills</code></dt><dd>Secrets, worktrees, skills</dd></div>
+        </dl>
+      </section>
+      <p class="keys-empty" hidden>Nothing found</p>
     </div>
   </dialog>
 
@@ -1871,6 +1892,7 @@
         <button type="button" data-thread-filter="recent" aria-pressed="true">Recent</button>
         <button type="button" data-thread-filter="review" aria-pressed="false">Needs review</button>
         <button type="button" data-thread-filter="saved" aria-pressed="false">Saved</button>
+        <button type="button" data-thread-filter="apps" aria-pressed="false" hidden>Other apps</button>
         <button type="button" id="threadsRefresh" class="ghost-icon-btn" aria-label="Refresh threads"><span data-icon="refresh"></span></button>
       </div>
       <div id="threadResults" aria-label="Matching threads" role="region" tabindex="0"></div>
@@ -1909,9 +1931,31 @@
             <p id="changesStatus" role="status"></p>
             <button type="button" id="changesMerge" class="btn-primary btn-xs hidden"></button>
           </div>
-          <select class="field-select" aria-label="Changed file" id="changesFile" hidden></select>
+          <div class="changes-file-row">
+            <select class="field-select" aria-label="Changed file" id="changesFile" hidden></select>
+            <button type="button" id="changesOpenFile" class="btn-secondary btn-sm" hidden>Open file</button>
+          </div>
           <div id="changesPreview"></div>
         </div>
+      </div>
+    </div>
+  </dialog>
+
+  <dialog id="pullsDialog" class="modal-dialog" aria-labelledby="pullsHeading">
+    <div class="modal-card">
+      <div class="modal-head">
+        <button type="button" id="pullsBack" class="ghost-icon-btn" aria-label="Back to the list"><span data-icon="chevronLeft"></span></button>
+        <h2 id="pullsHeading" class="sr-only">Pull Requests</h2>
+        <div id="pullsTabs" class="segmented-toggle" role="group" aria-label="Show">
+          <button type="button" class="segmented-btn active" data-pulls-tab="pulls" aria-pressed="true">Pull requests</button>
+          <button type="button" class="segmented-btn" data-pulls-tab="issues" aria-pressed="false">Issues</button>
+        </div>
+        <button type="button" id="pullsRefresh" class="ghost-icon-btn" aria-label="Read again"><span data-icon="refresh"></span></button>
+        <button type="button" id="pullsClose" class="ghost-icon-btn" aria-label="Close pull requests"><span data-icon="close"></span></button>
+      </div>
+      <div class="pulls-layout">
+        <div id="pullsList" role="group" aria-label="Open ones"></div>
+        <div class="pulls-one"><div id="pullsBody"></div><div id="pullsFoot"></div></div>
       </div>
     </div>
   </dialog>
@@ -1930,7 +1974,7 @@
       </div>
       <div class="ram-mode-row">
         <div class="ram-modes" role="group" aria-label="RAM Guard mode">
-          <span class="mono-meta">Mode</span>
+          <span class="panel-sub">Mode</span>
           <button type="button" class="btn-secondary btn-xs ram-mode-btn" data-ram-mode="balanced" aria-pressed="true">Balanced</button>
           <button type="button" class="btn-secondary btn-xs ram-mode-btn" data-ram-mode="eco" aria-pressed="false">Eco (closes idle sessions sooner)</button>
           <button type="button" class="btn-secondary btn-xs ram-mode-btn" data-ram-mode="off" aria-pressed="false">Monitor only</button>
@@ -2026,7 +2070,7 @@
           <textarea class="field-textarea" rows="2" name="outcome" maxlength="3000"></textarea>
         </label>
         <label class="check-row"><input name="environment" type="checkbox" /><span data-environment></span></label>
-        <p class="review-note">Leave out private details. For security issues, follow the <a href="https://github.com/ichikuruma22-star/agent-hub/security/policy" target="_blank" rel="noopener noreferrer">private reporting guidance</a>.</p>
+        <p class="review-note">Leave out private details. For security issues, follow the <a href="https://github.com/utazora/utazora/security/policy" target="_blank" rel="noopener noreferrer">private reporting guidance</a>.</p>
         <div class="form-actions">
           <button type="reset" class="btn-secondary btn-sm">Clear</button>
           <button type="submit" class="btn-primary btn-sm">Review draft</button>
@@ -2045,107 +2089,71 @@
     </div>
   </dialog>
 
-  <dialog id="aboutDialog" class="modal-dialog modal-wide" aria-labelledby="aboutTitle">
+  <dialog id="talkDialog" class="talk" aria-labelledby="talkRoom" data-view="ask">
+    <header class="talk-head">
+      <h2 id="talkRoom" translate="no"></h2>
+      <select id="talkLang" class="field-select compact" aria-label="The language you speak" translate="no"></select>
+      <button type="button" id="talkClose" class="ghost-icon-btn" aria-label="End"><span data-icon="close"></span></button>
+    </header>
+    <div class="talk-mid">
+      <div class="room-painting"><button type="button" id="talkSun" class="room-sun" aria-label="Talk now"></button></div>
+      <div class="talk-first">
+        <p id="talkAsk"></p>
+        <div class="talk-keys">
+          <button type="button" id="talkYes" class="btn-primary" hidden></button>
+          <button type="button" id="talkOther" class="btn-secondary" hidden></button>
+        </div>
+      </div>
+      <div class="talk-now">
+        <div id="talkWho" class="talk-who" role="group" aria-label="Who you talk with"></div>
+        <p id="talkState" class="talk-state"></p>
+        <p id="talkHeard" class="talk-heard" translate="no"></p>
+        <p id="talkNote" class="talk-note" role="status"></p>
+        <p id="talkNeeds" class="talk-needs" hidden><span id="talkNeedsText"></span> <button type="button" id="talkShow" class="btn-secondary btn-sm" data-owner-only="1">Show it</button></p>
+        <div id="talkAnswer" class="talk-answer" translate="no" tabindex="0" role="region" aria-label="Last answer"></div>
+      </div>
+    </div>
+    <footer class="talk-keys">
+      <button type="button" id="talkMore" class="btn-secondary" hidden>Read on</button>
+      <button type="button" id="talkPause" class="btn-secondary">Pause</button>
+      <button type="button" id="talkEnd" class="btn-secondary">End</button>
+    </footer>
+  </dialog>
+
+  <dialog id="aboutDialog" class="modal-dialog" aria-labelledby="aboutTitle">
     <div class="modal-card about-card">
-      <div class="modal-head">
-        <div class="about-hero">
-          <img class="about-mark-svg" src="/favicon.svg" alt="" width="40" height="40" />
-          <div class="about-hero-copy">
-            <div class="about-title-row">
-              <h2 id="aboutTitle">About Agent Hub</h2>
-              <span id="aboutVersionPill" class="about-version-pill">v…</span>
-            </div>
-            <div class="about-badges" aria-label="License and privacy">
-              <span id="aboutLicenseBadge" class="about-badge">MIT</span>
-              <span id="aboutZeroDepsBadge" class="about-badge about-badge-ok">No dependencies</span>
-              <span id="aboutZeroTelemetryBadge" class="about-badge about-badge-ok">No telemetry</span>
-            </div>
-          </div>
-        </div>
-        <button type="button" id="closeAboutBtn" class="ghost-icon-btn" aria-label="Close about dialog">
-          <span data-icon="close"></span>
-        </button>
+      <button type="button" id="closeAboutBtn" class="ghost-icon-btn" aria-label="Close">
+        <span data-icon="close"></span>
+      </button>
+      <div class="room-painting"><button type="button" id="aboutClap" class="room-sun" aria-label="Clap"></button></div>
+      <h2 id="aboutTitle" class="about-name">Utazora</h2>
+      <p class="about-story">In 1605 Kanō Mitsunobu painted a dragon on a temple ceiling in Kyoto. Clap beneath it and the hall answers.</p>
+      <div class="about-version">
+        <span id="aboutVersionPill">…</span>
+        <button type="button" id="checkUpdatesBtn" class="btn-secondary btn-xs">Check for Updates</button>
+        <button type="button" id="applyUpdateBtn" class="btn-primary btn-xs hidden">Update</button>
       </div>
-
-      <dl id="aboutDiagGrid" class="about-diag-grid" aria-label="System diagnostics">
-        <div class="about-diag-item">
-          <dt>Version</dt>
-          <dd id="aboutValVersion" class="about-diag-val">…</dd>
-        </div>
-        <div class="about-diag-item">
-          <dt>Protocols</dt>
-          <dd id="aboutValProtocols" class="about-diag-val">…</dd>
-        </div>
-        <div class="about-diag-item">
-          <dt>Runtime</dt>
-          <dd id="aboutValRuntime" class="about-diag-val">…</dd>
-        </div>
-        <div class="about-diag-item">
-          <dt>Uptime</dt>
-          <dd id="aboutValUptime" class="about-diag-val">…</dd>
-        </div>
-        <div class="about-diag-item">
-          <dt>Server URL</dt>
-          <dd id="aboutValUrl" class="about-diag-val">…</dd>
-        </div>
-        <div class="about-diag-item">
-          <dt>Data folder</dt>
-          <dd id="aboutValDataDir" class="about-diag-val about-diag-path">…</dd>
-        </div>
-        <div class="about-diag-item">
-          <dt>Supports</dt>
-          <dd id="aboutValEcosystem" class="about-diag-val">…</dd>
-        </div>
-        <div class="about-diag-item">
-          <dt>Totals</dt>
-          <dd id="aboutValTotals" class="about-diag-val">…</dd>
-        </div>
-        <div class="about-diag-item about-diag-item-wide">
-          <dt>Usage</dt>
-          <dd class="about-diag-val about-spend-row">
-            <span id="aboutValSpend">$0.00 · 0 tok</span>
-            <button type="button" id="aboutOpenUsageBtn" class="btn-secondary btn-xs">Details</button>
-          </dd>
-        </div>
-      </dl>
-
-      <div class="about-update-bar">
-        <div class="about-update-copy">
-          <span id="aboutUpdateStatus" class="about-update-status" aria-live="polite">Agent Hub looks for updates only when you ask.</span>
-          <a id="aboutUpdateLink" class="about-update-link hidden" href="https://github.com/ichikuruma22-star/agent-hub/releases" target="_blank" rel="noopener noreferrer">View release</a>
-        </div>
-        <div class="about-update-actions">
-          <button type="button" id="checkUpdatesBtn" class="btn-secondary btn-xs">
-            <span data-icon="refresh"></span>
-            <span>Check for Updates</span>
-          </button>
-          <button type="button" id="applyUpdateBtn" class="btn-primary btn-xs">
-            <span data-icon="download"></span>
-            <span>Update from GitHub</span>
-          </button>
-        </div>
-      </div>
-
-      <div class="about-footer">
-        <button type="button" id="copyDiagBtn" class="btn-primary btn-xs">
-          <span data-icon="copy"></span>
-          <span>Copy Diagnostics</span>
-        </button>
-        <div class="about-links" aria-label="Project links">
-          <button type="button" class="btn-secondary btn-xs" data-open-feedback>Give Feedback</button>
-          <a id="aboutLinkRepo" class="btn-secondary btn-xs about-ext-link" href="https://github.com/ichikuruma22-star/agent-hub" target="_blank" rel="noopener noreferrer">
-            <span>GitHub</span>
-            <span data-icon="externalLink"></span>
-          </a>
-          <a id="aboutLinkReleases" class="btn-secondary btn-xs about-ext-link" href="https://github.com/ichikuruma22-star/agent-hub/releases" target="_blank" rel="noopener noreferrer">
-            <span>Releases</span>
-            <span data-icon="externalLink"></span>
-          </a>
-          <a id="aboutLinkDocs" class="btn-secondary btn-xs about-ext-link" href="https://ichikuruma22-star.github.io/agent-hub/" target="_blank" rel="noopener noreferrer">
-            <span>Docs</span>
-            <span data-icon="externalLink"></span>
-          </a>
-        </div>
+      <p class="about-news"><span id="aboutUpdateStatus" class="about-update-status" aria-live="polite"></span>
+        <a id="aboutUpdateLink" class="about-update-link hidden" href="https://github.com/utazora/utazora/releases" target="_blank" rel="noopener noreferrer">What’s new</a></p>
+      <details class="about-details">
+        <summary>Details</summary>
+        <dl id="aboutDiagGrid">
+          <dt>Runs on</dt><dd id="aboutValRuntime">…</dd>
+          <dt>Address</dt><dd id="aboutValUrl">…</dd>
+          <dt>Data folder</dt><dd id="aboutValDataDir">…</dd>
+          <dt>Open for</dt><dd id="aboutValUptime">…</dd>
+          <dt>Works with</dt><dd id="aboutValEcosystem">…</dd>
+          <dt>In your rooms</dt><dd id="aboutValTotals">…</dd>
+          <dt>Protocols</dt><dd id="aboutValProtocols">…</dd>
+          <dt>Usage</dt><dd><button type="button" id="aboutOpenUsageBtn" class="about-link"><span id="aboutValSpend">$0.00 · 0 tok</span></button></dd>
+        </dl>
+        <button type="button" id="copyDiagBtn" class="btn-secondary btn-xs"><span data-icon="copy"></span><span>Copy for a bug report</span></button>
+      </details>
+      <div class="about-links">
+        <a id="aboutLinkRepo" class="about-link" href="https://github.com/utazora/utazora" target="_blank" rel="noopener noreferrer">GitHub</a>
+        <a id="aboutLinkReleases" class="about-link" href="https://github.com/utazora/utazora/releases" target="_blank" rel="noopener noreferrer">Releases</a>
+        <a id="aboutLinkDocs" class="about-link" href="https://utazora.com/" target="_blank" rel="noopener noreferrer">Docs</a>
+        <button type="button" class="about-link" data-open-feedback>Give Feedback</button>
       </div>
     </div>
   </dialog>
@@ -2156,7 +2164,7 @@
       <div class="modal-head">
         <div>
           <h2 id="usageDialogTitle">Usage and Spending Limits</h2>
-          <p class="modal-desc tight">Turns recorded in this session. Agent limits apply across all sessions. Provider quotas and activity outside Agent Hub aren’t included.</p>
+          <p class="modal-desc tight">Spending counts the turns in this session. Agent limits apply across all sessions. Plan limits are what each AI’s own tool last reported.</p>
         </div>
         <div class="panel-head-actions">
           <button type="button" id="refreshUsageBtn" class="btn-secondary btn-xs" title="Refresh usage">
@@ -2209,15 +2217,20 @@
   <!-- 30-SECOND FIRST-RUN SETUP WIZARD (v3.8.0) -->
   <dialog id="onboardingDialog" class="modal onboarding-modal" aria-labelledby="onboardingTitle">
     <div class="modal-card onboarding-card">
+      <div class="onboarding-art">
+        <div class="room-painting" aria-hidden="true"><span class="room-sun"></span></div>
+        <p class="mission-title">You call. They answer.</p>
+      </div>
       <div class="modal-head">
         <div>
-          <h2 id="onboardingTitle">Connect Your AI Apps</h2>
-          <p class="modal-desc tight">Bring your apps into one local room. You can change connections later in Settings.</p>
+          <h2 id="onboardingTitle">Your AI Apps</h2>
+          <p id="onboardingDesc" class="modal-desc tight hidden">Mention a ready one with @, and it answers in the room.</p>
         </div>
         <button type="button" id="closeOnboardingBtn" class="ghost-icon-btn" aria-label="Close setup wizard">
           <span data-icon="close"></span>
         </button>
       </div>
+      <p id="aiSetupLive" class="sr-only" role="status"></p>
       <div id="onboardingBody" class="onboarding-body"></div>
     </div>
   </dialog>

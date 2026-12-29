@@ -1,12 +1,14 @@
 #!/usr/bin/env node
 /**
- * Stages the minimal zero-dependency Agent Hub runtime into `desktop/runtime/`
+ * Stages the minimal zero-dependency Utazora runtime and Node.js into `desktop/runtime/`
+ * together with the small program behind the real terminals (`node scripts/build-terminal.mjs` first),
  * so the Tauri desktop app can bundle and auto-start a private local room on
  * Windows, macOS, and Linux without requiring a separate server checkout.
  */
 import fs from 'node:fs';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
+import { NODE, stageNode } from './desktop-node.mjs';
 
 const ROOT = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '..');
 const RUNTIME_DIR = path.join(ROOT, 'desktop', 'runtime');
@@ -100,6 +102,14 @@ for (const rel of TOP_LEVEL_DIRS) {
   }
 }
 
+// The Mac installer holds both kinds of Macs, so it needs both programs.
+const archs = process.platform === 'darwin' ? ['arm64', 'x64'] : [process.arch];
+for (const arch of archs) {
+  const rel = path.join('pty', 'bin', arch);
+  if (fs.existsSync(path.join(ROOT, rel))) copyTree(path.join(ROOT, rel), path.join(RUNTIME_DIR, rel));
+  else if (arch === process.arch || process.env.CI) throw new Error(`No terminal program for ${arch}. Run node scripts/build-terminal.mjs first.`);
+}
+
 const requiredStaged = [
   'src/server.mjs',
   'src/public/index.html',
@@ -115,7 +125,9 @@ for (const rel of requiredStaged) {
   }
 }
 
+await stageNode({ dir: path.join(RUNTIME_DIR, 'node'), cache: path.join(ROOT, 'desktop', 'target', 'node') });
+
 const kb = (copiedBytes / 1024).toFixed(1);
 console.log(
-  `Staged Agent Hub desktop runtime into desktop/runtime/ (${copiedFiles} files, ${kb} KiB).`,
+  `Staged Utazora desktop runtime into desktop/runtime/ (${copiedFiles} files, ${kb} KiB) with Node.js ${NODE.version}.`,
 );

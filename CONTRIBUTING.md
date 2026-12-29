@@ -1,6 +1,6 @@
-# Contributing to Agent Hub
+# Contributing to Utazora
 
-Thank you for your interest in improving Agent Hub!
+Thank you for your interest in improving Utazora!
 
 ## Core Principles
 
@@ -23,6 +23,14 @@ Run the zero-dependency test suite
 npm test
 ```
 
+Real terminals need a small Rust program from [`pty/`](./pty/src/main.rs). The installers contain it. In a checkout, build it once:
+
+```bash
+node scripts/build-terminal.mjs
+```
+
+Without it the terminal runs one command at a time, and the tests that open a real terminal are skipped.
+
 ## Browser checks
 
 Full CI runs also open a temporary room in Chromium and WebKit. The tests cover same-name mentions, blind comparisons, scrolling above the keyboard, routine drafts and project switches while a response is delayed. To run them locally from the repository root, install Playwright in the test directory.
@@ -30,14 +38,14 @@ Full CI runs also open a temporary room in Chromium and WebKit. The tests cover 
 ```bash
 npm install --prefix test/browser --no-save --no-package-lock --ignore-scripts --no-fund --no-audit playwright@1.63.0
 node test/browser/node_modules/playwright/cli.js install --only-shell chromium webkit
-node --no-warnings --test test/browser/room.mjs
+node --no-warnings --import ./test/tidy.mjs --test test/browser/room.mjs
 ```
 
 On Linux, add `--with-deps` to the browser install command if system libraries are missing. The browsers use an isolated test database and in-memory keychain. No provider credentials or running hub are required.
 
 ## Quality reports
 
-Open a [CI run](https://github.com/ichikuruma22-star/agent-hub/actions/workflows/ci.yml?query=branch%3Amain) to see JavaScript findings in the summary. The `javascript-quality` artifact contains the full Oxlint JSON report. Run `npm run check:quality` to reproduce the check locally. npm fetches a pinned development tool on first use. The app and test suite still run without an install.
+Open a [CI run](https://github.com/utazora/utazora/actions/workflows/ci.yml?query=branch%3Amain) to see JavaScript findings in the summary. The `javascript-quality` artifact contains the full Oxlint JSON report. Run `npm run check:quality` to reproduce the check locally. npm fetches a pinned development tool on first use. The app and test suite still run without an install.
 
 The check covers the app, scripts, tests, site and desktop and mobile welcome screens. It uses ESLint correctness rules. The files listed in `.oxlintrc.json` intentionally match control characters for ANSI processing, input filtering or internal placeholders.
 

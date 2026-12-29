@@ -9,7 +9,9 @@ import { mentionPattern, mentionText } from './public/assets/mentions.js';
 const __dirname = path.dirname(fileURLToPath(import.meta.url));
 export const ROOT_DIR = path.resolve(__dirname, '..');
 export const PUBLIC_DIR = path.join(__dirname, 'public');
-export const VERSION = '4.4.0';
+export const VERSION = '5.0.0';
+export const REPO_URL = 'https://github.com/utazora/utazora';
+export const SITE_URL = 'https://utazora.com/';
 
 export const SUPPORTED_SETUP_CLIENTS = [
   // Core (9)
@@ -160,7 +162,7 @@ export function loadConfig(options = {}) {
           : 18790;
   const port = Number(portSource);
   if (!Number.isInteger(port) || port < 0 || port > 65535) {
-    throw new Error(`Invalid Agent Hub port: ${options.port ?? envPortRaw ?? fileConfig.port}`);
+    throw new Error(`Invalid Utazora port: ${options.port ?? envPortRaw ?? fileConfig.port}`);
   }
 
   const normalizedAliases = {};
@@ -205,7 +207,7 @@ export function loadConfig(options = {}) {
     publicDir: PUBLIC_DIR,
     dataDir,
     configPath: loadedFilePath,
-    hubName: options.hubName || process.env.AGENT_HUB_NAME || fileConfig.hubName || 'Agent Hub',
+    hubName: options.hubName || process.env.AGENT_HUB_NAME || (fileConfig.hubName === 'Agent Hub' ? '' : fileConfig.hubName) || 'Utazora',
     preset: preset.id,
     presetSpec: preset,
     labels: { ...preset.labels, ...(fileConfig.labels || {}) },

@@ -1,8 +1,10 @@
 // What an invited teammate receives. Every JSON answer and every live event for a teammate passes through here,
 // so no route has to remember which rooms are closed to that person. Approvals belong to the room owner.
 
-const OWNER_LISTS = new Set(['approvals', 'runner_approvals', 'computer_approvals', 'recent_logs']);
-const OWNER_EVENTS = new Set(['approval_requested', 'approval_resolved', 'mcp_trace']);
+const OWNER_LISTS = new Set(['approvals', 'runner_approvals', 'computer_approvals', 'recent_logs', 'outside_answers']);
+const OWNER_EVENTS = new Set(['approval_requested', 'approval_resolved', 'mcp_trace', 'update_progress', 'outside_updated']);
+/** How much of the owner's plan is left is nobody else's business, and neither is where on the computer an account is kept (in `env`). */
+const OWNER_FIELDS = new Set(['plan_limits', 'env']);
 const ROOM_LINKS = new Set(['parent_channel', 'merged_into']);
 
 const isObj = (v) => Boolean(v) && typeof v === 'object';
@@ -30,6 +32,7 @@ export const isOwnerEvent = (event) => OWNER_EVENTS.has(event);
 export function teammateView(data, { closed, closedRooms, roomExists, roomOfRun }) {
   const isClosed = (v) => isObj(v) && !Array.isArray(v) && closed.has(roomName(v.channel));
   const walk = (value, key) => {
+    if (OWNER_FIELDS.has(key)) return null;
     if (!isObj(value)) return ROOM_LINKS.has(key) && closed.has(value) ? '' : value;
     if (Array.isArray(value)) {
       const kept = (OWNER_LISTS.has(key) ? [] : value)

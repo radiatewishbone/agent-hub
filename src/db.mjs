@@ -3,6 +3,7 @@ import fs from 'node:fs';
 import path from 'node:path';
 import { DatabaseSync } from 'node:sqlite';
 import { MAX_GALLERY_BYTES, MAX_SCREENSHOTS, MAX_SCREENSHOT_BYTES } from './public/assets/chat-images.js';
+import { renderReplay } from './replay.mjs';
 import { looksLikeSecret, redactSecrets } from './runners/schema.mjs';
 import {
   DEFAULT_ALIASES,
@@ -25,6 +26,8 @@ const HUMAN_INVITE_HANDLE_RE = /^[a-z0-9][a-z0-9._-]{0,31}$/i;
 const HUMAN_INVITE_TOKEN_RE = /^ahinv_[a-f0-9]{20,120}$/i;
 const RESERVED_HUMAN_INVITE_HANDLES = new Set(['human', 'owner', 'system', 'all', 'admin', 'everyone', 'here', 'bot']);
 const RESERVED_ROSTER_IDS = new Set(['system', 'all', 'everyone', 'team']);
+/** The senders of messages from Slack, Discord and GitHub. Nobody in a room can take these names. */
+const OUTSIDE_SENDER_RE = /^from-(?:slack|discord|github)$/;
 export const DEFAULT_FILE_LEASE_TTL_MINUTES = 60;
 export const LEASE_RENEW_FLOOR_MINUTES = 30;
 const LIVE_LEASE_AGENT_STATUSES = new Set(['online', 'working', 'busy', 'waiting', 'listening']);
@@ -402,10 +405,6 @@ function parseStringList(val, max = 50) {
   return out.slice(0, max);
 }
 
-const HTML_ESC = { '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;', "'": '&#39;' };
-const JSON_ESC = { '<': '\\u003c', '>': '\\u003e', '&': '\\u0026', '\u2028': '\\u2028', '\u2029': '\\u2029' };
-const escapeHtmlText = (str) => String(str ?? '').replace(/[&<>"']/g, (c) => HTML_ESC[c]);
-const safeEmbedJson = (obj) => JSON.stringify(obj).replace(/[<>&\u2028\u2029]/g, (c) => JSON_ESC[c]);
 
 function safeJsonParse(str, fallback) {
   if (!str) return fallback;
@@ -1190,6 +1189,7 @@ export class HubDB {
   upsertAgent({ id, display_name, role, model, status, focus, color, client, metadata, allowRemoved = false }) {
     const agentId = normalizeAgent(id, this.aliases);
     if (!agentId) throw new Error('Invalid agent id');
+    if (OUTSIDE_SENDER_RE.test(agentId)) throw statusError(409, `@${agentId} is a reserved name`);
     const existing = this.getAgent(agentId);
     if (!allowRemoved && existing?.metadata?.removed_at && !this.#isReservedAgent(agentId)) {
       throw statusError(403, `Agent @${agentId} was removed from this Hub by the owner. Ask the owner to restore it in Settings → Safety.`);
@@ -1971,7 +1971,7 @@ export class HubDB {
       this._stmt('UPDATE channels SET merged_into = ? WHERE merged_into = ?').run(b, a);
       this._stmt('UPDATE messages SET channel = ? WHERE channel = ?').run(b, a);
       this._stmt('UPDATE channel_cursors SET channel = ? WHERE channel = ?').run(b, a);
-      for (const t of ['channel_members', 'channel_worktrees', 'pending_relays', 'runner_runs', 'automations']) {
+      for (const t of ['channel_members', 'channel_worktrees', 'channel_origins', 'pending_relays', 'runner_runs', 'automations', 'outside_places', 'outside_threads']) {
         if (this.hasTable(t)) this._stmt(`UPDATE ${t} SET channel = ? WHERE channel = ?`).run(b, a);
       }
       if (this.hasTable('agent_memory')) this._stmt("UPDATE agent_memory SET channel = ? WHERE scope = 'room' AND channel = ?").run(b, a);
@@ -2346,7 +2346,7 @@ export class HubDB {
         }
         this._stmt('DELETE FROM runner_runs WHERE channel = ?').run(ch);
       }
-      for (const t of ['channel_cursors', 'channel_members', 'channel_worktrees', 'pending_relays']) {
+      for (const t of ['channel_cursors', 'channel_members', 'channel_worktrees', 'channel_origins', 'pending_relays', 'outside_places', 'outside_threads']) {
         if (t === 'channel_cursors' || this.hasTable(t)) this._stmt(`DELETE FROM ${t} WHERE channel = ?`).run(ch);
       }
       // Keep the definition for retargeting, but never watch for a deleted destination.
@@ -2694,7 +2694,10 @@ export class HubDB {
     }
     let chRow = this._stmt('SELECT name, archived, workspace_id, members_restricted, auto_notify FROM channels WHERE name = ?').get(ch);
     if (!allowArchived && chRow?.archived) throw statusError(409, `#${ch} is archived. Unarchive it to post there.`);
-    this.assertAgentAllowed(from, ch);
+    // From Slack, Discord or GitHub. Such a message reaches only the AIs it was given to, and its sender is nobody in this room.
+    const outside = Boolean(meta?.outside);
+    if (!outside && OUTSIDE_SENDER_RE.test(from)) throw statusError(409, `@${from} is a reserved name`);
+    if (!outside) this.assertAgentAllowed(from, ch);
     if (!chRow) {
       const c = this.ensureChannel(ch, '', from);
       chRow = {
@@ -2706,7 +2709,7 @@ export class HubDB {
     const wsId = chRow.workspace_id || 'default';
     let rawKnownAgents = this._stmt('SELECT id, status, last_seen, client, metadata_json FROM agents').all();
     let fromExistingRow = from !== 'system' ? rawKnownAgents.find((a) => a.id === from) || null : null;
-    if (from !== 'system' && !fromExistingRow) {
+    if (from !== 'system' && !fromExistingRow && !outside) {
       if (inTransaction) this.upsertAgent({ id: from, status: 'online', client });
       else this.touchAgent(from, 'online', client);
       rawKnownAgents = this._stmt('SELECT id, status, last_seen, client, metadata_json FROM agents').all();
@@ -2723,7 +2726,7 @@ export class HubDB {
     });
     const rawToList = Array.isArray(to) ? to : typeof to === 'string' && to ? to.split(/[,\s]+/) : [];
     const toHasAll = rawToList.some((t) => ['all', 'everyone', 'team'].includes(String(t || '').trim().toLowerCase().replace(/^@/, '')));
-    const { mentions: rawTextMentions, mentionAll: textMentionAll, unresolved, unknown } = extractMentions(`${subject}\n${text}`, [], {
+    const { mentions: rawTextMentions, mentionAll: textMentionAll, unresolved, unknown } = extractMentions(outside ? '' : `${subject}\n${text}`, [], {
       aliases: this.aliases, knownAgents: parsedKnownAgents, defaultHuman: this.defaultHuman, expandAll: false,
     });
     const mentionAll = Boolean(textMentionAll || toHasAll);
@@ -2834,7 +2837,7 @@ export class HubDB {
     const insert = () => {
       if (from !== 'system' && fromExistingRow) this.#touchExistingAgent(fromExistingRow, 'online', client);
       const isAiSender =
-        from !== this.defaultHuman && from !== 'human' && from !== 'system' &&
+        from !== this.defaultHuman && from !== 'human' && from !== 'system' && !outside &&
         cleanKind !== 'status' && !metaObj.managed_notice && !metaObj.blind_round;
       const matchedBlind = isAiSender ? this.#matchBlindPromptForSender(ch, from, requestedBlindRoundId, replyToNum) : null;
       if (matchedBlind) {
@@ -3274,6 +3277,14 @@ export class HubDB {
       : this.hydrateMessage(this._stmt('SELECT * FROM messages WHERE seq = ?').get(rootSeq), { viewer }) || target;
     const replyRows = this._stmt('SELECT * FROM messages WHERE reply_to = ? AND deleted_at IS NULL ORDER BY seq ASC').all(root.seq);
     return { root, replies: this.hydrateMessages(replyRows, { viewer }) };
+  }
+
+  /** Adds to what is known about a message. Its words, and who they reach, stay as they are. */
+  patchMessageMeta(seq, patch) {
+    const row = this._stmt('SELECT meta_json FROM messages WHERE seq = ? AND deleted_at IS NULL').get(Number(seq));
+    if (!row) return null;
+    this._stmt('UPDATE messages SET meta_json = ? WHERE seq = ?').run(JSON.stringify({ ...safeJsonParse(row.meta_json, {}), ...patch }), Number(seq));
+    return this.getMessage(seq);
   }
 
   editMessage(seq, { body, subject }) {
@@ -4254,6 +4265,9 @@ export class HubDB {
       id, normHandle, String(display_name ?? '').trim().slice(0, 80), sha256Hex(rawToken),
       String(created_by || this.defaultHuman || 'human').trim().slice(0, 64) || 'human', now, expiresAt,
     );
+    if (this.hasTable('channel_origins')) {
+      for (const { channel } of this._stmt('SELECT channel FROM channel_origins').all()) this.#keepTeammateOut(channel, normHandle);
+    }
     return { invite: this.hydrateHumanInvite(this._stmt(`SELECT ${INVITE_COLS} FROM human_invites WHERE id = ?`).get(id)), raw_token: rawToken };
   }
 
@@ -4514,7 +4528,7 @@ export class HubDB {
       ? `#${chObj?.display_name || normalizeChannel(channel)}`
       : ws && ws.id !== 'default' ? `All rooms in ${ws.name}` : 'All rooms';
     const lines = [
-      '# Agent Hub Transcript Export',
+      '# Utazora Transcript Export',
       `Exported: ${nowIso()}`,
       ...(ws && ws.id !== 'default' ? [`Session: ${ws.name} (${ws.id})`] : []),
       `Scope: ${scopeLabel} (${messages.length} messages)`,
@@ -4554,12 +4568,12 @@ export class HubDB {
     return lines.join('\n');
   }
 
-  exportReplayHtml({ channel = null, workspace_id = null, limit = 200, hubName = 'Agent Hub', title = '' } = {}) {
+  exportReplayHtml({ channel = null, workspace_id = null, limit = 200, hubName = 'Utazora', title = '' } = {}) {
     const messages = this.readExportMessages({ channel, workspace_id, limit });
     // People share this file, so it holds only what it shows: these messages and who took part in them.
     const present = new Set(messages.flatMap((m) => [m.sender, ...(m.to || []), ...(m.mentions || [])]));
     const agents = this.listAgents().filter((a) => present.has(a.id));
-    const cleanHubName = redactSecrets(String(hubName || 'Agent Hub')).slice(0, 80);
+    const cleanHubName = redactSecrets(String(hubName || 'Utazora')).slice(0, 80);
     const scopeLabel = channel && channel !== 'all' ? `#${normalizeChannel(channel)}` : 'All rooms';
     const docTitle = redactSecrets(String(title || `${cleanHubName} Replay · ${scopeLabel}`)).slice(0, 120);
 
@@ -4582,207 +4596,7 @@ export class HubDB {
       })),
     };
 
-    const styleBody = [
-      ':root{--bg:#0d0e11;--panel:#191c22;--border:#2f333b;--text:#f2f3f5;--muted:#a5acb8;--accent:#d9532f;--btn:#bd4322;--warn:#eab448;--chip:#21252d;--mono:ui-monospace,SFMono-Regular,Menlo,Consolas,monospace;--sans:system-ui,-apple-system,Segoe UI,Roboto,sans-serif}',
-      'html.light{--bg:#f5f7fa;--panel:#ffffff;--border:#d3d8df;--text:#16181d;--muted:#555d6b;--accent:#c14624;--warn:#805600;--chip:#e4e9f0}',
-      '*{box-sizing:border-box}body{margin:0;background:var(--bg);color:var(--text);font:14px/1.55 var(--sans)}',
-      '.wrap{max-width:1040px;margin:0 auto;padding:20px 16px 48px}',
-      '.top{display:flex;flex-wrap:wrap;gap:12px;align-items:center;justify-content:space-between;padding:14px 16px;background:var(--panel);border:1px solid var(--border);border-radius:12px;margin-bottom:14px}',
-      '.brand-head{display:flex;align-items:center;gap:12px;min-width:0}.brand-mark{width:28px;height:28px;border-radius:6px;flex-shrink:0;display:block}',
-      '.title{font-size:17px;font-weight:700;margin:0}.sub{font-size:12px;color:var(--muted);margin-top:2px}',
-      '.badge{display:inline-block;padding:2px 8px;border-radius:999px;font-size:11px;font-weight:600;background:var(--chip);border:1px solid var(--border);color:var(--muted)}',
-      '.controls{display:flex;flex-wrap:wrap;gap:8px;align-items:center;padding:12px 16px;background:var(--panel);border:1px solid var(--border);border-radius:12px;margin-bottom:14px;position:sticky;top:10px;z-index:5}',
-      '.btn{background:var(--chip);color:var(--text);border:1px solid var(--border);border-radius:8px;padding:6px 11px;font:600 12px var(--sans);cursor:pointer}',
-      '.btn:hover{border-color:var(--accent)}.btn.active{background:var(--btn);border-color:var(--btn);color:#fff}',
-      '.scrubber{flex:1;min-width:160px;accent-color:var(--accent)}.counter{font:600 12px var(--mono);color:var(--muted);min-width:74px;text-align:right}',
-      '.radar-box{background:var(--panel);border:1px solid var(--border);border-radius:12px;padding:10px;margin-bottom:14px}.radar-svg{width:100%;height:220px;display:block}',
-      '.radar-spoke{stroke:var(--border);stroke-width:1;stroke-dasharray:3 4;opacity:.45}',
-      '.radar-edge{fill:none;stroke:var(--accent);stroke-width:2.25;stroke-linecap:round;opacity:.9}.radar-edge-old{fill:none;stroke:var(--border);stroke-width:1.25;opacity:.45}',
-      '.radar-hub{fill:var(--chip);stroke:var(--accent);stroke-width:2}.radar-hub-title{fill:var(--text);font:700 11px var(--mono);text-anchor:middle;dominant-baseline:central;letter-spacing:.08em}',
-      '.radar-node{fill:var(--chip);stroke:var(--border);stroke-width:2}.radar-node-active{fill:var(--panel);stroke:var(--accent);stroke-width:3}',
-      '.radar-glyph{fill:var(--text);font:700 11px var(--mono);text-anchor:middle;dominant-baseline:central}.radar-glyph-active{fill:var(--accent)}',
-      '.radar-label{fill:var(--muted);font:600 11px var(--sans);text-anchor:middle}.radar-label-active{fill:var(--text)}',
-      '.feed{display:flex;flex-direction:column;gap:10px}.msg{background:var(--panel);border:1px solid var(--border);border-radius:10px;padding:12px 14px}',
-      '.msg-head{display:flex;flex-wrap:wrap;gap:8px;align-items:center;margin-bottom:6px;font-size:12px;color:var(--muted)}',
-      '.sender{font-weight:700;color:var(--text)}.seq{font-family:var(--mono);font-size:11px}.subj{font-weight:600;margin:0 0 4px;font-size:14px}',
-      '.body{margin:0;white-space:pre-wrap;word-break:break-word;font-size:13.5px}',
-      '.inline-code{font:12.5px var(--mono);padding:1px 5px;border-radius:5px;background:var(--chip);border:1px solid var(--border)}.inline-bold{font-weight:700;color:var(--text)}',
-      '.chips{display:flex;flex-wrap:wrap;gap:6px;margin-top:8px}.chip{font:11px var(--mono);padding:2px 7px;border-radius:6px;background:var(--chip);border:1px solid var(--border);color:var(--muted)}',
-      '.proposal{margin-top:8px;padding:8px 10px;border-radius:8px;border:1px solid var(--warn);background:var(--chip);font-size:12px}',
-      '.empty{text-align:center;color:var(--muted);padding:32px;background:var(--panel);border:1px dashed var(--border);border-radius:12px}',
-    ].join('\n');
-
-    const scriptBody = `(() => {
-  const $ = (id) => document.getElementById(id);
-  const el = (tag, cls, text, parent) => {
-    const n = document.createElement(tag);
-    if (cls) n.className = cls;
-    if (text != null) n.textContent = text;
-    if (parent) parent.appendChild(n);
-    return n;
-  };
-  const svgEl = (tag, attrs, text, parent) => {
-    const n = document.createElementNS("http://www.w3.org/2000/svg", tag);
-    for (const [k, v] of Object.entries(attrs || {})) n.setAttribute(k, String(v));
-    if (text != null) n.textContent = text;
-    if (parent) parent.appendChild(n);
-    return n;
-  };
-  const data = $("replay-data") ? JSON.parse($("replay-data").textContent || "{}") : { messages: [], agents: [] };
-  const when = (iso) => { const d = new Date(iso); return isNaN(d) ? "" : d.toLocaleString([], { dateStyle: "medium", timeStyle: "short" }); };
-  const exported = $("exportedAt");
-  exported.textContent = when(exported.dateTime) || exported.textContent;
-  const msgs = Array.isArray(data.messages) ? data.messages : [], agents = Array.isArray(data.agents) ? data.agents : [];
-  const feed = $("feed"), radarSvg = $("radarSvg"), scrubber = $("scrubber"), counter = $("counter"), playBtn = $("playBtn");
-  const speedBtns = Array.from(document.querySelectorAll("[data-speed]"));
-  let idx = msgs.length, speed = 1, playing = false, timer = null;
-  scrubber.max = String(msgs.length); scrubber.value = String(idx);
-  const MONOGRAMS = {
-    claude: "CL", codex: "CX", gemini: "GM", antigravity: "AG", agy: "AG", cursor: "CR", human: "HU", system: "SY",
-    deepseek: "DS", qwen: "QW", kimi: "KM", grok: "GK", windsurf: "WS", copilot: "CP", opencode: "OC",
-    mistral: "MV", vibe: "MV", cline: "CN", goose: "GS", kiro: "KR", droid: "DR", auggie: "AU",
-    codebuddy: "CB", qoder: "QD", glm: "GL", minimax: "MM", doubao: "DB", ollama: "OL", omp: "OM"
-  };
-  function agentMonogram(agent) {
-    const rawId = String((agent && agent.id) || "?").trim().toLowerCase();
-    const hit = MONOGRAMS[rawId] || MONOGRAMS[rawId.replace(/[0-9]+$/, "")];
-    if (hit) return hit;
-    const parts = rawId.split(/[-_\\s]+/).filter(Boolean);
-    return parts.length >= 2 ? (parts[0][0] + parts[1][0]).toUpperCase() : rawId.slice(0, 2).toUpperCase() || "?";
-  }
-  function appendInlineMarkdown(parent, rawText) {
-    const text = String(rawText || ""), re = /\`([^\`\\r\\n]+)\`|\\*\\*([^*\\r\\n]+?)\\*\\*/g;
-    let last = 0, m;
-    while ((m = re.exec(text)) !== null) {
-      if (m.index > last) parent.appendChild(document.createTextNode(text.slice(last, m.index)));
-      if (m[1] !== undefined) { const n = document.createElement("code"); n.className = "inline-code"; n.textContent = m[1]; parent.appendChild(n); }
-      else if (m[2] !== undefined) { const n = document.createElement("strong"); n.className = "inline-bold"; n.textContent = m[2]; parent.appendChild(n); }
-      last = re.lastIndex;
-    }
-    if (last < text.length) parent.appendChild(document.createTextNode(text.slice(last)));
-  }
-  const agentSet = new Map(agents.map((a) => [a.id, a]));
-  for (const m of msgs) {
-    for (const id of [m.sender, ...(m.mentions || []), ...(m.to || [])]) if (id && !agentSet.has(id)) agentSet.set(id, { id, display_name: id });
-  }
-  const nodeList = Array.from(agentSet.values()).slice(0, 12), pos = new Map();
-  const cx = 440, cy = 104, rx = 316, ry = 72;
-  nodeList.forEach((a, i) => {
-    const ang = (Math.PI * 2 * i) / Math.max(1, nodeList.length) - Math.PI / 2;
-    pos.set(a.id, { x: Math.round(cx + Math.cos(ang) * rx), y: Math.round(cy + Math.sin(ang) * ry) });
-  });
-  function renderRadar(visible) {
-    while (radarSvg.firstChild) radarSvg.removeChild(radarSvg.firstChild);
-    const latest = visible.length ? visible[visible.length - 1] : null;
-    for (const a of nodeList) { const p = pos.get(a.id); svgEl("line", { x1: cx, y1: cy, x2: p.x, y2: p.y, class: "radar-spoke" }, null, radarSvg); }
-    for (const m of visible.slice(-8)) {
-      const from = pos.get(m.sender);
-      if (!from) continue;
-      for (const t of new Set([...(m.mentions || []), ...(m.to || [])])) {
-        const to = pos.get(t);
-        if (!to || t === m.sender) continue;
-        const d = "M " + from.x + " " + from.y + " Q " + Math.round((from.x + to.x) / 2) + " " + Math.round((from.y + to.y) / 2 - 22) + " " + to.x + " " + to.y;
-        svgEl("path", { d, class: m === latest ? "radar-edge" : "radar-edge-old" }, null, radarSvg);
-      }
-    }
-    svgEl("circle", { cx, cy, r: 30, class: "radar-hub" }, null, radarSvg);
-    svgEl("text", { x: cx, y: cy, class: "radar-hub-title" }, "HUB", radarSvg);
-    for (const a of nodeList) {
-      const p = pos.get(a.id), active = latest && (latest.sender === a.id || (latest.mentions || []).includes(a.id) || (latest.to || []).includes(a.id));
-      const r = active ? 19 : 16;
-      svgEl("circle", { cx: p.x, cy: p.y, r, class: active ? "radar-node radar-node-active" : "radar-node" }, null, radarSvg);
-      svgEl("text", { x: p.x, y: p.y, class: active ? "radar-glyph radar-glyph-active" : "radar-glyph" }, agentMonogram(a), radarSvg);
-      svgEl("text", { x: p.x, y: p.y + r + 13, class: active ? "radar-label radar-label-active" : "radar-label" }, "@" + a.id, radarSvg);
-    }
-  }
-  function render() {
-    scrubber.value = String(idx); counter.textContent = idx + " / " + msgs.length;
-    const visible = msgs.slice(0, idx);
-    renderRadar(visible);
-    while (feed.firstChild) feed.removeChild(feed.firstChild);
-    if (!visible.length) {
-      el("div", "empty", msgs.length ? "Press Play, or drag the slider." : "No messages in this export.", feed);
-      return;
-    }
-    for (const m of visible) {
-      const card = el("article", "msg", null, feed), head = el("div", "msg-head", null, card);
-      el("span", "sender", "@" + m.sender, head);
-      el("span", "seq", "#" + m.seq + " · #" + m.channel + " · " + when(m.created_at), head);
-      if (m.kind && m.kind !== "chat") el("span", "badge", m.kind.toUpperCase(), head);
-      if (m.subject) el("div", "subj", m.subject, card);
-      appendInlineMarkdown(el("p", "body", null, card), m.body || "");
-      if (m.kind === "proposal" || m.proposal_status) {
-        const txt = "Proposal status: " + (m.proposal_status || "pending")
-          + (m.proposal_decided_by ? " by @" + m.proposal_decided_by : "")
-          + (m.proposal_decision_note ? " — " + m.proposal_decision_note : "");
-        el("div", "proposal", txt, card);
-      }
-      const chips = [...(m.files || []), ...(m.ack_required ? ["Needs an ack (" + (m.acks || []).length + " so far)"] : [])];
-      if (chips.length) { const row = el("div", "chips", null, card); for (const c of chips) el("span", "chip", c, row); }
-    }
-  }
-  function stopPlay() { playing = false; if (timer) { clearInterval(timer); timer = null; } playBtn.textContent = "Play"; }
-  function startPlay() {
-    if (!msgs.length) return;
-    if (idx >= msgs.length) idx = 0;
-    playing = true; playBtn.textContent = "Pause";
-    if (timer) clearInterval(timer);
-    timer = setInterval(() => { if (idx >= msgs.length) { stopPlay(); return; } idx += 1; render(); }, Math.max(180, Math.round(900 / speed)));
-  }
-  const on = (id, fn) => $(id).addEventListener("click", fn);
-  const step = (fn) => () => { stopPlay(); fn(); render(); };
-  on("playBtn", () => (playing ? stopPlay() : startPlay()));
-  on("prevBtn", step(() => { idx = Math.max(0, idx - 1); }));
-  on("nextBtn", step(() => { idx = Math.min(msgs.length, idx + 1); }));
-  on("resetBtn", step(() => { idx = 0; }));
-  scrubber.addEventListener("input", step(() => { idx = Number(scrubber.value) || 0; }));
-  on("themeBtn", () => document.documentElement.classList.toggle("light"));
-  speedBtns.forEach((b) => b.addEventListener("click", () => {
-    speed = Number(b.getAttribute("data-speed")) || 1;
-    speedBtns.forEach((x) => x.classList.toggle("active", x === b));
-    if (playing) startPlay();
-  }));
-  render();
-})();`;
-
-    const styleHash = crypto.createHash('sha256').update(styleBody, 'utf8').digest('base64');
-    const scriptHash = crypto.createHash('sha256').update(scriptBody, 'utf8').digest('base64');
-    const csp = `default-src 'none'; style-src 'sha256-${styleHash}'; script-src 'sha256-${scriptHash}'; img-src data:; connect-src 'none'; base-uri 'none'; form-action 'none'`;
-    const faviconHref = "data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 32 32' fill='none'%3E%3Crect width='32' height='32' rx='7' fill='%23111214'/%3E%3Crect x='0.5' y='0.5' width='31' height='31' rx='6.5' stroke='%232a2d36' stroke-width='1'/%3E%3Cpath d='M6 10L10 6V26H6Z' fill='%23f3f2ee'/%3E%3Cpath d='M22 6H26V22L22 26Z' fill='%23f3f2ee'/%3E%3Crect x='12' y='14' width='8' height='4' fill='%23d9532f'/%3E%3C/svg%3E";
-    const bridgeHMark = '<svg class="brand-mark" viewBox="0 0 32 32" width="28" height="28" fill="none" aria-hidden="true"><rect width="32" height="32" rx="7" fill="#111214"/><rect x="0.5" y="0.5" width="31" height="31" rx="6.5" stroke="#2a2d36" stroke-width="1"/><path d="M6 10L10 6V26H6Z" fill="#f3f2ee"/><path d="M22 6H26V22L22 26Z" fill="#f3f2ee"/><rect x="12" y="14" width="8" height="4" fill="#d9532f"/></svg>';
-
-    return `<!doctype html>
-<html lang="en">
-<head>
-<meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1">
-<meta http-equiv="Content-Security-Policy" content="${csp}">
-<link rel="icon" type="image/svg+xml" href="${faviconHref}">
-<title>${escapeHtmlText(docTitle)}</title>
-<style>${styleBody}</style>
-</head>
-<body>
-<div class="wrap">
-  <header class="top">
-    <div class="brand-head">${bridgeHMark}<div>
-      <h1 class="title">${escapeHtmlText(docTitle)}</h1>
-      <div class="sub">${messages.length} ${messages.length === 1 ? 'message' : 'messages'} · exported <time id="exportedAt" datetime="${safePayload.exported_at}">${safePayload.exported_at}</time> · known secret formats removed</div>
-    </div></div>
-    <button type="button" id="themeBtn" class="btn">Theme</button>
-  </header>
-  <section class="controls" aria-label="Replay playback controls">
-    <button type="button" id="playBtn" class="btn">Play</button><button type="button" id="prevBtn" class="btn">Prev</button>
-    <button type="button" id="nextBtn" class="btn">Next</button><button type="button" id="resetBtn" class="btn">Reset</button>
-    <button type="button" class="btn active" data-speed="1">1x</button><button type="button" class="btn" data-speed="2">2x</button><button type="button" class="btn" data-speed="4">4x</button>
-    <input type="range" id="scrubber" class="scrubber" min="0" max="0" value="0" aria-label="Position in the conversation">
-    <span id="counter" class="counter">0 / 0</span>
-  </section>
-  <section class="radar-box" aria-label="Who talks to whom"><svg id="radarSvg" class="radar-svg" viewBox="0 0 880 220" role="img" aria-label="Agent interaction graph"></svg></section>
-  <main id="feed" class="feed"></main>
-</div>
-<script id="replay-data" type="application/json">${safeEmbedJson(safePayload)}</script>
-<script>${scriptBody}</script>
-</body>
-</html>`;
+    return renderReplay(safePayload, { title: docTitle, people: agents });
   }
 
   // ---------------- Shared Secrets Vault (Metadata + Access Audit Only — Values Live in OS Keychain) ----------------
@@ -5360,6 +5174,100 @@ export class HubDB {
     return cleanWs
       ? this._stmt('SELECT * FROM channel_worktrees WHERE workspace_id = ? ORDER BY updated_at DESC').all(cleanWs)
       : this._stmt('SELECT * FROM channel_worktrees ORDER BY updated_at DESC').all();
+  }
+
+  // ---------------- Rooms continued from another app ----------------
+
+  /** Has anyone but the app itself written here? */
+  hasConversations() {
+    return Boolean(this._stmt("SELECT 1 FROM messages WHERE sender <> 'system' LIMIT 1").get());
+  }
+
+  getChannelOrigin(channel) {
+    if (!this.hasTable('channel_origins')) return null;
+    return this._stmt('SELECT * FROM channel_origins WHERE channel = ?').get(normalizeChannel(channel)) || null;
+  }
+
+  listChannelOrigins() {
+    return this.hasTable('channel_origins') ? this._stmt('SELECT * FROM channel_origins').all() : [];
+  }
+
+  // state: linked (never reopened yet), used (its AI has it open), text (it could not be reopened).
+  setChannelOrigin(channel, { state, claimed_by }) {
+    this._stmt('UPDATE channel_origins SET state = ?, claimed_by = ? WHERE channel = ?').run(state, claimed_by, normalizeChannel(channel));
+  }
+
+  // The room holds what the owner said in private elsewhere. A teammate gets in when the owner adds them.
+  #keepTeammateOut(channel, handle) {
+    const id = this.normalizeRosterAgentId(handle);
+    const wsId = this.getChannel(channel)?.workspace_id || 'default';
+    if (id && !this.#isReservedRosterId(id)) {
+      this._stmt(`INSERT OR IGNORE INTO channel_members (workspace_id, channel, agent_id, state, added_by, updated_at)
+        VALUES (?, ?, ?, 'kicked', ?, ?)`).run(wsId, normalizeChannel(channel), id, this.defaultHuman, nowIso());
+    }
+  }
+
+  /** The room a conversation was continued in before, open again if it had been archived. */
+  reopenOriginRoom({ provider, home, session_id }) {
+    if (!this.hasTable('channel_origins')) return null;
+    const known = this._stmt('SELECT channel FROM channel_origins WHERE provider = ? AND home = ? AND session_id = ?').get(provider, home, session_id);
+    if (!known) return null;
+    this._stmt('UPDATE channels SET archived = 0 WHERE name = ?').run(known.channel);
+    return this.getChannel(known.channel);
+  }
+
+  /** One room per conversation. Nothing here is delivered, mentions anyone or wakes an AI: it was said long ago. */
+  importConversation({ provider, home, session_id, cwd = '', title = '', topic = '', workspace_id = 'default', agent, app, messages = [], left_out = 0 }) {
+    const wsId = normWsFilter(workspace_id) || 'default';
+    if (!this.hasTable('channel_origins')) {
+      this.db.exec(`CREATE TABLE IF NOT EXISTS channel_origins (
+        channel TEXT PRIMARY KEY, provider TEXT NOT NULL, home TEXT NOT NULL, session_id TEXT NOT NULL, cwd ${T_STR},
+        state TEXT NOT NULL DEFAULT 'linked', claimed_by ${T_STR}, last_seq ${T_INT0}, created_at TEXT NOT NULL,
+        UNIQUE (provider, home, session_id)
+      )`);
+      this.#syncSchemaVersionMeta();
+    }
+    return this.#withTx(() => {
+      const known = this.reopenOriginRoom({ provider, home, session_id });
+      if (known) return { channel: known, created: false };
+      const words = title.normalize('NFKD').replace(/[\u0300-\u036f]/g, '').toLowerCase().match(/[a-z0-9]+/g) || [];
+      let slug = '';
+      for (const w of words) {
+        if (slug.length + w.length > 38) break;
+        slug += `${slug ? '-' : ''}${w}`;
+      }
+      if (!slug || ['all', 'general'].includes(slug)) slug = normalizeChannel(`${slug} ${app} chat`);
+      let name = slug;
+      for (let n = 2; this.getChannel(wsId === 'default' ? name : `${wsId}__${name}`.slice(0, 64)); n += 1) name = `${slug}-${n}`;
+      const channel = this.ensureChannel(name, topic, this.defaultHuman, { workspace_id: wsId }).name;
+
+      const add = this._stmt(`
+        INSERT INTO messages (id, channel, sender, to_agents_json, mentions_json, reply_to, kind, subject, body, files_json, meta_json, ack_required, delivery_mode, proposal_status, created_at)
+        VALUES (?, ?, ?, '[]', '[]', ?, ?, '', ?, '[]', ?, 0, 'steer', NULL, ?)
+      `);
+      const say = (sender, body, { replyTo = null, kind = 'chat', meta = {}, at }) =>
+        Number(add.run(crypto.randomUUID(), channel, sender, replyTo, kind, body, JSON.stringify({ ...meta, delivery_checked: true }), at).lastInsertRowid);
+      let at = messages.map((m) => m.at).find((t) => Date.parse(t)) || nowIso();
+      let last = 0;
+      let root = null;
+      if (left_out) last = say('system', `${left_out === 1 ? 'One older message is' : `${left_out} older messages are`} only in ${app}.`, { kind: 'status', meta: { imported: { app } }, at });
+      for (const m of messages) {
+        // Times only ever move forward here, whatever the file says.
+        if (Date.parse(m.at) > Date.parse(at) && Date.parse(m.at) <= Date.now()) at = m.at;
+        const steps = (m.tools || []).map((t) => ({ type: 'tool', ...t }));
+        last = say(m.role === 'user' ? this.defaultHuman : agent, m.text, {
+          // One conversation is one entry in Threads.
+          replyTo: root, meta: { imported: { app, ...(root ? {} : { replies: messages.length - 1 }) }, ...(steps.length ? { timeline: steps } : {}) }, at,
+        });
+        root ??= last;
+      }
+      this._stmt('INSERT INTO channel_origins (channel, provider, home, session_id, cwd, last_seq, created_at) VALUES (?, ?, ?, ?, ?, ?, ?)')
+        .run(channel, provider, home, session_id, cwd, last, nowIso());
+      this.setChannelCursor(this.defaultHuman, channel, last);
+      const teammates = this._stmt("SELECT id FROM agents WHERE json_extract(metadata_json, '$.teammate') = 1").all().map((a) => a.id);
+      for (const handle of new Set([...teammates, ...this.listHumanInvites().map((i) => i.handle)])) this.#keepTeammateOut(channel, handle);
+      return { channel: this.getChannel(channel), created: true };
+    });
   }
 
   // ---------------- v3.0 Attachments (Non-image code/text/PDF/image files) ----------------

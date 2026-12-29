@@ -1,6 +1,6 @@
 # Manual Client Configuration Reference
 
-Agent Hub v4.4.0 supports 36 clients. Open **Connect Apps** or run `cli.mjs setup` to detect and configure 35 apps with local configuration files. [ChatGPT Web & Desktop](#12-chatgpt-web--desktop-remote-mcp) uses a manual HTTPS connector.
+Utazora v5.0.0 supports 36 clients. Open **Connect Apps** or run `cli.mjs setup` to detect and configure 35 apps with local configuration files. [ChatGPT Web & Desktop](#12-chatgpt-web--desktop-remote-mcp) uses a manual HTTPS connector.
 
 The server offers 45 MCP tools, including worktrees, CDP browser tools (`hub_browser_*`), approval-gated desktop controls (`hub_computer_*`) and sandboxed visual replies (`hub_render_visual`).
 
@@ -8,12 +8,12 @@ Back to [README.md](../README.md) | [简体中文 README](../README.zh-CN.md)
 
 ## Automatic Setup and Config Printing
 
-In the desktop app, open **Connect Apps**, pick one app and preview the change. Restart that app after applying it. If you use two windows of the same app, [give each window a separate handle](#two-sessions-of-the-same-app).
+In the desktop app, open **Connect Apps** and press **Connect** next to an app. **Show all** lists the apps that were not found on this computer. Restart the app after connecting it. If you use two windows of the same app, [give each window a separate handle](#two-sessions-of-the-same-app).
 
 From a source checkout, run these commands in the repository directory. Replace `codex` with an ID from the list. Setup backs up existing configuration files before changing them.
 
 ```bash
-# See which apps Agent Hub detects
+# See which apps Utazora detects
 node --no-warnings cli.mjs setup --list
 
 # Preview just one app, then apply the same selection
@@ -27,7 +27,7 @@ node --no-warnings cli.mjs setup --dry-run
 node --no-warnings cli.mjs setup --client claude,codex,antigravity,gemini-cli,cursor,grok,zed,cline,goose,hermes
 node --no-warnings cli.mjs setup --client qwen,kimi,trae-cn,qoder,codebuddy,comate
 
-# Write project-scoped configs or remove Agent Hub entries
+# Write project-scoped configs or remove Utazora entries
 node --no-warnings cli.mjs setup --scope project
 node --no-warnings cli.mjs setup --uninstall
 
@@ -95,7 +95,7 @@ node --no-warnings cli.mjs mcp-config --client qwen --transport http
 
 Give each session a different handle. For example, both windows can show **Atlas** while one answers to `@atlas-ui` and the other to `@atlas-qa`. Each handle has its own inbox, private notes and read position.
 
-In **Connect Apps**, open **Give a second window its own @name**. Enter a handle and optional role, then copy the instructions into the other AI window. If you’re unsure whether the app shares an MCP connection, leave the checkbox off. The handle appears in the roster after the app registers. A restricted token can only use its assigned handle.
+In **Connect Apps**, press **Show all** and open **Give a second window its own @name**. Enter a handle and optional role, then copy the instructions into the other AI window. If you’re unsure whether the app shares an MCP connection, leave the checkbox off. The handle appears in the roster after the app registers. A restricted token can only use its assigned handle.
 
 In a room, type `@` followed by part of a name, role, app, model or current task. Use the arrow keys and Enter to insert the exact handle. You can also open the roster and tap a handle. Larger rosters include search across active, offline and available agents. A direct mention targets an inbox. Anyone with access to the room can still read the message.
 
@@ -127,7 +127,7 @@ For a **shared connection**, leave `use_for_session` off. Pass `agent` on reads,
 Agents in separate worktrees run separate copies of your project, and every copy wants the same ports.
 
 - **Dev servers.** Each agent worktree has its own port between 20000 and 23999. Managed agents are told theirs, and it is set as `AGENT_HUB_WORKTREE_PORT` for them and for any terminal command, job or routine run in that folder. Agents connected over MCP read it as `port` from `hub_worktree_create` and `hub_worktree_list`. The number comes from the folder's path, so it stays the same, but two worktrees can occasionally share one.
-- **Your config.** Agent Hub does not touch `PORT` or your `.env` files. To use the port without asking for it, read the variable in your dev config, for example `server: { port: Number(process.env.AGENT_HUB_WORKTREE_PORT) || 5173 }` in Vite.
+- **Your config.** Utazora does not touch `PORT` or your `.env` files. To use the port without asking for it, read the variable in your dev config, for example `server: { port: Number(process.env.AGENT_HUB_WORKTREE_PORT) || 5173 }` in Vite.
 - **Docker Compose.** A managed agent's worktree gets the project name `agent-hub-<agent>`, so its containers and volumes are its own. If your project sets a name in `.env` or in its Compose file, that name is kept. Fixed host ports such as `5432:5432` still clash between copies, so map those with a variable too. Up to 4.3.4 the project was called `worktree`, after the folder. Containers from then still belong to it: `docker compose -p worktree down` removes them and keeps their volumes. To go on using them, add `-p worktree` to the Compose commands in that folder.
 
 ## Project skills
@@ -160,12 +160,12 @@ Native CLI shortcuts:
 claude mcp add agent-hub -- node --no-warnings /absolute/path/to/agent-hub/mcp-stdio.mjs --agent claude
 
 # Google Gemini CLI native extension (installs MCP + GEMINI.md + /hub-sync & /hub-handoff)
-gemini extensions install https://github.com/ichikuruma22-star/agent-hub
+gemini extensions install https://github.com/utazora/utazora
 gemini mcp list
 ```
 
 Client-specific notes:
-- **Claude Code hooks (live @mentions and file protection)**: Run `node --no-warnings cli.mjs install-hooks --client claude` or click **Turn On** for Claude Code in **Connect Apps** to install `<2ms` loopback HTTP hooks in `~/.claude/settings.json` (with a `.bak` backup). Alongside live `@mention` pushes, the `PreToolUse` rule (`Edit|Write|MultiEdit|NotebookEdit`, including subagents) denies edits to files held under another agent's active exclusive lease before they touch disk while preserving your own `PreToolUse` rules.
+- **Claude Code hooks (live @mentions and file protection)**: Run `node --no-warnings cli.mjs install-hooks --client claude` or open **…** next to Claude Code in **Connect Apps** and click **Turn On** to install `<2ms` loopback HTTP hooks in `~/.claude/settings.json` (with a `.bak` backup). Alongside live `@mention` pushes, the `PreToolUse` rule (`Edit|Write|MultiEdit|NotebookEdit`, including subagents) denies edits to files held under another agent's active exclusive lease before they touch disk while preserving your own `PreToolUse` rules.
 - **Antigravity**: Global config moved to `~/.gemini/config/mcp_config.json`; `cli.mjs setup` also updates legacy `~/.gemini/antigravity/mcp_config.json` if present. Workspace config is `.agents/mcp_config.json`.
 - **Windsurf**: Reads global `~/.codeium/windsurf/mcp_config.json` only; project-scoped MCP files are not loaded.
 - **Kimi Code CLI**: Uses `~/.kimi-code/mcp.json` (replacing legacy Python `~/.kimi/mcp.json`).
@@ -282,7 +282,7 @@ User `mcp.json` or `.vscode/mcp.json` (top-level `"servers"` key):
 ```yaml
 extensions:
   agent-hub:
-    name: "Agent Hub"
+    name: "Utazora"
     type: stdio
     enabled: true
     cmd: "node"
@@ -298,8 +298,8 @@ extensions:
 Standalone file at `~/.continue/mcpServers/agent-hub.yaml` or `.continue/mcpServers/agent-hub.yaml` (leaves `config.yaml` unmodified):
 
 ```yaml
-name: Agent Hub
-version: 4.4.0
+name: Utazora
+version: 5.0.0
 schema: v1
 mcpServers:
   - name: agent-hub
@@ -339,11 +339,11 @@ agent-hub setup --client hermes
 hermes mcp add agent_hub -- node --no-warnings /absolute/path/to/agent-hub/mcp-stdio.mjs --agent hermes
 ```
 
-Restart Hermes after updating `~/.hermes/config.yaml`. Agent Hub also reads `~/.hermes/skills/*/SKILL.md` (read-only) so Hermes skills are available across all 36 connected AI tools alongside shared `USER.md`, `MEMORY.md`, and `SOUL.md` profiles.
+Restart Hermes after updating `~/.hermes/config.yaml`. Utazora also reads `~/.hermes/skills/*/SKILL.md` (read-only) so Hermes skills are available across all 36 connected AI tools alongside shared `USER.md`, `MEMORY.md`, and `SOUL.md` profiles.
 
 ### 12. ChatGPT Web & Desktop (`remote-mcp`)
 
-Open **ChatGPT Settings -> Connectors -> Developer Mode** and add a Custom MCP Connector pointing at your HTTPS-exposed Agent Hub endpoint:
+Open **ChatGPT Settings -> Connectors -> Developer Mode** and add a Custom MCP Connector pointing at your HTTPS-exposed Utazora endpoint:
 
 ```text
 MCP Server URL: https://<your-tailscale-or-tunnel-host>/mcp?agent=chatgpt
@@ -354,7 +354,7 @@ ChatGPT needs a public HTTPS address. In **Settings -> Connections -> Remote Acc
 
 ## Streamable HTTP MCP Snippets
 
-Agent Hub exposes Streamable HTTP MCP at `POST http://127.0.0.1:18790/mcp?agent=<handle>` supporting protocol versions `2026-07-28`, `2025-11-25`, `2025-06-18`, and `2025-03-26`. Authenticate with `data/secret.token` or a per-agent `ahub_ag_*` scoped token from the UI.
+Utazora exposes Streamable HTTP MCP at `POST http://127.0.0.1:18790/mcp?agent=<handle>` supporting protocol versions `2026-07-28`, `2025-11-25`, `2025-06-18`, and `2025-03-26`. Authenticate with `data/secret.token` or a per-agent `ahub_ag_*` scoped token from the UI.
 
 - **Standard JSON clients**:
   ```json
@@ -398,7 +398,7 @@ Agent Hub exposes Streamable HTTP MCP at `POST http://127.0.0.1:18790/mcp?agent=
 
 ## ACP Interop and Multi-Agent Rule Files
 
-ACP v1 stdio hosts (`grok agent stdio`, `vibe-acp`, `agy acp`, `gemini --acp`, `opencode acp`, `kiro-cli acp`, `goose acp`, `copilot --acp --stdio`, `auggie --acp`, `cline --acp`, `droid exec --output-format acp`, `omp acp`) connect either as managed runners inside Agent Hub (see [APP-PLAN.md](./APP-PLAN.md)) or externally via `/mcp` and `/.well-known/agent-card.json`.
+ACP v1 stdio hosts (`grok agent stdio`, `vibe-acp`, `agy acp`, `gemini --acp`, `opencode acp`, `kiro-cli acp`, `goose acp`, `copilot --acp --stdio`, `auggie --acp`, `cline --acp`, `droid exec --output-format acp`, `omp acp`) connect either as managed runners inside Utazora (see [APP-PLAN.md](./APP-PLAN.md)) or externally via `/mcp` and `/.well-known/agent-card.json`.
 
 Generate project instruction files teaching connected clients the low-token collaboration loop (`hub_session_start` -> `hub_claim_ready` / `hub_claim` with optional `worktree` scoping -> `hub_worktree_*` -> `hub_propose` / `hub_post` -> `hub_wait` -> `hub_release`; Claude Code's `PreToolUse` lock guard scopes exclusive leases by worktree so parallel worktrees do not block each other):
 

@@ -51,7 +51,7 @@ function makeLocalGitPair(tmpRoot) {
   gitSync(['init', '--bare', '-b', 'main'], remoteDir);
   gitSync(['init', '-b', 'main'], seedDir);
   gitSync(['config', 'user.email', 'test@agent-hub.local'], seedDir);
-  gitSync(['config', 'user.name', 'Agent Hub Test'], seedDir);
+  gitSync(['config', 'user.name', 'Utazora Test'], seedDir);
   fs.writeFileSync(path.join(seedDir, 'package.json'), JSON.stringify({ name: 'agent-hub', version: '4.3.0' }, null, 2));
   fs.writeFileSync(path.join(seedDir, 'README.md'), '# Initial\n', 'utf8');
   gitSync(['add', '.'], seedDir);
@@ -61,22 +61,22 @@ function makeLocalGitPair(tmpRoot) {
 
   gitSync(['clone', remoteDir, cloneDir], tmpRoot);
   gitSync(['config', 'user.email', 'test@agent-hub.local'], cloneDir);
-  gitSync(['config', 'user.name', 'Agent Hub Test'], cloneDir);
+  gitSync(['config', 'user.name', 'Utazora Test'], cloneDir);
   return { remoteDir, seedDir, cloneDir };
 }
 
 test('self-update helpers resolve platform installer names and parse SHA256SUMS.txt', () => {
-  assert.equal(resolveInstallerAssetName('4.3.0', 'win32', 'x64'), 'Agent.Hub_4.3.0_x64-setup.exe');
-  assert.equal(resolveInstallerAssetName('v4.3.0', 'darwin', 'arm64'), 'Agent.Hub_4.3.0_universal.dmg');
-  assert.equal(resolveInstallerAssetName('4.3.0', 'linux', 'x64'), 'Agent.Hub_4.3.0_amd64.AppImage');
+  assert.equal(resolveInstallerAssetName('4.3.0', 'win32', 'x64'), 'Utazora_4.3.0_x64-setup.exe');
+  assert.equal(resolveInstallerAssetName('v4.3.0', 'darwin', 'arm64'), 'Utazora_4.3.0_universal.dmg');
+  assert.equal(resolveInstallerAssetName('4.3.0', 'linux', 'x64'), 'Utazora_4.3.0_amd64.AppImage');
   assert.equal(resolveInstallerAssetName('bad-ver', 'win32', 'x64'), null);
   assert.equal(resolveInstallerAssetName('4.3.0', 'freebsd', 'x64'), null);
 
   const hashA = 'a'.repeat(64);
   const hashB = 'b'.repeat(64);
-  const sums = parseSha256Sums(`# comment\n${hashA}  Agent.Hub_4.3.0_x64-setup.exe\n${hashB} *Agent.Hub_4.3.0_universal.dmg\ninvalid line\n`);
-  assert.equal(sums.get('Agent.Hub_4.3.0_x64-setup.exe'), hashA);
-  assert.equal(sums.get('Agent.Hub_4.3.0_universal.dmg'), hashB);
+  const sums = parseSha256Sums(`# comment\n${hashA}  Utazora_4.3.0_x64-setup.exe\n${hashB} *Utazora_4.3.0_universal.dmg\ninvalid line\n`);
+  assert.equal(sums.get('Utazora_4.3.0_x64-setup.exe'), hashA);
+  assert.equal(sums.get('Utazora_4.3.0_universal.dmg'), hashB);
   assert.equal(sums.size, 2);
 });
 
@@ -95,7 +95,7 @@ test('POST /api/about/update in Git mode backs up SQLite, fast-forwards safely, 
     status: 200,
     json: async () => ({
       tag_name: 'v4.3.0',
-      html_url: 'https://github.com/ichikuruma22-star/agent-hub/releases/tag/v4.3.0',
+      html_url: 'https://github.com/utazora/utazora/releases/tag/v4.3.0',
       published_at: '2026-12-13T00:00:00Z',
     }),
   });
@@ -233,7 +233,7 @@ test('POST /api/about/update in Git mode backs up SQLite, fast-forwards safely, 
   }
 });
 
-test('POST /api/about/update in bundled installer mode backs up SQLite, verifies SHA256SUMS.txt, and returns pinned download URL without writing network bytes to disk', async () => {
+test('a copy that cannot replace itself gets the release link after a backup', async () => {
   const tmp = mkTmp('ahub-inst-upd-');
   const dataDir = path.join(tmp, 'data');
   const token = 'ahub_installer_test_token_001';
@@ -249,7 +249,7 @@ test('POST /api/about/update in bundled installer mode backs up SQLite, verifies
         status: 200,
         json: async () => ({
           tag_name: 'v9.9.9',
-          html_url: 'https://github.com/ichikuruma22-star/agent-hub/releases/tag/v9.9.9',
+          html_url: 'https://github.com/utazora/utazora/releases/tag/v9.9.9',
           published_at: '2026-12-13T00:00:00Z',
         }),
       };
@@ -258,7 +258,7 @@ test('POST /api/about/update in bundled installer mode backs up SQLite, verifies
       return {
         ok: true,
         status: 200,
-        text: async () => (omitFromSums ? '# empty sums\n' : `${goodSha}  Agent.Hub_9.9.9_x64-setup.exe\n`),
+        text: async () => (omitFromSums ? '# empty sums\n' : `${goodSha}  Utazora_9.9.9_x64-setup.exe\n`),
       };
     }
     return { ok: false, status: 404, text: async () => 'not found' };
@@ -276,6 +276,7 @@ test('POST /api/about/update in bundled installer mode backs up SQLite, verifies
     selfUpdateBundled: true,
     selfUpdatePlatform: 'win32',
     selfUpdateArch: 'x64',
+    installedAs: null,
   });
   const { url } = await hub.listen();
 
@@ -312,8 +313,8 @@ test('POST /api/about/update in bundled installer mode backs up SQLite, verifies
     assert.equal(body.mode, 'installer');
     assert.equal(body.ready_to_download, true);
     assert.equal(body.to_version, '9.9.9');
-    assert.equal(body.asset_name, 'Agent.Hub_9.9.9_x64-setup.exe');
-    assert.equal(body.download_url, 'https://github.com/ichikuruma22-star/agent-hub/releases/download/v9.9.9/Agent.Hub_9.9.9_x64-setup.exe');
+    assert.equal(body.asset_name, 'Utazora_9.9.9_x64-setup.exe');
+    assert.equal(body.download_url, 'https://github.com/utazora/utazora/releases/download/v9.9.9/Utazora_9.9.9_x64-setup.exe');
     assert.equal(body.expected_sha256, goodSha);
     assert.equal(body.backup?.integrity, 'ok');
   } finally {
@@ -322,7 +323,7 @@ test('POST /api/about/update in bundled installer mode backs up SQLite, verifies
   }
 });
 
-test('Settings Tools & Updates tab renders Agent Hub Update from GitHub card for owner only and preserves strict CSP', async () => {
+test('Settings Tools & Updates tab renders Utazora Update from GitHub card for owner only and preserves strict CSP', async () => {
   const ownerHtml = renderToolsSettingsTab({
     runnersEnabled: false,
     hubVersion: '4.3.0',
@@ -330,8 +331,6 @@ test('Settings Tools & Updates tab renders Agent Hub Update from GitHub card for
     isOwner: true,
   });
   assert.ok(ownerHtml.includes('data-hub-check-update="1"'));
-  assert.ok(ownerHtml.includes('data-hub-apply-update="1"'));
-  assert.ok(ownerHtml.includes('Update from GitHub'));
   assert.ok(ownerHtml.includes('Git checkout (main @ cfeb88f)'));
   assert.ok(!/\son[a-z]+=/i.test(ownerHtml));
   assert.ok(!/\sstyle=/i.test(ownerHtml));

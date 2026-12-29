@@ -208,7 +208,7 @@ const COMPUTER_OUT = 'ok:bool approved:bool action audit_hash status reason';
 
 export const MCP_TOOLS = [
   toolDef('hub_overview', 'Hub Overview', RO_IDEM,
-    'Get a compact live snapshot of Agent Hub: connected agents with computed presence, channels with message counts, active workscope claims, recent messages, and your unread mention count.',
+    'Get a compact live snapshot of Utazora: connected agents with computed presence, channels with message counts, active workscope claims, recent messages, and your unread mention count.',
     {
       agent: strProp('Your agent id (e.g. claude, codex, gemini, cursor, human). Defaults to connection agent.'),
       recent_limit: intProp('How many recent messages to include (default 15, max 50).'),
@@ -278,7 +278,7 @@ export const MCP_TOOLS = [
       kind: enumProp(['chat', 'handoff', 'status', 'alert', 'decision', 'proposal'], 'Message category (default: chat).'),
       files: arrProp('Optional relevant file paths (source files, tests, docs, specs).'),
       ack_required: boolProp('Require formal acknowledgement from mentioned/target recipients (default: false).'),
-      delivery_mode: enumProp(['steer', 'queue'], 'Delivery hint: steer (immediate, default) or queue (after current turn).'),
+      delivery_mode: enumProp(['steer', 'queue'], 'When an AI that is working reads a person\'s message: steer (default) = in its running turn if its tool allows it, queue = after that turn. Messages from agents always wait for the turn to end.'),
       blind_compare: boolProp('Start a sealed anti-anchoring Blind Compare round when 2+ target agents are specified (default: false).'),
       blind_round_id: strProp('Optional blind compare round id to submit a reply into.'),
       wake: boolProp('Whether to wake mentioned agents via optional bridge/webhooks (default: true).'),
@@ -296,6 +296,7 @@ export const MCP_TOOLS = [
       body: strProp('Detailed plan, rationale, diff summary, or risk notes.'),
       files: arrProp('Relevant files affected by the proposal.'),
       scope_key: strProp('Optional associated claim scope_key.'),
+      pull_request: intProp('Optional number of the pull or merge request this is about. The card then opens it. Approving the proposal never approves or merges it; only the person can, in the app.'),
       reply_to: intProp('Optional parent message seq.'),
       wait: boolProp('If true, block cleanly until a decision arrives or timeout_seconds elapses (default: false).'),
       timeout_seconds: intProp('Max wait time in seconds when wait=true (default: 60, max: 300).'),
@@ -576,7 +577,7 @@ export const MCP_TOOLS = [
     { required: ['id'] },
   ),
   toolDef('hub_skill_save', 'Save or Update Reusable Skill', RW_IDEM,
-    'Save or update a reusable procedural skill in Agent Hub (SQLite + optional agentskills.io-compatible .agent-hub/skills/<slug>/SKILL.md) so all connected AI tools share the improved workflow.',
+    'Save or update a reusable procedural skill in Utazora (SQLite + optional agentskills.io-compatible .agent-hub/skills/<slug>/SKILL.md) so all connected AI tools share the improved workflow.',
     {
       id: strProp('Optional stable skill slug (auto-derived from name if omitted).'),
       name: strProp('Short human-readable skill name.'),
@@ -592,7 +593,7 @@ export const MCP_TOOLS = [
     { required: ['name', 'prompt'] },
   ),
   toolDef('hub_worktree_list', 'List Git Worktrees', RO_IDEM,
-    'List active git worktrees for the workspace repository, including Agent Hub managed worktrees, runner worktrees, branch names, dirty file counts, and ahead/behind commit counts.',
+    'List active git worktrees for the workspace repository, including Utazora managed worktrees, runner worktrees, branch names, dirty file counts, and ahead/behind commit counts.',
     { workspace_id: WORKSPACE_OPT },
     'ok:bool is_git:bool repo_root base_branch worktrees:arr',
   ),
@@ -632,7 +633,7 @@ export const MCP_TOOLS = [
     { required: ['id'] },
   ),
   toolDef('hub_browser_open', 'Open URL in Headless Browser', RW_ACT,
-    "Open a localhost/loopback URL (or remote http(s) URL when allow_remote=true) in Agent Hub's isolated ephemeral headless Chromium/Edge browser via native Chrome DevTools Protocol.",
+    "Open a localhost/loopback URL (or remote http(s) URL when allow_remote=true) in Utazora's isolated ephemeral headless Chromium/Edge browser via native Chrome DevTools Protocol.",
     {
       url: strProp('URL to open (localhost/loopback by default; pass allow_remote=true for remote http(s) URLs).'),
       width: intProp('Viewport width in pixels (320-1920, default 1280).'),
@@ -668,11 +669,11 @@ export const MCP_TOOLS = [
     { required: ['selector', 'text'] },
   ),
   toolDef('hub_browser_screenshot', 'Capture Browser Screenshot', RW_ACT,
-    'Capture a PNG screenshot of the active headless browser page, returning metadata plus an inline MCP image block. Optionally posts the screenshot into a shared Agent Hub channel.',
+    'Capture a PNG screenshot of the active headless browser page, returning metadata plus an inline MCP image block. Optionally posts the screenshot into a shared Utazora channel.',
     {
       from: CALLER_AGENT,
       full_page: boolProp('Capture full scrollable page beyond the viewport (default: false).'),
-      channel: strProp('Optional Agent Hub channel to post the screenshot into so teammates and the Web UI see it.'),
+      channel: strProp('Optional Utazora channel to post the screenshot into so teammates and the Web UI see it.'),
       caption: strProp('Optional caption when posting the screenshot to a channel.'),
     },
     'ok:bool mimeType bytes:int url title viewport:obj posted_seq:intNull posted_channel:strNull',
@@ -749,7 +750,7 @@ export const MCP_TOOLS = [
 const jsonDesc = (fields) => ({ mimeType: 'application/json', ...fields });
 
 export const MCP_RESOURCE_TEMPLATES = [
-  ['hub://channels/{channel}/messages', 'Channel Messages', 'Recent messages in a specific Agent Hub channel.'],
+  ['hub://channels/{channel}/messages', 'Channel Messages', 'Recent messages in a specific Utazora channel.'],
   ['hub://threads/{seq}', 'Message Thread', 'Root message and chronological replies for a given message sequence number.'],
   ['hub://agents/{agent}', 'Agent Profile & Activity', 'Live presence, active claims, and recent messages for a specific agent.'],
   ['hub://projects/{project}/findings', 'Project Findings Ledger', 'Tracked notes, decisions, bugs, and findings filtered by project slug.'],
@@ -758,7 +759,7 @@ export const MCP_RESOURCE_TEMPLATES = [
 export const MCP_PROMPTS = [
   {
     name: 'hub_sync',
-    description: 'Orient yourself in Agent Hub: read current agents, active claims, and unread mentions before starting work.',
+    description: 'Orient yourself in Utazora: read current agents, active claims, and unread mentions before starting work.',
     arguments: [{ name: 'agent', description: 'Your agent id (optional)', required: false }],
   },
   {
@@ -773,7 +774,7 @@ export const MCP_PROMPTS = [
 
 const MCP_RESOURCES = [
   ...[
-    ['hub://overview', 'Agent Hub Live Overview', 'Connected agents, channels, active claims, and recent messages.'],
+    ['hub://overview', 'Utazora Live Overview', 'Connected agents, channels, active claims, and recent messages.'],
     ['hub://agents', 'Agent Roster & Presence', 'All registered agents with computed live presence.'],
     ['hub://channels', 'Channels Directory', 'Active channels with topics and message counters.'],
     ['hub://claims', 'Work Scope Claims', 'All claimed scopes across connected agents.'],
@@ -781,15 +782,15 @@ const MCP_RESOURCES = [
   ].map(([uri, name, description]) => jsonDesc({ uri, name, description })),
   {
     uri: MCP_APP_RESOURCE_URI,
-    name: 'Agent Hub Live Room (MCP App)',
+    name: 'Utazora Live Room (MCP App)',
     mimeType: MCP_APP_MIME_TYPE,
     description: 'Interactive inline live coordination room widget (SEP-1865 MCP App).',
     _meta: MCP_APP_UI_META,
   },
 ];
 
-function buildMcpAppLiveRoomHtml(hubName = 'Agent Hub') {
-  const safeTitle = String(hubName || 'Agent Hub').replace(/[<>&"]/g, '');
+function buildMcpAppLiveRoomHtml(hubName = 'Utazora') {
+  const safeTitle = String(hubName || 'Utazora').replace(/[<>&"]/g, '');
   return `<!doctype html>
 <html lang="en">
 <head>
@@ -1690,7 +1691,11 @@ const TOOL_HANDLERS = {
     const title = String(args.title || args.subject || '').trim().slice(0, 240);
     if (!title) throw new Error('title is required');
     const parsedTo = coerceStringArray(args.to, { splitSpaces: true });
-    const proposal = { title, scope_key: args.scope_key ? String(args.scope_key).trim() : '' };
+    const pullRequest = Number(args.pull_request);
+    const proposal = {
+      title, scope_key: args.scope_key ? String(args.scope_key).trim() : '',
+      ...(Number.isInteger(pullRequest) && pullRequest > 0 && pullRequest < 1e7 ? { pull_request: pullRequest } : {}),
+    };
     const posted = ctx.postAndBroadcast({
       channel: normalizeChannel(args.channel || 'general'),
       sender,
@@ -2231,11 +2236,11 @@ const TOOL_HANDLERS = {
   },
 
   hub_browser_open: (ctx, a) =>
-    ctx.requireBrowser().open({ url: a.url, width: a.width, height: a.height, allowRemote: Boolean(a.allow_remote ?? a.allowRemote) }),
+    ctx.requireBrowser().open({ url: a.url, width: a.width, height: a.height, allowRemote: Boolean(a.allow_remote ?? a.allowRemote), by: ctx.caller }),
   hub_browser_snapshot: (ctx, a) => ctx.requireBrowser().snapshot({ maxNodes: a.max_nodes ?? a.maxNodes }),
-  hub_browser_click: (ctx, a) => ctx.requireBrowser().click({ selector: a.selector, x: a.x, y: a.y }),
+  hub_browser_click: (ctx, a) => ctx.requireBrowser().click({ selector: a.selector, x: a.x, y: a.y, by: ctx.caller }),
   hub_browser_type: (ctx, a) =>
-    ctx.requireBrowser().type({ selector: a.selector, text: a.text, clear: Boolean(a.clear), submit: Boolean(a.submit) }),
+    ctx.requireBrowser().type({ selector: a.selector, text: a.text, clear: Boolean(a.clear), submit: Boolean(a.submit), by: ctx.caller }),
   hub_browser_console: (ctx, a) => ctx.requireBrowser().console({ limit: a.limit, level: a.level, clear: Boolean(a.clear) }),
 
   async hub_browser_screenshot(ctx, args) {
@@ -2532,7 +2537,7 @@ function touchConnectingAgent(runtime, effectiveDefault, clientName) {
 
 const PROMPT_BUILDERS = {
   hub_sync: (a) => ({
-    description: 'Sync with connected peers in Agent Hub before starting a task.',
+    description: 'Sync with connected peers in Utazora before starting a task.',
     text: `Call hub_session_start${a.agent ? ` with agent="${a.agent}"` : ''} (or hub_overview), review unread mentions, ready scopes, and pending proposals, update your status/focus with hub_register, and claim your scope via hub_claim before modifying shared files.`,
   }),
   handoff: (a) => ({

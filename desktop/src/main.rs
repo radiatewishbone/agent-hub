@@ -141,9 +141,9 @@ fn resolve_welcome_url(state: &DesktopState, switch_mode: bool) -> tauri::Url {
 
 fn format_window_title(document_title: &str, sandbox: bool) -> String {
     let fallback = if sandbox {
-        "Agent Hub — Sandbox"
+        "Utazora — Sandbox"
     } else {
-        "Agent Hub"
+        "Utazora"
     };
     let cleaned: String = document_title
         .chars()
@@ -499,12 +499,6 @@ fn reconnect_room(app: AppHandle, window: WebviewWindow) {
     start_connect_worker(app, window, false);
 }
 
-#[tauri::command]
-fn open_node_download() -> Result<(), String> {
-    tray::open_url_in_browser(room::NODE_DOWNLOAD_URL)
-        .map_err(|err| format!("Could not open Node.js download page: {err}"))
-}
-
 fn main() {
     let sandbox = std::env::args().any(|arg| arg == "--sandbox");
     let offscreen = std::env::var("AGENT_HUB_QA_OFFSCREEN").as_deref() == Ok("1");
@@ -525,8 +519,7 @@ fn main() {
             get_room_config,
             save_room_config,
             use_builtin_room,
-            reconnect_room,
-            open_node_download
+            reconnect_room
         ])
         .setup(move |app| {
             let config = room::strip_windows_verbatim_prefix(&app.path().app_config_dir()?);
@@ -590,9 +583,9 @@ fn main() {
             });
 
             let label = if sandbox {
-                "Agent Hub — Sandbox"
+                "Utazora — Sandbox"
             } else {
-                "Agent Hub"
+                "Utazora"
             };
             let nav_port = current_port.clone();
             let new_win_port = current_port.clone();
@@ -605,6 +598,9 @@ fn main() {
                         f64::from(DEFAULT_WINDOW_HEIGHT),
                     )
                     .min_inner_size(f64::from(MIN_WINDOW_WIDTH), f64::from(MIN_WINDOW_HEIGHT))
+                    // On a small screen the message box would otherwise be under the taskbar.
+                    .prevent_overflow()
+                    .center()
                     .visible(false)
                     .background_color(OBSIDIAN_BG)
                     .user_agent(&desktop_user_agent())
@@ -622,7 +618,7 @@ fn main() {
                             let target = url.as_str().to_owned();
                             std::thread::spawn(move || {
                                 if let Err(err) = tray::open_url_in_browser(&target) {
-                                    eprintln!("Agent Hub could not open external link: {err}");
+                                    eprintln!("Utazora could not open external link: {err}");
                                 }
                             });
                         }
@@ -635,7 +631,7 @@ fn main() {
                             let target = url.as_str().to_owned();
                             std::thread::spawn(move || {
                                 if let Err(err) = tray::open_url_in_browser(&target) {
-                                    eprintln!("Agent Hub could not open link in browser: {err}");
+                                    eprintln!("Utazora could not open link in browser: {err}");
                                 }
                             });
                         }
@@ -704,10 +700,28 @@ fn main() {
             } else {
                 // Restore persisted window geometry while hidden so the window never jumps on screen.
                 if let Some(saved) = WindowState::load(&config) {
-                    let monitors: Vec<MonitorBounds> = window
-                        .available_monitors()
-                        .unwrap_or_default()
-                        .into_iter()
+                    let screens = window.available_monitors().unwrap_or_default();
+                    let areas: Vec<MonitorBounds> = screens
+                        .iter()
+                        .map(|m| {
+                            let area = m.work_area();
+                            MonitorBounds {
+                                x: area.position.x,
+                                y: area.position.y,
+                                width: area.size.width,
+                                height: area.size.height,
+                            }
+                        })
+                        .collect();
+                    let frame = match (window.outer_size(), window.inner_size()) {
+                        (Ok(outer), Ok(inner)) => (
+                            outer.width.saturating_sub(inner.width),
+                            outer.height.saturating_sub(inner.height),
+                        ),
+                        _ => (0, 0),
+                    };
+                    let monitors: Vec<MonitorBounds> = screens
+                        .iter()
                         .map(|m| {
                             let pos = m.position();
                             let size = m.size();
@@ -719,7 +733,10 @@ fn main() {
                             }
                         })
                         .collect();
-                    if let Some(resolved) = saved.resolve_for_monitors(&monitors) {
+                    if let Some(resolved) = saved
+                        .resolve_for_monitors(&monitors)
+                        .map(|w| w.fit_into(&areas, frame))
+                    {
                         let _ =
                             window.set_size(PhysicalSize::new(resolved.width, resolved.height));
                         let _ =
@@ -784,7 +801,7 @@ fn main() {
                 offscreen,
                 handle_tray_action,
             ) {
-                eprintln!("Agent Hub notification area unavailable: {error}");
+                eprintln!("Utazora notification area unavailable: {error}");
             } else {
                 app.state::<DesktopState>()
                     .tray_available
@@ -793,7 +810,7 @@ fn main() {
             Ok(())
         })
         .run(context)
-        .expect("Agent Hub could not open its window");
+        .expect("Utazora could not open its window");
 }
 
 #[cfg(test)]
@@ -802,21 +819,21 @@ mod tests {
 
     #[test]
     fn formats_unread_document_titles_for_window_and_sandbox() {
-        assert_eq!(format_window_title("(3) Agent Hub", false), "(3) Agent Hub");
-        assert_eq!(format_window_title("Agent Hub", false), "Agent Hub");
+        assert_eq!(format_window_title("(3) Utazora", false), "(3) Utazora");
+        assert_eq!(format_window_title("Utazora", false), "Utazora");
         assert_eq!(
-            format_window_title("(3) Agent Hub", true),
-            "(3) Agent Hub — Sandbox"
+            format_window_title("(3) Utazora", true),
+            "(3) Utazora — Sandbox"
         );
         assert_eq!(
-            format_window_title("Agent Hub — Sandbox", true),
-            "Agent Hub — Sandbox"
+            format_window_title("Utazora — Sandbox", true),
+            "Utazora — Sandbox"
         );
-        assert_eq!(format_window_title("  \n\t ", false), "Agent Hub");
-        assert_eq!(format_window_title("", true), "Agent Hub — Sandbox");
+        assert_eq!(format_window_title("  \n\t ", false), "Utazora");
+        assert_eq!(format_window_title("", true), "Utazora — Sandbox");
         assert_eq!(
-            format_window_title("(2)\nAgent\tHub", false),
-            "(2) Agent Hub"
+            format_window_title("(2)\n\tUtazora ", false),
+            "(2) Utazora"
         );
         let long = format!("(9) {}", "a".repeat(200));
         assert_eq!(format_window_title(&long, false).chars().count(), 120);

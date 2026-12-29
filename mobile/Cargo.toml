@@ -1,10 +1,10 @@
 [package]
 name = "agent-hub-mobile"
-version = "4.4.0"
+version = "5.0.0"
 edition = "2021"
 license = "MIT"
-authors = ["Agent Hub contributors"]
-description = "Mobile companion client for a private Agent Hub room"
+authors = ["Utazora contributors"]
+description = "Mobile companion client for a private Utazora room"
 
 [lib]
 name = "agent_hub_mobile_lib"

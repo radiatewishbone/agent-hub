@@ -1,5 +1,7 @@
 // Fetch wrapper, toast notifications, clipboard utilities, and REST API helpers.
 
+import { t } from './i18n.js';
+
 let onUnauthorizedCb = () => {};
 
 export function setUnauthorizedHandler(fn) {
@@ -24,13 +26,13 @@ export function showToast(message, variant = 'info', durationMs = 3400) {
   setTimeout(() => el.remove(), durationMs);
 }
 
-export async function copyToClipboard(text, label = 'Copied to clipboard') {
+export async function copyToClipboard(text, label = t('Copied to clipboard')) {
   try {
     await navigator.clipboard.writeText(text);
     showToast(label, 'success', 2200);
     return true;
   } catch {
-    showToast('Clipboard access denied by browser', 'error');
+    showToast(t('Clipboard access denied by browser'), 'error');
     return false;
   }
 }
@@ -51,7 +53,7 @@ export async function api(path, opts = {}) {
   const data = ct.includes('application/json') ? await res.json().catch(() => ({})) : await res.text();
   if (!res.ok) {
     if (res.status === 409 && opts.allowConflict) return { status: 409, data };
-    const err = new Error((typeof data === 'object' && data?.error) || `Request failed (HTTP ${res.status})`);
+    const err = new Error((typeof data === 'object' && data?.error) || t('Request failed (HTTP {status})', { status: res.status }));
     err.status = res.status;
     err.data = data;
     throw err;
@@ -195,9 +197,16 @@ export function sendBrowserToChat(payload = {}) {
 }
 
 // Onboarding, usage windows & approval-gated Computer Use
-export const getOnboardingStatus = () => get('/api/onboarding/status');
+export const getOnboardingStatus = ({ check = false } = {}) => get(`/api/onboarding/status${check ? '?check=1' : ''}`);
 export const onboardingConnectAll = (payload = {}) => post('/api/onboarding/connect-all', buildObj(payload, { bool: ['includeLockGuards'] }));
 export const dismissOnboarding = () => post('/api/onboarding/dismiss');
+export const getAiSetup = () => get('/api/setup/ai');
+export const startAiSetup = (id, step) => post('/api/setup/ai', { id, step });
+export const cancelAiSetup = (id) => post('/api/setup/ai/cancel', { id });
+export const getAccounts = () => get('/api/accounts');
+export const addAccount = (account) => post('/api/accounts', account);
+export const enterAccount = (id) => post('/api/accounts/enter', { id });
+export const removeAccount = (id, deleteFolder) => post('/api/accounts/remove', { id, delete_folder: deleteFolder });
 export const getUsageWindows = (opts = {}) => get('/api/usage/windows', { workspace_id: opts?.workspace_id });
 export const getComputerUseStatus = () => get('/api/computer/status');
 export const toggleComputerUse = ({ enabled, requireApprovalForRead } = {}) =>

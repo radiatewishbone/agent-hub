@@ -1,4 +1,5 @@
 // Context menu for sidebar channels (right-click, ⋯ button, Shift+F10 / ContextMenu key).
+import { t } from './i18n.js';
 
 export function buildChannelMenuItems(channel, { unread = 0, muted = false, callbacks = {}, owner = true } = {}) {
   const isObj = Boolean(channel && typeof channel === 'object');
@@ -14,20 +15,21 @@ export function buildChannelMenuItems(channel, { unread = 0, muted = false, call
     : 'general';
 
   const items = [
-    [unread > 0 && callbacks.onMarkRead, 'mark-read', 'Mark as read', callbacks.onMarkRead],
-    [!archived && !isTemp && callbacks.onStartSubthread, 'start-subthread', 'Start sub-thread…', callbacks.onStartSubthread],
-    [!isGeneral && !archived && callbacks.onMergeBack, 'merge-back', `Pull back to #${parentLabel}…`, callbacks.onMergeBack],
-    [owner && !isGeneral && !archived && callbacks.onToggleKind, isTemp ? 'promote-main' : 'move-temp', isTemp ? 'Make it a main room' : `Make it a sub-thread of #${parentLabel}`, callbacks.onToggleKind],
-    [callbacks.onToggleMute, muted ? 'unmute' : 'mute', muted ? 'Unmute' : 'Mute', callbacks.onToggleMute],
+    [unread > 0 && callbacks.onMarkRead, 'mark-read', t('Mark as read'), callbacks.onMarkRead],
+    [!archived && !isTemp && callbacks.onStartSubthread, 'start-subthread', t('Start sub-thread…'), callbacks.onStartSubthread],
+    [!isGeneral && !archived && callbacks.onMergeBack, 'merge-back', t('Pull back to #{room}…', { room: parentLabel }), callbacks.onMergeBack],
+    [owner && !isGeneral && !archived && callbacks.onToggleKind, isTemp ? 'promote-main' : 'move-temp', isTemp ? t('Make it a main room') : t('Make it a sub-thread of #{room}', { room: parentLabel }), callbacks.onToggleKind],
+    [callbacks.onToggleMute, muted ? 'unmute' : 'mute', muted ? t('Unmute') : t('Mute'), callbacks.onToggleMute],
     // The owner changes name and topic in the room settings. A teammate may only change the topic.
-    [!owner && callbacks.onEditTopic, 'topic', 'Edit topic…', callbacks.onEditTopic],
-    [owner && !isGeneral && callbacks.onToggleArchive, archived ? 'unarchive' : 'archive', archived ? 'Unarchive' : 'Archive…', callbacks.onToggleArchive],
-    [callbacks.onCopyName, 'copy-name', `Copy #${(isObj && channel.display_name) || name}`, callbacks.onCopyName],
-    [callbacks.onExport, 'export-transcript', 'Export transcript…', callbacks.onExport],
-    [owner && callbacks.onSettings, 'settings', 'Room settings…', callbacks.onSettings],
+    [!owner && callbacks.onEditTopic, 'topic', t('Edit topic…'), callbacks.onEditTopic],
+    [owner && !isGeneral && callbacks.onToggleArchive, archived ? 'unarchive' : 'archive', archived ? t('Unarchive') : t('Archive…'), callbacks.onToggleArchive],
+    [callbacks.onCopyName, 'copy-name', t('Copy #{name}', { name: (isObj && channel.display_name) || name }), callbacks.onCopyName],
+    [callbacks.onReplay, 'save-replay', t('Save as a replay'), callbacks.onReplay],
+    [callbacks.onExport, 'export-transcript', t('Export transcript…'), callbacks.onExport],
+    [owner && callbacks.onSettings, 'settings', t('Room settings…'), callbacks.onSettings],
   ].filter(([ok]) => ok).map(([, id, label, action]) => ({ id, label, action }));
   if (owner && !isGeneral && callbacks.onDelete) {
-    items.push({ id: 'delete', label: 'Delete…', danger: true, separatorBefore: items.length > 0, action: callbacks.onDelete });
+    items.push({ id: 'delete', label: t('Delete…'), danger: true, separatorBefore: items.length > 0, action: callbacks.onDelete });
   }
   return items;
 }
@@ -44,7 +46,7 @@ function createMenu() {
   const close = () => { el.hidePopover(); invoker?.focus?.(); };
   el.addEventListener('beforetoggle', (e) => { if (e.newState === 'closed') closedAt = performance.now(); });
   el.addEventListener('keydown', (e) => {
-    const items = [...el.querySelectorAll('[role="menuitem"]')].filter((b) => b.offsetWidth);
+    const items = [...el.querySelectorAll('[role^="menuitem"]')].filter((b) => b.offsetWidth);
     if (!items.length) return;
     if (e.key === 'Escape') { e.preventDefault(); e.stopPropagation(); return close(); } // the panel behind stays open
     if (e.key === 'Home' || e.key === 'End') { e.preventDefault(); items[e.key === 'Home' ? 0 : items.length - 1].focus(); return; }
@@ -65,7 +67,7 @@ function createMenu() {
     const top = below + el.offsetHeight > window.innerHeight && rect.top > el.offsetHeight + 8 ? rect.top - el.offsetHeight - 4 : below;
     el.style.left = `${clamp(x ?? (alignEnd ? rect.right - el.offsetWidth : rect.left), window.innerWidth - el.offsetWidth)}px`;
     el.style.top = `${clamp(y ?? top, window.innerHeight - el.offsetHeight)}px`;
-    [...el.querySelectorAll('[role="menuitem"]')].find((b) => b.offsetWidth)?.focus();
+    [...el.querySelectorAll('[role^="menuitem"]')].find((b) => b.offsetWidth)?.focus();
   }
   return { el, open, close };
 }
@@ -74,14 +76,14 @@ function createMenu() {
 export function createActionMenu() {
   const menu = createMenu();
   menu.el.addEventListener('click', (e) => {
-    const b = e.target.closest('button');
+    const b = e.target.closest('button:not([role="menuitemcheckbox"])'); // several of those can be ticked in a row
     if (b && (!b.classList.contains('danger') || b.dataset.confirmArmed === '1')) menu.close();
   }, true);
   return menu;
 }
 
 export function bindChannelMenu(list, callbacks) {
-  const { getChannel, getUnread, isMuted, isOwner, getPinItem } = callbacks;
+  const { getChannel, getUnread, isMuted, isOwner, getPinItem, getBesideItem } = callbacks;
   const chOf = (el) => el?.dataset.ch || el?.dataset.chMenu;
   const menu = createMenu();
 
@@ -95,6 +97,8 @@ export function bindChannelMenu(list, callbacks) {
     if (!descriptors.length) return false;
     const pin = getPinItem?.(ch);
     if (pin) descriptors.splice(descriptors[0].id === 'mark-read' ? 1 : 0, 0, pin);
+    const beside = getBesideItem?.(ch);
+    if (beside) descriptors.unshift(beside);
 
     const nodes = [];
     for (const d of descriptors) {
@@ -106,7 +110,7 @@ export function bindChannelMenu(list, callbacks) {
     }
 
     menu.el.replaceChildren(...nodes);
-    menu.open(anchorEl || row, `Actions for #${name}`, { x, y });
+    menu.open(anchorEl || row, t('Actions for #{name}', { name }), { x, y });
     return true;
   }
 

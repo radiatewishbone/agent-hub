@@ -1,12 +1,14 @@
 // Swarm Radar 2.0 — live interactive SVG collaboration graph, node/edge inspector,
 // mobile topology cards, and mention/handoff swimlane.
 // Zero external dependencies, strict CSP compliant (CSS classes and delegated events only).
-import { escHtml } from './markdown.js';
+import { t, tn } from './i18n.js';
+import { escHtml, previewText } from './markdown.js';
 import { agentHueClass, formatRelativeTime, formatTime, plural, presence, statusBadge } from './views.js';
 import { agentContext } from './mentions.js';
 import { isActiveClaim } from './ux.js';
+import { emblemFor, iconSvg } from './icons.js';
 
-const G = { w: 880, h: 404, cx: 440, cy: 202, rx: 310, ry: 132, r: 22, hubR: 56, haloR: 65 };
+const G = { w: 880, h: 404, cx: 440, cy: 202, rx: 310, ry: 132, r: 22, hubR: 72 };
 const STATUS_ALIAS = { running: 'working', busy: 'working', waiting: 'listening' };
 /** What waits on you comes first, as on the Board. */
 const STATUS_RANK = {
@@ -31,7 +33,6 @@ let nextRenderId = 1;
 const low = (v, fb = '') => String(v || fb).toLowerCase();
 const arr = (v) => (Array.isArray(v) ? v : []);
 const fc = (n) => Number(n).toFixed(1);
-const clipText = (s, max) => (String(s).length > max ? `${String(s).slice(0, max - 1)}…` : String(s));
 const qAll = (root, sel, fn) => root?.querySelectorAll?.(sel).forEach(fn);
 const pushMap = (map, k, v) => (map.has(k) ? map.get(k) : map.set(k, []).get(k)).push(v);
 
@@ -46,18 +47,21 @@ function svgEl(tag, attrs = {}, inner = null) {
 const svgCircle = (cls, cx, cy, r) => svgEl('circle', { class: cls, cx: fc(cx), cy: fc(cy), r });
 const svgText = (cls, x, y, text) => svgEl('text', { class: cls, x: fc(x), y: fc(y), 'text-anchor': 'middle' }, text);
 const btn = (cls, attrs, label) => svgEl('button', { type: 'button', class: cls, ...attrs }, label);
+// Stored values, and the words for them. A value we do not know is shown as it is.
+const KIND_WORDS = { chat: '', handoff: t('handoff'), proposal: t('proposal'), decision: t('decision'), alert: t('alert'), status: t('status') };
+const PROPOSAL_WORDS = { pending: t('pending'), approved: t('approved'), changes_requested: t('changes requested'), rejected: t('rejected') };
 /** "chat" is every plain message, so only the other kinds are named. */
-const kindLabel = (kind) => (kind === 'chat' ? '' : kind);
+const kindLabel = (kind) => KIND_WORDS[kind] ?? kind;
 const chip = (txt) => `<code class="scope-path-chip">${escHtml(txt)}</code>`;
 const statusPill = (cls, n) => `<span class="${cls}"><span class="radar-dot node-${escHtml(n.status)}" aria-hidden="true"></span><span>${escHtml(n.statusLabel)}</span></span>`;
 const agentHeaderHtml = (n, p, grpCls, subCls) =>
-  `<span class="${p}-avatar ${n.hue}" aria-hidden="true">${escHtml(n.glyph)}</span>` +
+  `<span class="${p}-avatar ${n.hue}" aria-hidden="true">${n.emblem ? iconSvg(n.emblem) : escHtml(n.glyph)}</span>` +
   `<div class="${p}-${grpCls}"><div class="${p}-name">@${escHtml(n.id)}</div>` +
   `${n.about ? `<div class="${p}-${subCls} mono-meta">${escHtml(n.about)}</div>` : ''}</div>` +
   statusPill(`${p}-status`, n);
 const popoverShell = (ident, body, actions) =>
   `<div class="radar-popover-head"><div class="radar-popover-ident">${ident}</div>` +
-  `${btn('ghost-icon-btn radar-popover-close', { 'data-radar-action': 'close-popover', 'aria-label': 'Close inspector' }, '&times;')}</div>` +
+  `${btn('ghost-icon-btn radar-popover-close', { 'data-radar-action': 'close-popover', 'aria-label': t('Close inspector') }, '&times;')}</div>` +
   `${body ? `<div class="radar-popover-body">${body}</div>` : ''}<div class="radar-popover-actions">${actions}</div>`;
 
 function saveRenderSnapshot(snapshot) {
@@ -105,63 +109,50 @@ function parseClaimPaths(c) {
   try { return arr(JSON.parse(c.paths_json)).filter(Boolean); } catch { return []; }
 }
 
-const scopeName = (c) => String(c.target || c.scope_key || '').trim() || 'Scope';
+const scopeName = (c) => String(c.target || c.scope_key || '').trim() || t('Scope');
 /** The files of a scope, without the one it is already named after. */
 const extraPaths = (c) => parseClaimPaths(c).filter((p) => p !== c.target);
 
-function formatInlinePreview(rawText, maxLen = 136) {
-  const collapsed = String(rawText || '').replace(/\s+/g, ' ').trim();
-  if (!collapsed) return '(no text)';
-  let clipped = collapsed.length > maxLen ? `${collapsed.slice(0, maxLen - 1).trimEnd()}…` : collapsed;
-  if (((clipped.match(/`/g) || []).length) % 2 === 1) {
-    const idx = clipped.lastIndexOf('`');
-    clipped = clipped.slice(0, idx) + clipped.slice(idx + 1);
-  }
-  return clipped.split(/(`[^`]+`)/g).map((seg, idx) =>
-    idx % 2 === 1
-      ? `<code class="radar-inline-code">${escHtml(seg.slice(1, -1))}</code>`
-      : escHtml(seg).replace(/\*\*([^*\n]+)\*\*/g, '<strong>$1</strong>'),
-  ).join('');
-}
+const inlinePreview = (rawText, maxLen) => escHtml(previewText(rawText, maxLen) || t('(no text)'));
 
 function renderNodePopoverInner(node) {
   const leasesHtml = node.locks.length
     ? `<div class="radar-popover-leases">${node.locks.slice(0, 6).map((cl) => {
         const paths = extraPaths(cl);
         const mode = low(cl.mode, 'exclusive') === 'shared' ? 'shared' : 'exclusive';
-        const chips = paths.slice(0, 4).map(chip).join('') + (paths.length > 4 ? `<span class="mono-meta">+${paths.length - 4} more</span>` : '');
-        return `<div class="radar-popover-lease-row"><div class="radar-popover-lease-target"><span class="tag-pill scope-mode-${mode}">${mode}</span>` +
+        const chips = paths.slice(0, 4).map(chip).join('') + (paths.length > 4 ? `<span class="mono-meta">${t('+{n} more', { n: paths.length - 4 })}</span>` : '');
+        return `<div class="radar-popover-lease-row"><div class="radar-popover-lease-target"><span class="tag-pill scope-mode-${mode}">${mode === 'shared' ? t('shared') : t('exclusive')}</span>` +
           `<span>${escHtml(scopeName(cl))}</span></div>${chips ? `<div class="radar-popover-lease-paths">${chips}</div>` : ''}</div>`;
       }).join('')}</div>`
     : '';
   return popoverShell(
     agentHeaderHtml(node, 'radar-popover', 'title-group', 'handle'),
-    `${node.focus ? `<div class="radar-popover-focus">${formatInlinePreview(node.focus, 160)}</div>` : ''}${leasesHtml}`,
-    (node.self ? '' : btn('btn-primary btn-xs', { 'data-radar-action': 'mention', 'data-radar-target': node.id, 'data-insert-mention': node.id }, '@ Mention')) +
-      btn('btn-secondary btn-xs', { 'data-radar-action': 'inspect', 'data-radar-target': node.id, 'data-inspect-agent': node.id }, 'Inspect') +
-      btn('btn-secondary btn-xs', { 'data-radar-action': 'clear-filter' }, 'Show all agents'),
+    `${node.focus ? `<div class="radar-popover-focus">${inlinePreview(node.focus, 160)}</div>` : ''}${leasesHtml}`,
+    (node.self ? '' : btn('btn-primary btn-xs', { 'data-radar-action': 'mention', 'data-radar-target': node.id, 'data-insert-mention': node.id }, t('@ Mention'))) +
+      btn('btn-secondary btn-xs', { 'data-radar-action': 'inspect', 'data-radar-target': node.id, 'data-inspect-agent': node.id }, t('Details')) +
+      btn('btn-secondary btn-xs', { 'data-radar-action': 'clear-filter' }, t('Show all agents')),
   );
 }
 
 function renderEdgePopoverInner(edge) {
   const seq = Number(edge.latestSeq);
-  const [fromEsc, toEsc, kindEsc] = [escHtml(edge.from), escHtml(edge.to), escHtml(kindLabel(edge.kind))];
+  const [fromEsc, toEsc, kind] = [escHtml(edge.from), escHtml(edge.to), kindLabel(edge.kind)];
   const rel = edge.createdAt ? ` · ${formatRelativeTime(edge.createdAt)}` : '';
   return popoverShell(
     `<div class="radar-popover-title-group"><div class="radar-popover-name">` +
       `<span class="swimlane-agent-btn ${agentHueClass(edge.from)}">@${fromEsc}</span><span class="swimlane-arrow" aria-hidden="true">→</span>` +
       `<span class="swimlane-agent-btn ${agentHueClass(edge.to)}">@${toEsc}</span></div>` +
       `<div class="radar-popover-handle mono-meta">#${seq} · ${escHtml(edge.channel ? `#${edge.channel}` : '#general')}${escHtml(rel)}</div></div>` +
-      `${kindEsc ? `<span class="tag-pill tag-kind-${kindEsc}">${kindEsc}</span>` : ''}`,
-    `<div class="radar-popover-stats"><span class="radar-popover-stat"><strong>${edge.count}</strong> recent ${edge.count === 1 ? 'message' : 'messages'}</span></div>` +
-      `<div class="radar-popover-preview">${formatInlinePreview(edge.latestPreview, 180)}</div>`,
-    btn('btn-primary btn-xs', { 'data-jump-seq': seq, 'data-jump-ch': edge.channel || '' }, `Open #${seq}`) +
-      btn('btn-secondary btn-xs', { 'data-radar-action': 'select-agent', 'data-radar-target': edge.from }, `Inspect @${fromEsc}`) +
-      btn('btn-secondary btn-xs', { 'data-radar-action': 'select-agent', 'data-radar-target': edge.to }, `Inspect @${toEsc}`),
+      `${kind ? `<span class="tag-pill tag-kind-${escHtml(edge.kind)}">${escHtml(kind)}</span>` : ''}`,
+    `<div class="radar-popover-stats"><span class="radar-popover-stat">${tn(edge.count, '<strong>{n}</strong> recent message', '<strong>{n}</strong> recent messages')}</span></div>` +
+      `<div class="radar-popover-preview">${inlinePreview(edge.latestPreview, 180)}</div>`,
+    btn('btn-primary btn-xs', { 'data-jump-seq': seq, 'data-jump-ch': edge.channel || '' }, t('Open #{n}', { n: seq })) +
+      btn('btn-secondary btn-xs', { 'data-radar-action': 'select-agent', 'data-radar-target': edge.from }, t('Inspect @{name}', { name: fromEsc })) +
+      btn('btn-secondary btn-xs', { 'data-radar-action': 'select-agent', 'data-radar-target': edge.to }, t('Inspect @{name}', { name: toEsc })),
   );
 }
 
-function renderRadarSvg(nodes, edges, nodeMap, latestEdgeSeq, activeFilter, hubShort, hubSub) {
+function renderRadarSvg(nodes, edges, nodeMap, latestEdgeSeq, activeFilter, hubSub) {
   const markers = MARKER_DEFS.map(([id, extra]) =>
     svgEl('marker', { id, viewBox: '0 0 10 10', refX: 8, refY: 5, markerWidth: 6, markerHeight: 6, orient: 'auto-start-reverse' },
       svgEl('path', { class: `radar-marker-path${extra}`, d: 'M 0 1 L 10 5 L 0 9 z' })),
@@ -199,25 +190,31 @@ function renderRadarSvg(nodes, edges, nodeMap, latestEdgeSeq, activeFilter, hubS
     const isDimmed = activeFilter !== 'all' && !isSelected;
     const labelY = n.y >= G.cy ? n.y + G.r + 22 : n.y - G.r - 30;
     const lc = n.locks.length;
-    const w = lc >= 10 ? 66 : 60;
+    const lockText = plural(lc, 'scope');
+    const w = Math.max(60, 12 + 6 * [...lockText].reduce((sum, c) => sum + (c > '\u2e7f' ? 2 : 1), 0)); // Chinese, Japanese and Korean letters are twice as wide
     const [lx, ly] = [Math.cos(n.angle) < -0.2 ? n.x - G.r - 10 - w : n.x + G.r + 10, Math.sin(n.angle) < -0.7 ? n.y - 19 : n.y + 10];
     const lockBadge = lc
-      ? svgEl('g', { class: 'radar-lock-badge', 'aria-label': plural(lc, 'scope') },
+      ? svgEl('g', { class: 'radar-lock-badge', 'aria-label': lockText },
           svgEl('rect', { class: 'radar-lock-pill', x: fc(lx), y: fc(ly), width: w, height: 17, rx: '8.5' }) +
-          svgText('radar-lock-text', lx + w / 2, ly + 12, escHtml(plural(lc, 'scope'))))
+          svgText('radar-lock-text', lx + w / 2, ly + 12, escHtml(lockText)))
       : '';
-    const aria = `@${n.id} (${n.statusLabel}${lc ? `, ${plural(lc, 'scope')}` : ''})`;
+    const aria = `@${n.id} (${n.statusLabel}${lc ? `, ${lockText}` : ''})`;
     return svgEl('g', {
       class: `radar-node ${n.hue} node-${n.status}${isSelected ? ' is-selected' : ''}${isDimmed ? ' is-dimmed' : ''}`,
       'data-radar-agent': n.id, role: 'button', tabindex: 0, 'aria-pressed': String(isSelected), 'aria-label': aria,
     }, svgCircle('radar-node-halo', n.x, n.y, 29) + svgCircle('radar-node-core', n.x, n.y, G.r) +
-      svgText('radar-node-glyph', n.x, n.y + 4, escHtml(n.glyph)) + svgCircle('radar-node-dot', n.x + 15, n.y + 15, '4.5') +
+      (n.emblem ? svgEl('g', { class: 'radar-node-emblem', transform: `translate(${fc(n.x - 12)} ${fc(n.y - 12)})` }, iconSvg(n.emblem).replace('<svg ', '<svg width="24" height="24" '))
+        : svgText('radar-node-glyph', n.x, n.y + 4, escHtml(n.glyph))) + svgCircle('radar-node-dot', n.x + 15, n.y + 15, '4.5') +
       svgText('radar-node-label', n.x, labelY, `@${escHtml(n.id)}`) + svgText('radar-node-sub', n.x, labelY + 15, escHtml(n.statusLabel)) +
       lockBadge + svgEl('title', {}, escHtml(aria)));
   }).join('');
-  const hub = svgCircle('radar-hub-halo', G.cx, G.cy, G.haloR) + svgCircle('radar-hub-core', G.cx, G.cy, G.hubR) +
-    svgText('radar-hub-title', G.cx, G.cy - 11, escHtml(hubShort)) + hubSub.split(' · ').map((line, i) => svgText('radar-hub-sub', G.cx, G.cy + 7 + i * 14, escHtml(line))).join('');
-  return svgEl('svg', { class: 'radar-svg', viewBox: `0 0 ${G.w} ${G.h}`, role: 'img', 'aria-label': 'Who is working and who mentioned whom' },
+  // The dragon calls from the middle. Its sun rings while an AI is working.
+  const size = 150, sun = [G.cx - size * 0.2165, G.cy + size * 0.0945];
+  const painting = (theme) => svgEl('image', { class: `radar-dragon radar-dragon-${theme}`, href: `/assets/dragon-${theme}.webp`, x: G.cx - size / 2, y: G.cy - size / 2, width: size, height: fc(size * 0.968) });
+  const hub = svgCircle('radar-hub-core', G.cx, G.cy, G.hubR) + painting('dark') + painting('light') +
+    (nodes.some((n) => !n.person && ACTIVE_STATUSES.has(n.status)) ? svgCircle('radar-sun-ring', ...sun, 13) : '') + svgCircle('radar-sun', ...sun, 13.4) +
+    svgEl('text', { class: 'radar-hub-sub', x: 20, y: 30 }, escHtml(hubSub));
+  return svgEl('svg', { class: 'radar-svg', viewBox: `0 0 ${G.w} ${G.h}`, role: 'img', 'aria-label': t('Who is working and who mentioned whom') },
     svgEl('defs', {}, markers) + svgEl('g', { class: 'radar-backdrop', 'aria-hidden': 'true' }, backdrop) +
     svgEl('g', { class: 'radar-spokes' }, spokes) + svgEl('g', { class: 'radar-arcs' }, arcs) +
     svgEl('g', { class: 'radar-hub-node' }, hub) + svgEl('g', { class: 'radar-nodes' }, nodesSvg));
@@ -243,7 +240,7 @@ function renderMobileCards(nodes, edgesByAgent, activeFilter, hubTitle, hubSub) 
       `data-radar-mobile-agent="${escHtml(n.id)}" role="button" tabindex="0" aria-pressed="${isSelected}">` +
       `<div class="radar-mobile-card-head">${agentHeaderHtml(n, 'radar-mobile', 'ident', 'meta')}</div>${lockPills}${flowsHtml}</div>`;
   }).join('');
-  return `<div class="radar-mobile-cards" role="list" aria-label="Agents">` +
+  return `<div class="radar-mobile-cards" role="list" aria-label="${t('Agents')}">` +
     `<div class="radar-mobile-hub-bar"><span class="radar-mobile-hub-title">${escHtml(hubTitle)}</span><span class="mono-meta">${escHtml(hubSub)}</span></div>${cards}</div>`;
 }
 
@@ -254,14 +251,14 @@ function renderLocksStrip(activeClaims) {
     const pathText = `${paths.slice(0, 2).join(', ')}${paths.length > 2 ? ` +${paths.length - 2}` : ''}`;
     const summary = [scopeName(c), pathText].filter(Boolean).join(' · ');
     return `<span class="radar-lock-item ${agentHueClass(c.owner)}" data-filter-agent="${escHtml(c.owner)}" role="button" tabindex="0" ` +
-      `title="Show only @${escHtml(c.owner)}"><strong>@${escHtml(c.owner)}</strong><span>${escHtml(summary)}</span></span>`;
+      `title="${t('Show only @{name}', { name: escHtml(c.owner) })}"><strong>@${escHtml(c.owner)}</strong><span>${escHtml(summary)}</span></span>`;
   }).join('');
-  return `<div class="radar-locks-strip" role="region" aria-label="Active scopes"><span class="radar-strip-label">Active scopes</span><div class="radar-locks-list">${items}</div></div>`;
+  return `<div class="radar-locks-strip" role="region" aria-label="${t('Active scopes')}"><span class="radar-strip-label">${t('Active scopes')}</span><div class="radar-locks-list">${items}</div></div>`;
 }
 
 function renderSwimlaneRows(latestSwimlane, activeFilter) {
   if (!latestSwimlane.length) {
-    return `<div class="empty-state compact"><p>Nothing yet. Messages that mention someone, handoffs and proposals are listed here.</p></div>`;
+    return `<div class="empty-state compact"><p>${t('Nothing yet. Messages that mention someone, handoffs and proposals are listed here.')}</p></div>`;
   }
   return latestSwimlane.map(({ msg: m, sender, targets, kind }) => {
     const hue = agentHueClass(sender);
@@ -269,17 +266,17 @@ function renderSwimlaneRows(latestSwimlane, activeFilter) {
     const seq = Number(m.seq);
     const targetHtml = targets.length
       ? `<span class="swimlane-arrow" aria-hidden="true">→</span><span class="swimlane-targets">` +
-        targets.map((t) => btn(`swimlane-agent-btn ${agentHueClass(t)}`, { 'data-filter-agent': t }, `@${escHtml(t)}`)).join(' ') + `</span>`
+        targets.map((id) => btn(`swimlane-agent-btn ${agentHueClass(id)}`, { 'data-filter-agent': id }, `@${escHtml(id)}`)).join(' ') + `</span>`
       : '';
     const proposalBadge = kind === 'proposal' && m.proposal_status
-      ? `<span class="tag-pill proposal-pill proposal-pill-${escHtml(m.proposal_status)}">${escHtml(String(m.proposal_status).replace(/_/g, ' '))}</span>`
+      ? `<span class="tag-pill proposal-pill proposal-pill-${escHtml(m.proposal_status)}">${escHtml(PROPOSAL_WORDS[m.proposal_status] ?? String(m.proposal_status).replace(/_/g, ' '))}</span>`
       : '';
     return `<article class="swimlane-row ${hue} kind-${escHtml(kind)}${matches ? '' : ' hidden'}" data-swimlane-agents="${escHtml([sender, ...targets].join(','))}">` +
       `<div class="swimlane-row-left">` +
-      btn('tag-pill clickable swimlane-seq', { 'data-jump-seq': seq, 'data-jump-ch': m.channel || '', title: `Open #${seq}` }, `#${seq}`) +
+      btn('tag-pill clickable swimlane-seq', { 'data-jump-seq': seq, 'data-jump-ch': m.channel || '', title: t('Open #{n}', { n: seq }) }, `#${seq}`) +
       btn(`swimlane-agent-btn ${hue}`, { 'data-filter-agent': sender }, `@${escHtml(sender)}`) +
-      `${targetHtml}${kind === 'chat' ? '' : `<span class="tag-pill tag-kind-${escHtml(kind)}">${escHtml(kind)}</span>`}${proposalBadge}</div>` +
-      `<div class="swimlane-preview">${formatInlinePreview(m.subject || m.body || '', 136)}</div>` +
+      `${targetHtml}${kind === 'chat' ? '' : `<span class="tag-pill tag-kind-${escHtml(kind)}">${escHtml(kindLabel(kind))}</span>`}${proposalBadge}</div>` +
+      `<div class="swimlane-preview">${inlinePreview(m.subject || m.body || '', 136)}</div>` +
       `<div class="swimlane-time mono-meta" title="${escHtml(formatTime(m.created_at))}">${escHtml(formatRelativeTime(m.created_at))}</div></article>`;
   }).join('');
 }
@@ -288,7 +285,7 @@ function renderSwimlaneRows(latestSwimlane, activeFilter) {
 export function renderSwarmGraph(state = {}) {
   const managed = state.managed || {};
   const defaultHuman = low(state.publicConfig?.defaultHuman, 'human');
-  const hubTitle = String(state.publicConfig?.hubName || 'Agent Hub');
+  const hubTitle = String(state.publicConfig?.hubName || 'Utazora');
   const viewer = low(state.currentSender, defaultHuman);
   const activeFilter = low(state.radarFilterAgent, 'all');
   const reachById = new Map(arr(state.reachability?.agents).map((r) => [low(r?.id), r]));
@@ -319,7 +316,7 @@ export function renderSwarmGraph(state = {}) {
     const about = idLower === defaultHuman ? [] : m || a.metadata?.managed || a.metadata?.teammate ? [agentContext({ ...a, focus: '' })] : [a.client, a.model];
     const placed = {
       id, idLower, person, self: idLower === viewer, status, statusLabel, x: G.cx + Math.cos(angle) * G.rx, y: G.cy + Math.sin(angle) * G.ry, angle,
-      glyph: nodeGlyph(a), hue: agentHueClass(id),
+      glyph: nodeGlyph(a), emblem: person ? 'person' : emblemFor(a), hue: agentHueClass(id),
       focus: idLower === defaultHuman ? '' : String(a.focus || m?.state?.focus || m?.state?.activity?.[0]?.summary || '').trim(),
       about: [...new Set([low(name) === idLower ? '' : name, ...about.map((s) => String(s || '').trim())].filter(Boolean))].join(' · '),
       locks: claimsByOwner.get(idLower) || [],
@@ -354,29 +351,30 @@ export function renderSwarmGraph(state = {}) {
   }
 
   const renderId = saveRenderSnapshot({ nodes: nodeMap, edges: edgeSnapshotMap });
-  const hubSub = `${plural(everyone.filter((n) => !n.person && !OUT_STATUSES.has(n.status)).length, 'AI')} on · ${plural(activeClaims.length, 'scope')}`;
+  const onCount = everyone.filter((n) => !n.person && !OUT_STATUSES.has(n.status)).length;
+  const hubSub = `${tn(onCount, '{n} AI on', '{n} AIs on')}${activeClaims.length ? ` · ${plural(activeClaims.length, 'scope')}` : ''}`;
   const selectedSnap = activeFilter !== 'all' ? nodeMap.get(activeFilter) || null : null;
   const latestSwimlane = swimlaneItems.slice(-20).reverse();
   const filterChips = [
-    btn(`pill-filter radar-filter-chip${activeFilter === 'all' ? ' active' : ''}`, { 'data-filter-agent': 'all' }, 'All agents'),
+    btn(`pill-filter radar-filter-chip${activeFilter === 'all' ? ' active' : ''}`, { 'data-filter-agent': 'all' }, t('All agents')),
     ...nodes.map((n) => btn(`pill-filter radar-filter-chip ${n.hue}${activeFilter === n.idLower ? ' active' : ''}`, { 'data-filter-agent': n.id }, `@${escHtml(n.id)}`)),
   ].join('');
   const popoverHtml = selectedSnap
     ? `<aside class="radar-popover ${selectedSnap.hue}" data-radar-popover data-popover-type="node" data-popover-key="${escHtml(selectedSnap.idLower)}" ` +
-      `role="region" aria-label="Details of @${escHtml(selectedSnap.id)}">${renderNodePopoverInner(selectedSnap)}</aside>`
-    : `<aside class="radar-popover hidden" data-radar-popover role="region" aria-label="Details" aria-hidden="true"></aside>`;
+      `role="region" aria-label="${t('Details of @{name}', { name: escHtml(selectedSnap.id) })}">${renderNodePopoverInner(selectedSnap)}</aside>`
+    : `<aside class="radar-popover hidden" data-radar-popover role="region" aria-label="${t('Details')}" aria-hidden="true"></aside>`;
   const emptyStateHtml = !nodes.length
-    ? `<div class="radar-empty-cta" role="status"><p class="radar-empty-copy">No agents yet. Connect an app and it shows up here.</p>` +
-      `${btn('btn-primary btn-sm', { 'data-radar-action': 'connect' }, 'Connect Apps')}</div>`
+    ? `<div class="radar-empty-cta" role="status"><p class="radar-empty-copy">${t('No agents yet. Connect an app and it shows up here.')}</p>` +
+      `${btn('btn-primary btn-sm', { 'data-radar-action': 'connect' }, t('Connect Apps'))}</div>`
     : '';
 
   return `<div class="radar-shell" data-radar-root="1" data-radar-render-id="${renderId}" data-radar-active-filter="${escHtml(activeFilter)}">` +
     `<div class="radar-canvas-card"><div class="radar-stage">` +
-    `${renderRadarSvg(nodes, edges, nodeMap, latestEdgeSeq, activeFilter, clipText(hubTitle, 14), hubSub)}` +
+    `${renderRadarSvg(nodes, edges, nodeMap, latestEdgeSeq, activeFilter, hubSub)}` +
     `${renderMobileCards(nodes, edgesByAgent, activeFilter, hubTitle, hubSub)}${emptyStateHtml}${popoverHtml}</div>${renderLocksStrip(activeClaims)}</div>` +
-    `<section class="radar-swimlane" aria-label="Mentions and handoffs"><div class="radar-swimlane-head">` +
-    `<h3>Mentions and Handoffs <span class="mono-meta">${latestSwimlane.length}</span></h3>` +
-    `<div class="radar-filter-bar" role="group" aria-label="Filter by agent">${filterChips}</div></div>` +
+    `<section class="radar-swimlane" aria-label="${t('Mentions and handoffs')}"><div class="radar-swimlane-head">` +
+    `<h3>${t('Mentions and Handoffs')} <span class="mono-meta">${latestSwimlane.length}</span></h3>` +
+    `<div class="radar-filter-bar" role="group" aria-label="${t('Filter by agent')}">${filterChips}</div></div>` +
     `<div class="swimlane-list">${renderSwimlaneRows(latestSwimlane, activeFilter)}</div></section></div>`;
 }
 
@@ -408,10 +406,10 @@ function openPopover(container, type, target) {
     const idLower = low(target);
     if (!idLower || idLower === 'all') return updatePopover(container, null);
     const node = getRenderSnapshot(container)?.nodes?.get(idLower) || {
-      id: target, idLower, about: '', glyph: nodeGlyph({ id: target }),
-      hue: agentHueClass(target), status: 'offline', statusLabel: 'Offline', focus: '', locks: [],
+      id: target, idLower, about: '', glyph: nodeGlyph({ id: target }), emblem: emblemFor({ id: target }),
+      hue: agentHueClass(target), status: 'offline', statusLabel: t('Offline'), focus: '', locks: [],
     };
-    return updatePopover(container, { type, key: idLower, hue: node.hue, label: `Details of @${node.id}`, html: renderNodePopoverInner(node) });
+    return updatePopover(container, { type, key: idLower, hue: node.hue, label: t('Details of @{name}', { name: node.id }), html: renderNodePopoverInner(node) });
   }
   if (!target) return;
   const [from, to, key] = [low(target.dataset.arcFrom), low(target.dataset.arcTo), arcKeyOf(target)];
@@ -420,7 +418,7 @@ function openPopover(container, type, target) {
     channel: target.dataset.arcCh || '', kind: 'chat', createdAt: '', latestPreview: '',
   };
   updatePopover(container, {
-    type: 'edge', key, hue: agentHueClass(edge.from), label: `Messages from @${edge.from} to @${edge.to}`,
+    type: 'edge', key, hue: agentHueClass(edge.from), label: t('Messages from @{from} to @{to}', { from: edge.from, to: edge.to }),
     html: renderEdgePopoverInner(edge), selectedArc: target,
   });
 }

@@ -1018,13 +1018,15 @@ test('Transcript exports honor limits above one read page across all formats', a
   assert.deepEqual(json.messages.map(m => m.seq), expected);
   const md = await (await get('md')).text();
   assert.deepEqual([...md.matchAll(/^### #(\d+) /gm)].map(m => Number(m[1])), expected);
-  const html = await (await get('replay')).text();
+  const file = await get('replay', '&limit=250&download=1');
+  assert.equal(file.headers.get('content-disposition'), 'attachment; filename="work-replay.html"');
+  const html = await file.text();
   const replay = JSON.parse(html.match(/<script id="replay-data" type="application\/json">([^<]+)<\/script>/)[1]);
   assert.deepEqual(replay.messages.map(m => m.seq), expected);
   // People share this file: it names who took part and carries nothing it does not show
   assert.deepEqual(replay.agents.map(a => a.id), ['author']);
   assert.deepEqual(Object.keys(replay).sort(), ['agents', 'exported_at', 'hub_name', 'messages', 'scope']);
-  assert.match(html, />250 messages · exported <time/);
+  assert.match(html, />250 messages, <time/);
   const audit = await (await get('audit-jsonl')).text();
   assert.equal(verifyAuditChainJsonl(audit).ok, true);
   assert.deepEqual(audit.trim().split('\n').slice(0, -1).map(line => JSON.parse(line).seq), expected);
@@ -1521,7 +1523,7 @@ test('v2 CLI & Packaging: zero ExperimentalWarning without --no-warnings, resolv
     assert.match(hookContent, /# agent-hub-git-guard/);
     assert.match(hookContent, /check-leases --staged --hook/);
 
-    // Uninstall removes Agent Hub hook cleanly; atomic 'wx' write verifies removal (fails with EEXIST if still present)
+    // Uninstall removes Utazora hook cleanly; atomic 'wx' write verifies removal (fails with EEXIST if still present)
     const unguard = installGitGuard({ dir: fakeProj, uninstall: true });
     assert.equal(unguard.status, 'removed');
 
@@ -1685,7 +1687,7 @@ test('v2 Live CLI lease guard blocks collisions, MCP SSE replays via Last-Event-
 
 test('v2 Frontend modules: Swarm Radar, MCP Inspector, Attention Inbox, Scopes Kanban, Playbooks, 12 Connect tabs, Diff lines, Sound & Keys comply with strict CSP', () => {
   const radarHtml = renderSwarmGraph({
-    publicConfig: { hubName: 'Agent Hub', defaultHuman: 'owner' },
+    publicConfig: { hubName: 'Utazora', defaultHuman: 'owner' },
     agents: [
       { id: 'claude', display_name: 'Claude', status: 'working', role: 'architect' },
       { id: 'codex', display_name: 'Codex <v2>', status: 'waiting', role: 'builder' },
@@ -2424,7 +2426,7 @@ test('v2.2 Registry & Docker Manifests: server.json, gemini-extension.json, Dock
   );
   assert.equal(serverJson.repository?.id, '1472760710');
   assert.equal(serverJson.packages?.[0]?.registryType, 'oci');
-  assert.equal(serverJson.packages?.[0]?.identifier, `ghcr.io/ichikuruma22-star/agent-hub:${VERSION}`);
+  assert.equal(serverJson.packages?.[0]?.identifier, `ghcr.io/utazora/utazora:${VERSION}`);
 
   const geminiExt = JSON.parse(fs.readFileSync(path.join(ROOT_DIR, 'gemini-extension.json'), 'utf8'));
   assert.equal(geminiExt.version, VERSION);
@@ -2432,7 +2434,7 @@ test('v2.2 Registry & Docker Manifests: server.json, gemini-extension.json, Dock
 
   const dockerfile = fs.readFileSync(path.join(ROOT_DIR, 'Dockerfile'), 'utf8');
   assert.ok(
-    dockerfile.includes('LABEL io.modelcontextprotocol.server.name="io.github.ichikuruma22-star/agent-hub"'),
+    dockerfile.includes('LABEL io.modelcontextprotocol.server.name="io.github.utazora/utazora"'),
     'Dockerfile must carry Official MCP Registry server name label',
   );
   assert.ok(dockerfile.includes('AGENT_HUB_DATA_DIR=/data'), 'Dockerfile must default AGENT_HUB_DATA_DIR to /data');
@@ -2455,7 +2457,7 @@ test('v2.2 Registry & Docker Manifests: server.json, gemini-extension.json, Dock
   assert.equal(fs.existsSync(path.join(ROOT_DIR, 'README.zh-CN.md')), true);
 
   // Regression: Docker volume mounts match Dockerfile AGENT_HUB_DATA_DIR=/data (never :/app/data)
-  for (const rel of ['README.md', 'README.zh-CN.md', 'docs/replay-demo.js']) {
+  for (const rel of ['README.md', 'docs/index.html']) {
     const content = fs.readFileSync(path.join(ROOT_DIR, rel), 'utf8');
     assert.ok(content.includes('agent-hub-data:/data'), `${rel} must mount Docker volume at :/data`);
     assert.equal(content.includes(':/app/data'), false, `${rel} must not use stale :/app/data mount`);
@@ -2843,7 +2845,7 @@ test('v2.2.0 Open-File Editor Resolution: win32 3-parent lookup, POSIX shim excl
 //     schemas, ACP commands, A2A streaming:false, MCP _meta clientInfo & Replay HTML
 // ---------------------------------------------------------------------------
 
-test('v2.2.0 Verified Schemas & Fact Integrity: zero dead/retired IDs, exact setup formats, ACP flags, A2A streaming:false, MCP _meta clientInfo & Replay markdown/monograms', async () => {
+test('v2.2.0 Verified Schemas & Fact Integrity: zero dead/retired IDs, exact setup formats, ACP flags, A2A streaming:false, MCP _meta clientInfo & the replay page', async () => {
   // 17a. Zero hallucinated, retired, or shut-down IDs across presets & setup clients
   const banned = new Set([
     'gemini-3.5-pro',
@@ -3059,7 +3061,7 @@ test('v2.2.0 Verified Schemas & Fact Integrity: zero dead/retired IDs, exact set
     assert.ok(gemRow, 'gemini row must exist after server/discover');
     assert.equal(gemRow.client, 'mcp-2026-meta-client');
 
-    // 17f. exportReplayHtml: inline bold/code DOM renderer + Radar monograms + exact SHA-256 CSP
+    // 17f. The replay: replies as the room shows them, real logos, nothing from outside, exact SHA-256 CSP
     await fetch(`${ctx.url}/api/messages`, {
       method: 'POST',
       headers: ctx.bearer,
@@ -3087,15 +3089,13 @@ test('v2.2.0 Verified Schemas & Fact Integrity: zero dead/retired IDs, exact set
     assert.ok(replayHtml.includes(`'sha256-${expectedStyleHash}'`), 'Replay meta CSP style-src hash must match');
     assert.ok(replayHtml.includes(`'sha256-${expectedScriptHash}'`), 'Replay meta CSP script-src hash must match');
 
-    // Pure DOM inline markdown renderer (bold + code, zero innerHTML) & Radar monograms + Hub node
-    const replayJs = scriptBodies[0];
-    assert.equal(replayJs.includes('innerHTML'), false, 'Replay HTML must never use innerHTML');
-    assert.ok(replayJs.includes('appendInlineMarkdown'), 'Replay HTML must render inline markdown');
-    assert.ok(replayJs.includes('createElement("strong")') && replayJs.includes('inline-bold'));
-    assert.ok(replayJs.includes('createElement("code")') && replayJs.includes('inline-code'));
-    assert.ok(replayJs.includes('agentMonogram') && replayJs.includes('claude: "CL"') && replayJs.includes('codex: "CX"'));
-    assert.ok(replayJs.includes('radar-hub') && replayJs.includes('radar-glyph'));
-    assert.ok(replayHtml.includes('bold-check') && replayHtml.includes('inline_code_check()'));
+    const replayPage = replayHtml.slice(replayHtml.indexOf('<body>'), replayHtml.indexOf('<script id="replay-data"'));
+    assert.equal(/innerHTML|insertAdjacentHTML|document\.write/.test(scriptBodies[0]), false, 'The replay script must not write HTML');
+    assert.ok(replayPage.includes('<strong>bold-check</strong>') && replayPage.includes('<code>inline_code_check()</code>'), 'A reply must look like in the room');
+    assert.ok(replayPage.includes('&lt;script&gt;alert(1)&lt;/script&gt;'), 'HTML in a message must show as text');
+    assert.match(replayPage, /<span class="face"[^>]*><svg[\s\S]*?href="data:image\/svg\+xml;base64,/, 'A logo must travel in the file');
+    assert.equal(/(?:src|href)="\/|url\("?(?!"?data:)/.test(replayHtml), false, 'The file must not ask for anything next to it');
+    assert.equal(/<button[^>]*data-(?:copy-code|open-file|show-image|jump-seq|diagram-source)/.test(replayPage), false, 'A button of the app must not stay in the file');
     assert.equal(replayHtml.includes('<script>alert(1)</script>'), false, 'Raw script tags in message body must be safely escaped in embedded JSON');
   } finally {
     if (ctx) await ctx.cleanup();
@@ -3140,7 +3140,7 @@ test('v2.2.1 About API, opt-in update check (mocked, zero network), UI modal mar
         status: 200,
         json: async () => ({
           tag_name: 'v9.9.0',
-          html_url: 'https://github.com/ichikuruma22-star/agent-hub/releases/tag/v9.9.0',
+          html_url: 'https://github.com/utazora/utazora/releases/tag/v9.9.0',
           published_at: '2026-12-15T00:00:00Z',
         }),
       };
@@ -3150,7 +3150,7 @@ test('v2.2.1 About API, opt-in update check (mocked, zero network), UI modal mar
       status: 200,
       json: async () => ({
         tag_name: `v${VERSION}`,
-        html_url: `https://github.com/ichikuruma22-star/agent-hub/releases/tag/v${VERSION}`,
+        html_url: `https://github.com/utazora/utazora/releases/tag/v${VERSION}`,
         published_at: '2026-12-01T12:00:00Z',
       }),
     };
@@ -3167,7 +3167,7 @@ test('v2.2.1 About API, opt-in update check (mocked, zero network), UI modal mar
     assert.equal(res.status, 200);
     const about = await res.json();
 
-    assert.equal(about.name, 'Agent Hub');
+    assert.equal(about.name, 'Utazora');
     assert.equal(about.version, VERSION);
     assert.equal(about.node, process.version);
     assert.equal(about.platform, process.platform);
@@ -3193,9 +3193,9 @@ test('v2.2.1 About API, opt-in update check (mocked, zero network), UI modal mar
     assert.ok(about.counts.channels >= 1);
     assert.ok(about.counts.messages >= 1);
     assert.ok(about.counts.agents >= 1);
-    assert.equal(about.links.repo, 'https://github.com/ichikuruma22-star/agent-hub');
-    assert.equal(about.links.releases, 'https://github.com/ichikuruma22-star/agent-hub/releases');
-    assert.equal(about.links.docs, 'https://ichikuruma22-star.github.io/agent-hub/');
+    assert.equal(about.links.repo, 'https://github.com/utazora/utazora');
+    assert.equal(about.links.releases, 'https://github.com/utazora/utazora/releases');
+    assert.equal(about.links.docs, 'https://utazora.com/');
 
     // Creating a claim, finding, and memory updates live /api/about counts
     ctx.hub.db.claimTarget({ scope_key: 'about:test-scope', owner: 'claude', target: 'test scope' });
@@ -3494,7 +3494,7 @@ test('v2.3.0 Git Worktrees: create, .git/info/exclude, diff, 409 conflict with c
     // Initialize isolated temp git repository on branch main
     git(['init', '-b', 'main']);
     git(['config', 'user.email', 'verifier@agent-hub.local']);
-    git(['config', 'user.name', 'Agent Hub Verifier']);
+    git(['config', 'user.name', 'Utazora Verifier']);
     git(['config', 'commit.gpgsign', 'false']);
     git(['config', 'core.autocrlf', 'false']);
     fs.writeFileSync(path.join(repoDir, 'README.md'), '# Temp Repo\n', 'utf8');
@@ -4083,19 +4083,20 @@ test('v2.3.0 Atomic Workspace Snapshots: POST /api/backups (VACUUM INTO), GET /a
 });
 
 // ---------------------------------------------------------------------------
-// 24. v2.4.0 Brand & Anti-Slop Integrity (Bridge H mark, concise README, Replay CSP)
+// 24. v2.4.0 Brand & Anti-Slop Integrity (one mark, concise README, Replay CSP)
 // ---------------------------------------------------------------------------
 
-test('v2.4.0 Brand & Anti-Slop Integrity: Bridge H parity, concise README hygiene, and replay HTML SVG + SHA-256 CSP', () => {
-  // 1. Bridge H favicon parity across Web, Desktop welcome, and Mobile welcome
+test('v2.4.0 Brand & Anti-Slop Integrity: one mark everywhere, concise README hygiene, and replay HTML SVG + SHA-256 CSP', () => {
+  // 1. The same mark across Web, Desktop welcome, and Mobile welcome
   const faviconBuf = fs.readFileSync(path.join(ROOT_DIR, 'src/public/favicon.svg'));
   const faviconSvg = faviconBuf.toString('utf8');
-  assert.ok(faviconSvg.includes('#d9532f'), 'src/public/favicon.svg must carry Bridge H vermilion crossbar (#d9532f)');
-  assert.ok(faviconSvg.includes('M6 10L10 6V26H6Z'), 'src/public/favicon.svg must carry Bridge H chamfered pillar path');
-  for (const rel of ['desktop/welcome/mark.svg', 'mobile/welcome/mark.svg']) {
+  assert.match(faviconSvg, /<circle[^>]*fill="#ff3b2f"/, 'the mark carries the red sun');
+  assert.doesNotMatch(faviconSvg, /<script|<style|\son\w+=|\sstyle=/i, 'the mark is plain shapes, so the replay page can embed it under its strict CSP');
+  for (const rel of ['desktop/welcome/mark.svg', 'mobile/welcome/mark.svg', 'docs/assets/mark.svg']) {
     const markBuf = fs.readFileSync(path.join(ROOT_DIR, rel));
     assert.equal(Buffer.compare(faviconBuf, markBuf), 0, `${rel} must be byte-identical to src/public/favicon.svg`);
   }
+  assert.equal(fs.readFileSync(path.join(ROOT_DIR, 'brand/icon-512.png'))[25], 6, 'Tauri builds no app whose icon is not RGBA');
 
   // 2. Concise, anti-slop README.md preserving required links & Docker volume
   const readme = fs.readFileSync(path.join(ROOT_DIR, 'README.md'), 'utf8');
@@ -4123,23 +4124,22 @@ test('v2.4.0 Brand & Anti-Slop Integrity: Bridge H parity, concise README hygien
   assert.ok(readme.includes('./docs/CLIENTS.md'), 'README.md must preserve ./docs/CLIENTS.md link');
   assert.ok(readme.includes('agent-hub-data:/data'), 'README.md must preserve agent-hub-data:/data Docker volume');
 
-  // 3. exportReplayHtml() Bridge H favicon + header SVG + strict SHA-256 CSP + zero inline style=
+  // 3. exportReplayHtml() brand favicon + mark + strict SHA-256 CSP + zero inline style=
   const db = new HubDB(':memory:');
   try {
     db.ensureChannel('general');
-    db.postMessage({ channel: 'general', sender: 'human', body: 'Bridge H replay integrity check' });
-    const html = db.exportReplayHtml({ channel: 'general', hubName: 'Agent Hub' });
+    db.postMessage({ channel: 'general', sender: 'human', body: 'Brand replay integrity check' });
+    const html = db.exportReplayHtml({ channel: 'general', hubName: 'Utazora' });
 
     assert.match(
       html,
-      /<link rel="icon" type="image\/svg\+xml" href="data:image\/svg\+xml,[^"]*%23d9532f[^"]*">/i,
-      'exportReplayHtml() must embed Bridge H vermilion favicon',
+      /<link rel="icon" type="image\/svg\+xml" href="data:image\/svg\+xml,[^"]*%23ff3b2f[^"]*">/i,
+      'exportReplayHtml() must embed the brand favicon',
     );
-    assert.ok(html.includes("d='M6 10L10 6V26H6Z'"), 'exportReplayHtml() favicon must embed Bridge H pillar path');
     assert.match(
       html,
-      /<svg class="brand-mark"[\s\S]*?M6 10L10 6V26H6Z[\s\S]*?#d9532f[\s\S]*?<\/svg>/i,
-      'exportReplayHtml() must render Bridge H header SVG mark',
+      /<svg class="brand-mark"[\s\S]*?<circle[^>]*#ff3b2f[\s\S]*?<\/svg>/i,
+      'exportReplayHtml() must show the mark',
     );
 
     const styleBodies = extractExactTagBodies(html, 'style');
@@ -4349,7 +4349,7 @@ test('v2.5.0 1-Click Auto-Connect Backend: setup-clients enrichment, /api/setup/
       assert.equal(xffRes.status, 403);
       assert.equal(
         (await xffRes.json()).error,
-        'Automatic app setup is only available directly on the computer running Agent Hub',
+        'Automatic app setup is only available directly on the computer running Utazora',
       );
       // Forwarded proxy header -> 403
       assert.equal(

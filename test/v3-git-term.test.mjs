@@ -81,7 +81,7 @@ async function initTempRepo(prefix = 'ahub-v3-git-') {
   const dir = await fs.mkdtemp(path.join(os.tmpdir(), prefix));
   await runGit(['init', '-b', 'main'], dir);
   await runGit(['config', 'user.email', 'tester@agent-hub.local'], dir);
-  await runGit(['config', 'user.name', 'Agent Hub Tester'], dir);
+  await runGit(['config', 'user.name', 'Utazora Tester'], dir);
   await runGit(['config', 'commit.gpgsign', 'false'], dir);
   await runGit(['config', 'core.autocrlf', 'false'], dir);
   await fs.writeFile(path.join(dir, 'README.md'), '# Test Repo\nline 2\n', 'utf8');
@@ -722,6 +722,9 @@ test('terminal: detectPresets inspects package.json, Cargo.toml, go.mod, pyproje
   assert.ok(nodePresets.length >= 3 && nodePresets.length <= 6);
   assert.ok(nodePresets.some((p) => p.label === 'Tests' && p.command === 'pnpm test'));
   assert.ok(nodePresets.some((p) => p.label === 'Lint' && p.command === 'pnpm run lint'));
+  await fs.writeFile(path.join(nodeRepo, 'package.json'), JSON.stringify({ scripts: { dev: 'vite', test: 'node --test' } }), 'utf8');
+  assert.ok(!(await detectPresets(nodeRepo)).some((p) => p.id === 'dev'), 'a dev server would block the one-command runner');
+  assert.equal((await detectPresets(nodeRepo, { servers: true }))[0].command, 'pnpm run dev');
   assert.ok(nodePresets.some((p) => p.label === 'Build' && p.command === 'pnpm run build'));
   assert.ok(nodePresets.some((p) => p.label === 'Git Status' && p.command === 'git status -sb'));
 

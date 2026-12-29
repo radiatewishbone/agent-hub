@@ -6,6 +6,7 @@
  *   3. Verifies zero inline style= or on*= attributes in HTML shells (strict CSP).
  *   4. Verifies version parity across package.json, src/config.mjs, desktop/, and mobile/.
  *   5. Checks the public installer links and Docker examples against the advertised release.
+ *   6. Checks that every language of the app has a README that tells as much as the English one.
  */
 import fs from 'node:fs';
 import path from 'node:path';
@@ -37,6 +38,7 @@ function collectMarkdownFiles() {
   const files = ['README.md', 'SECURITY.md', 'CHANGELOG.md', 'CONTRIBUTING.md', 'CODE_OF_CONDUCT.md']
     .map((f) => path.join(ROOT, f))
     .filter((p) => fs.existsSync(p));
+  files.push(...translatedReadmes().map((file) => path.join(ROOT, file)));
   const docsDir = path.join(ROOT, 'docs');
   if (fs.existsSync(docsDir)) {
     for (const ent of fs.readdirSync(docsDir, { withFileTypes: true })) {
@@ -44,6 +46,28 @@ function collectMarkdownFiles() {
     }
   }
   return files;
+}
+
+/** One short README for each language of the app. The Chinese one keeps its old place, because other sites link to it. */
+function translatedReadmes() {
+  return fs.readdirSync(path.join(ROOT, 'src/public/assets/lang')).filter((name) => name.endsWith('.json'))
+    .map((name) => name.slice(0, -5)).map((code) => (code === 'zh-CN' ? 'README.zh-CN.md' : `docs/readme/README.${code}.md`));
+}
+
+/** What the app can do is told in every language, and every README leads to the others. */
+function checkTranslatedReadmes() {
+  const rows = (text) => (text.match(/^\| /gm) || []).length;
+  const table = (text) => rows(text.split(/^## /m).find((part) => rows(part)) || '');
+  const english = fs.readFileSync(path.join(ROOT, 'README.md'), 'utf8');
+  const files = translatedReadmes();
+  for (const file of files) {
+    if (!fs.existsSync(path.join(ROOT, file))) { errors.push(`${file}: missing, the app has this language`); continue; }
+    const text = fs.readFileSync(path.join(ROOT, file), 'utf8');
+    if (table(text) !== table(english)) errors.push(`${file}: ${table(text)} rows in the first table, README.md has ${table(english)}`);
+    if (!english.includes(`"./${file}"`)) errors.push(`README.md: no link to ${file}`);
+    const lost = files.filter((other) => other !== file && !text.includes(`${path.basename(other)}"`));
+    if (lost.length) errors.push(`${file}: no link to ${lost.join(', ')}`);
+  }
 }
 
 function checkLinksAndAnchors() {
@@ -93,7 +117,7 @@ function checkLinksAndAnchors() {
 }
 
 function checkHtmlStrictCsp() {
-  const htmlFiles = ['src/public/index.html', 'mobile/welcome/index.html', 'desktop/welcome/index.html', 'docs/index.html'];
+  const htmlFiles = ['src/public/index.html', 'src/public/notice.html', 'mobile/welcome/index.html', 'desktop/welcome/index.html', 'docs/index.html', 'docs/404.html'];
   for (const rel of htmlFiles) {
     const full = path.join(ROOT, rel);
     if (!fs.existsSync(full)) continue;
@@ -114,6 +138,15 @@ function checkCssVariables() {
     const full = path.join(ROOT, rel);
     if (!fs.existsSync(full)) continue;
     const css = fs.readFileSync(full, 'utf8');
+    // A bracket lost in a merge puts everything after it inside another rule, and nothing else notices.
+    let depth = 0;
+    const bare = css.replace(/\/\*[\s\S]*?\*\//g, (c) => (c.startsWith('/* ===') ? '§' : '') + c.replace(/[^\n]/g, '')).replace(/"[^"\n]*"/g, '""');
+    for (const [i, line] of bare.split('\n').entries()) {
+      if (line.startsWith('§') && depth) { errors.push(`${rel}:${i + 1} a section starts inside another rule: a closing bracket is missing above it`); break; }
+      for (const c of line) depth += c === '{' ? 1 : c === '}' ? -1 : 0;
+      if (depth < 0) { errors.push(`${rel}:${i + 1} has a closing bracket too many`); break; }
+    }
+    if (depth > 0) errors.push(`${rel} ends with ${depth} open brackets`);
     const defs = new Set([...css.matchAll(/(--[a-z0-9-]+)\s*:/gi)].map((m) => m[1]));
     for (const m of css.matchAll(/var\((--[a-z0-9-]+)(?:,[^)]+)?\)/gi)) {
       const name = m[1];
@@ -155,7 +188,7 @@ function checkVersionParity() {
 // Keep normal CI offline. After publishing, --published also checks GitHub's actual assets.
 async function checkDownloads() {
   const read = (file) => fs.readFileSync(path.join(ROOT, file), 'utf8');
-  const repo = 'ichikuruma22-star/agent-hub';
+  const repo = 'utazora/utazora';
   const releases = `https://github.com/${repo}/releases`;
   const home = read('docs/index.html');
   const tag = home.match(/\/releases\/tag\/(v\d+\.\d+\.\d+)"/)?.[1];
@@ -166,16 +199,16 @@ async function checkDownloads() {
   const version = tag.slice(1);
   const links = [...home.matchAll(/href="([^"]+\/releases\/download\/[^"]+)"/g)].map(m => m[1]);
   const files = ['x64-setup.exe', 'x64_en-US.msi', 'universal.dmg', 'amd64.deb', 'amd64.AppImage']
-    .map(suffix => `Agent.Hub_${version}_${suffix}`).concat('SHA256SUMS.txt');
+    .map(suffix => `Utazora_${version}_${suffix}`).concat('SHA256SUMS.txt');
   const expected = files.map(file => `${releases}/download/${tag}/${file}`);
   if (links.length !== expected.length || expected.some(url => !links.includes(url))) {
     errors.push(`docs/index.html: expected all five ${tag} installers and their checksums exactly once`);
   }
-  for (const file of ['docs/index.html', 'docs/compare.html', 'README.md', 'README.zh-CN.md']) {
+  for (const file of ['docs/index.html', 'docs/compare.html', 'README.md']) {
     const content = read(file);
-    // Only the current announcement and download links matter in the READMEs.
+    // Only the current announcement and download links matter in the README.
     const current = file.endsWith('.md')
-      ? content.split(/\r?\n/).filter(line => /\[(?:New in |Download v|[\d.]+ 新功能与下载)/.test(line)).join('\n')
+      ? content.split(/\r?\n/).filter(line => /\[(?:New in |Download v)/.test(line)).join('\n')
       : content;
     const tags = [...current.matchAll(/(?:href="|\]\()([^"\s)]+\/releases\/tag\/[^"\s)]+)/g)]
       .map(m => m[1]).filter(url => url.includes(`/${repo}/releases/tag/`));
@@ -183,7 +216,7 @@ async function checkDownloads() {
       errors.push(`${file}: expected release link for ${tag}`);
     }
   }
-  for (const file of ['docs/replay-demo.js', 'README.md', 'README.zh-CN.md']) {
+  for (const file of ['docs/index.html', 'README.md']) {
     const images = read(file).split(/[\s`'"]+/).filter(word => word.includes(`/${repo}:`));
     if (!images.length || images.some(image => image !== `ghcr.io/${repo}:${version}`)) {
       errors.push(`${file}: expected the Docker image for ${version}`);
@@ -201,6 +234,7 @@ async function checkDownloads() {
 }
 
 checkLinksAndAnchors();
+checkTranslatedReadmes();
 checkHtmlStrictCsp();
 checkCssVariables();
 checkVersionParity();

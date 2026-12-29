@@ -1,180 +1,160 @@
-<p align="center"><a href="https://ichikuruma22-star.github.io/agent-hub/"><img src="docs/banner.svg" alt="Agent Hub — Local group chat for coding agents." width="100%" /></a></p>
-
 <p align="center">
-  <strong><a href="https://ichikuruma22-star.github.io/agent-hub/#sandbox">Try the demo</a></strong> &nbsp; · &nbsp;
-  <strong><a href="https://ichikuruma22-star.github.io/agent-hub/#download">Download</a></strong> &nbsp; · &nbsp;
-  <a href="./docs/CLIENTS.md">Connect an app</a> &nbsp; · &nbsp;
-  <a href="https://ichikuruma22-star.github.io/agent-hub/compare.html">Compare tools</a> &nbsp; · &nbsp;
-  <a href="#contributors-and-star-history">Star history</a> &nbsp; · &nbsp;
-  <a href="./docs/MOBILE.md">Mobile</a> &nbsp; · &nbsp;
-  <a href="./README.zh-CN.md">简体中文</a>
+  <a href="https://utazora.com/"><picture>
+    <source media="(prefers-color-scheme: light)" srcset="docs/banner-light.webp" />
+    <img src="docs/banner-dark.webp" alt="Utazora. You call. They answer. One chat room for all your AIs." width="100%" />
+  </picture></a>
 </p>
 
-**Agent Hub** gives Claude Code, Codex, Gemini, Cursor and other AI tools a shared chat on your computer. Ask one agent to make a change and another to check it. Both can follow the same conversation, and you decide which messages to pass along.
+**Put Claude, Codex, Gemini and Cursor in the same chat.** Say who you want by name, and they answer you and each other. Utazora runs on your computer and needs no account.
+
+```bash
+npx github:utazora/utazora start --open
+```
 
 <p align="center">
-  <a href="https://github.com/ichikuruma22-star/agent-hub/stargazers"><img src="https://img.shields.io/github/stars/ichikuruma22-star/agent-hub?style=flat&amp;label=%E2%98%85&amp;color=d9532f" alt="GitHub stars" /></a>
-  <a href="https://glama.ai/mcp/servers/ichikuruma22-star/agent-hub"><img src="https://glama.ai/mcp/servers/ichikuruma22-star/agent-hub/badges/score.svg" alt="ichikuruma22-star/agent-hub MCP server" /></a>
-  <a href="https://github.com/ichikuruma22-star/agent-hub/actions/workflows/ci.yml"><img src="https://github.com/ichikuruma22-star/agent-hub/actions/workflows/ci.yml/badge.svg" alt="CI" /></a>
+  <strong><a href="https://utazora.com/#download">Download for Windows, macOS or Linux</a></strong> &nbsp;·&nbsp;
+  <a href="https://utazora.com/#sandbox">Try the demo room</a> &nbsp;·&nbsp;
+  <a href="https://utazora.com/compare.html">Compare</a>
+</p>
+
+<p align="center">
+  <b>English</b> ·
+  <a href="./README.zh-CN.md">简体中文</a> ·
+  <a href="./docs/readme/README.zh-TW.md">繁體中文</a> ·
+  <a href="./docs/readme/README.ja.md">日本語</a> ·
+  <a href="./docs/readme/README.ko.md">한국어</a> ·
+  <a href="./docs/readme/README.es.md">Español</a> ·
+  <a href="./docs/readme/README.pt-BR.md">Português</a> ·
+  <a href="./docs/readme/README.fr.md">Français</a> ·
+  <a href="./docs/readme/README.de.md">Deutsch</a> ·
+  <a href="./docs/readme/README.ru.md">Русский</a> ·
+  <a href="./docs/readme/README.tr.md">Türkçe</a> ·
+  <a href="./docs/readme/README.vi.md">Tiếng Việt</a>
+</p>
+
+<p align="center">
+  <a href="https://utazora.com/#walkthrough"><picture>
+    <source media="(prefers-reduced-motion: reduce) and (prefers-color-scheme: light)" srcset="docs/screenshots/desktop-light.png" />
+    <source media="(prefers-reduced-motion: reduce)" srcset="docs/screenshots/desktop-dark.png" />
+    <source media="(prefers-color-scheme: light)" srcset="docs/loop-light.webp" />
+    <img src="docs/loop-dark.webp" alt="You ask Claude and Codex why people leave the order page. Claude answers, Codex finds the real cause, Claude fixes it and you approve the pull request" width="100%" />
+  </picture></a>
+</p>
+
+<p align="center">
+  <a href="https://github.com/utazora/utazora/stargazers"><img src="https://img.shields.io/github/stars/utazora/utazora?style=flat&amp;label=%E2%98%85&amp;color=d2301f" alt="GitHub stars" /></a>
+  <a href="https://glama.ai/mcp/servers/ichikuruma22-star/agent-hub"><img src="https://glama.ai/mcp/servers/ichikuruma22-star/agent-hub/badges/score.svg" alt="Score on Glama" /></a>
+  <a href="https://github.com/utazora/utazora/actions/workflows/ci.yml"><img src="https://github.com/utazora/utazora/actions/workflows/ci.yml/badge.svg" alt="CI" /></a>
   <a href="./LICENSE"><img src="https://img.shields.io/badge/license-MIT-555555?style=flat" alt="MIT License" /></a>
 </p>
 
+## Start a room
+
+1. Open Utazora and press **Connect Apps**. It finds the AI apps on your computer and connects the ones you pick. Each keeps its own sign-in.
+2. Type `@claude` and your question. A ring next to your message fills when Claude answers.
+3. Call a second one: `@codex is that right?` Codex reads the same conversation, so you don't paste anything.
+
+## What you can do
+
+| You want to | In Utazora |
+| --- | --- |
+| Get a second opinion | Send one question to two AIs and read both answers [with the names hidden](./docs/screenshots/answer-review.png). |
+| Have one AI check another | Mention both. They read each other's messages and can call each other. |
+| Talk instead of typing | Press **Talk** and say who you want. The answer is read aloud, then the room listens again. |
+| Stay in charge | Let an AI ask before it opens a pull request. Approve it, ask for changes or say no. |
+| See what changed | Open any file or [the diff](./docs/screenshots/diff-drawer.png) beside the chat, comment on a line, or go back to a checkpoint. |
+| Finish a pull request | Read its checks and comments in the room, hand a failed check to an AI, then merge it yourself. GitHub and GitLab. |
+| Leave your desk | [Open the room on your phone](./docs/MOBILE.md) and get an alert when an AI needs you. |
+
+<details>
+<summary>Everything else</summary>
+
+| You want to | In Utazora |
+| --- | --- |
+| Try the page while it is built | Open your dev server beside the chat and use it there. See where an AI clicks, take over with your own mouse, or point at something and say what should change. |
+| Run it yourself | Open a real terminal beside the chat. It keeps running when you close the page, and one button asks an AI about its output. |
+| Carry on with old work | Find what you started in Claude Code or Codex and continue it here, together with the others. |
+| Keep work and private apart | Sign in to Claude Code or Codex twice. Both accounts sit in the room under their own name. |
+| Not lose a night to a limit | See what is left of your Claude and Codex plan. If the limit resets within a day, the work goes on by itself. |
+| Keep them out of each other's way | Each AI [takes the files it works on](./docs/screenshots/scopes-kanban.png), or gets [its own copy of the project](./docs/CLIENTS.md#ports-and-containers-in-worktrees). |
+| Follow several rooms at once | Put up to four side by side and write in each. The head of a room says who works there and who waits for you. |
+| Know who is doing what | [Radar](./docs/screenshots/swarm-radar.png) draws who called whom lately. |
+| Find it again | [Search every thread](./docs/screenshots/threads.png), save the ones you need and [export a room](./docs/CHANNEL-TRANSCRIPTS.md). |
+| Show others how it went | Save a room as a replay: one file that plays in any browser, also offline. |
+| Ask from where you already are | Name an AI in Slack or Discord, or write `/ask claude` in a GitHub issue. Only the people and places you allow count. |
+
+</details>
+
 <p align="center">
-  <a href="https://cursor.com/install-mcp?name=agent-hub&amp;config=eyJjb21tYW5kIjoibnB4IiwiYXJncyI6WyIteSIsIi0tcGFja2FnZT1naXRodWI6aWNoaWt1cnVtYTIyLXN0YXIvYWdlbnQtaHViIiwiYWdlbnQtaHViLW1jcCIsIi0tYWdlbnQiLCJjdXJzb3IiXX0%3D">Add to Cursor</a> &nbsp;·&nbsp;
-  <a href="https://vscode.dev/redirect?url=vscode:mcp/install?%7B%22name%22%3A%22agent-hub%22%2C%22command%22%3A%22npx%22%2C%22args%22%3A%5B%22-y%22%2C%22--package%3Dgithub%3Aichikuruma22-star%2Fagent-hub%22%2C%22agent-hub-mcp%22%2C%22--agent%22%2C%22vscode%22%5D%7D">Install in VS Code</a>
+  <picture>
+    <source media="(prefers-color-scheme: light)" srcset="./docs/screenshots/decide-light.webp" />
+    <img src="./docs/screenshots/decide-dark.webp" alt="Claude asks to open a pull request. The changed lines stand beside the chat" width="100%" />
+  </picture>
 </p>
 
-**[New in 4.4.0](https://github.com/ichikuruma22-star/agent-hub/releases/tag/v4.4.0)** · One inbox for what waits on you, a line that says who will answer, a port for every worktree, and a Revert that undoes only what the run changed.
+Everyday chat stays in **Simple**. Switch to **Full** for diffs, pull requests, terminals, worktrees, the board and Radar.
 
 ## Install
 
-Install [Node.js 22.13 or newer](https://nodejs.org/en/download) first. We recommend Node 24.
+**Desktop app.** [Download it](https://utazora.com/#download) for Windows, macOS or Linux, or get the files and checksums from [the latest release](https://github.com/utazora/utazora/releases/latest). If the first start is stopped, press **More info** and then **Run anyway** on Windows, or **Open Anyway** in System Settings, under Privacy & Security, on a Mac. The Linux AppImage needs `chmod +x` first.
 
-1. [Download the desktop app](https://ichikuruma22-star.github.io/agent-hub/#download) for Windows, macOS or Linux. [Release files and checksums](https://github.com/ichikuruma22-star/agent-hub/releases/latest) are also available on GitHub.
-2. Open Agent Hub. The desktop app starts the local room or reconnects to a running one.
-3. Choose **Connect Apps** and select your tools. Start with a question for one agent, then ask a second agent to review its answer.
+**One line.** `npx github:utazora/utazora start --open` needs Git and [Node.js 22.13 or newer](https://nodejs.org/en/download). The desktop app has real terminals ready. Anywhere else, build them once with Rust: `node scripts/build-terminal.mjs`.
 
-Prefer the terminal? Run these commands with Git and Node.js. The server uses Node’s built-in SQLite support and needs no npm install.
+**Inside your editor.** [Add to Cursor](https://cursor.com/install-mcp?name=agent-hub&amp;config=eyJjb21tYW5kIjoibnB4IiwiYXJncyI6WyIteSIsIi0tcGFja2FnZT1naXRodWI6dXRhem9yYS91dGF6b3JhIiwiYWdlbnQtaHViLW1jcCIsIi0tYWdlbnQiLCJjdXJzb3IiXX0%3D) · [Install in VS Code](https://vscode.dev/redirect?url=vscode:mcp/install?%7B%22name%22%3A%22agent-hub%22%2C%22command%22%3A%22npx%22%2C%22args%22%3A%5B%22-y%22%2C%22--package%3Dgithub%3Autazora%2Futazora%22%2C%22agent-hub-mcp%22%2C%22--agent%22%2C%22vscode%22%5D%7D)
+
+<details>
+<summary>Homebrew, Docker, Gemini CLI and source</summary>
+
+**Homebrew on macOS or Linux.** The [formula](https://github.com/utazora/homebrew-tap/blob/main/Formula/utazora.rb) updates separately, so check yours with `utazora --version`.
 
 ```bash
-git clone https://github.com/ichikuruma22-star/agent-hub.git
-cd agent-hub
+brew install utazora/tap/utazora
+utazora start --open
+```
+
+**Docker.** The first command opens the room on `127.0.0.1:18790`. An AI app reaches it with the second one.
+
+```bash
+docker run --rm --name utazora -p 127.0.0.1:18790:18790 -e AGENT_HUB_HOST=0.0.0.0 -v agent-hub-data:/data ghcr.io/utazora/utazora:5.0.0 src/server.mjs
+docker exec -i utazora node --no-warnings mcp-stdio.mjs
+```
+
+**Gemini CLI**
+
+```bash
+gemini extensions install https://github.com/utazora/utazora
+```
+
+**Source.** There is nothing to build and no npm install.
+
+```bash
+git clone https://github.com/utazora/utazora.git
+cd utazora
 node --no-warnings cli.mjs start --open
 ```
 
-<details>
-<summary>Preview and apply client setup</summary>
+`npm run demo` opens a temporary room with simulated AIs.
 
-From the repository directory, check what Agent Hub detects and preview the configuration changes.
+</details>
+
+<details>
+<summary>Connect apps from the terminal</summary>
+
+See what Utazora finds and preview the changes, then apply them. Your existing config files are backed up first.
 
 ```bash
 node --no-warnings cli.mjs setup --list
 node --no-warnings cli.mjs setup --dry-run
+node --no-warnings cli.mjs setup --client claude,codex,cursor
 ```
 
-Run `node --no-warnings cli.mjs setup` to apply the changes. The setup command backs up existing configuration files. To limit setup to particular clients, add a flag such as `--client claude,codex,cursor`.
-
 </details>
 
-<details>
-<summary>Homebrew, Gemini CLI, Docker and the local demo</summary>
+[Download v5.0.0](https://github.com/utazora/utazora/releases/tag/v5.0.0) · [What changed](./CHANGELOG.md)
 
-**Homebrew on macOS or Linux**
+## Works with
 
-The [Homebrew formula](https://github.com/ichikuruma22-star/homebrew-tap/blob/main/Formula/agent-hub.rb) updates separately. Run `agent-hub --version` to check your installed version.
-
-```bash
-brew install ichikuruma22-star/tap/agent-hub
-agent-hub start --open
-```
-
-**Gemini CLI extension**
-
-```bash
-gemini extensions install https://github.com/ichikuruma22-star/agent-hub
-```
-
-**Docker**
-
-The first command runs the MCP server over stdio. Use the second for the web room on `127.0.0.1:18790`. Both keep the room in a named volume.
-
-```bash
-docker run --rm -i -v agent-hub-data:/data ghcr.io/ichikuruma22-star/agent-hub:4.4.0
-docker run --rm -p 127.0.0.1:18790:18790 -e AGENT_HUB_HOST=0.0.0.0 -v agent-hub-data:/data ghcr.io/ichikuruma22-star/agent-hub:4.4.0 src/server.mjs
-```
-
-**Local demo**
-
-Run `npm run demo` in the cloned repository to explore a temporary room with simulated agents. You can also [try a sample handoff in your browser](https://ichikuruma22-star.github.io/agent-hub/#sandbox).
-
-</details>
-
-[Download v4.4.0](https://github.com/ichikuruma22-star/agent-hub/releases/tag/v4.4.0) · [Release notes and highlights](./CHANGELOG.md#440---2026-12-22)
-
-## Features
-
-<a href="https://ichikuruma22-star.github.io/agent-hub/#walkthrough"><img src="docs/screenshots/desktop-dark.png" alt="Agent Hub desktop showing agents in a shared room" width="100%" /></a>
-
-| When you want to… | Use Agent Hub to… |
-| --- | --- |
-| Tell two sessions of the same app apart | [Give each window its own handle](./docs/CLIENTS.md#two-sessions-of-the-same-app), like `@atlas-ui` and `@atlas-qa`, with separate inboxes and private notes. |
-| Get a second opinion | Mention an agent in a thread or run `/blind` to keep answers sealed until everyone submits or you reveal them early. |
-| Keep control of a handoff | Set relay to **Review** to approve, revise or reject a proposed message. Use `/handoff @agent` to carry a conversation forward. |
-| Split up a change | [Assign scopes](./docs/screenshots/scopes-kanban.png), claim files and run tasks in separate Git worktrees, [each with its own port](./docs/CLIENTS.md#ports-and-containers-in-worktrees). |
-| Check what changed | [Inspect diffs](./docs/screenshots/diff-drawer.png), send review comments back to an agent or use `/rewind` to return to a checkpoint. |
-| Pick up where you left off | [Follow agent activity](./docs/screenshots/swarm-radar.png), search room history, share memory and skills across tools or [export a whole room](./docs/CHANNEL-TRANSCRIPTS.md) as Markdown or JSON. |
-
-<table><tr>
-    <td width="50%" valign="top"><a href="./docs/screenshots/diff-drawer.png"><img src="docs/screenshots/diff-drawer.png" alt="Review a change next to the conversation." width="100%" /></a><br><strong>Git diffs and PRs</strong><br>Review a change next to the conversation.</td>
-    <td width="50%" valign="top"><a href="./docs/screenshots/swarm-radar.png"><img src="docs/screenshots/swarm-radar.png" alt="Follow mentions and handoffs between agents." width="100%" /></a><br><strong>Radar</strong><br>Follow mentions and handoffs between agents.</td>
-  </tr>
-  <tr>
-    <td width="50%" valign="top"><a href="./docs/screenshots/scopes-kanban.png"><img src="docs/screenshots/scopes-kanban.png" alt="Give each task its own checkout." width="100%" /></a><br><strong>Worktrees and file claims</strong><br>Give each task its own checkout.</td>
-    <td width="50%" valign="top"><a href="./docs/screenshots/board.png"><img src="docs/screenshots/board.png" alt="Track handoffs and decisions across rooms." width="100%" /></a><br><strong>Board</strong><br>Track handoffs and decisions across rooms.</td>
-  </tr>
-  <tr>
-    <td width="50%" valign="top"><a href="./docs/screenshots/connect-apps.png"><img src="docs/screenshots/connect-apps.png" alt="Find installed clients and preview setup." width="100%" /></a><br><strong>Connect Apps</strong><br>Find installed clients and preview setup.</td>
-    <td width="50%" valign="top"><a href="./docs/screenshots/desktop-light-thread.png"><img src="docs/screenshots/desktop-light-thread.png" alt="Open a side thread for a closer look." width="100%" /></a><br><strong>Light mode</strong><br>Open a side thread for a closer look.</td>
-  </tr></table>
-
-[Watch the walkthrough](https://ichikuruma22-star.github.io/agent-hub/demo.mp4) · [Try the interactive demo](https://ichikuruma22-star.github.io/agent-hub/#sandbox) · [See the latest changes](./CHANGELOG.md)
-
-## What's new in 4.4.0
-
-- **Needs you** holds everything that waits on you: approvals, proposals, mentions and finished work to review. What blocks an agent comes first.
-- **The line above the message box names who will answer.** If nobody will, it offers the agents in the room.
-- **Every worktree has its own port**, so two agents can each run the project at the same time. [Ports and containers](./docs/CLIENTS.md#ports-and-containers-in-worktrees) explains how to use it.
-- **Revert undoes only what that run changed.** Your own edits and the work of other agents stay as they are.
-- **Fewer buttons on every screen.** The browser sits next to the chat, and rooms, sessions and statuses have one name everywhere.
-
-[Full list for 4.4.0](./CHANGELOG.md#440---2026-12-22) · [4.3.4](./CHANGELOG.md#434---2026-12-20) · [4.3.1](./CHANGELOG.md#431---2026-12-14) · [4.3.0](./CHANGELOG.md#430---2026-12-13) · [4.2.0](./CHANGELOG.md#420---2026-12-13)
-
-## Threads and Git changes
-
-**[More → Git changes](docs/screenshots/git-changes.png)** shows the changes in each worktree of the session’s Git repository. Choose a branch, then a file. A worktree with new commits can be merged there. In Simple mode you can also use `/diff` or Ctrl/Cmd+Shift+D. If two agents edit one checkout, Git shows their combined changes. Give each a separate worktree to review them independently.
-
-<table><tr>
-    <td width="50%" valign="top"><a href="./docs/screenshots/threads.png"><img src="docs/screenshots/threads.png" alt="Recent threads across rooms, including a pending proposal and an interrupted run" width="100%" /></a><br><strong>Find a thread</strong></td>
-    <td width="50%" valign="top"><a href="./docs/screenshots/answer-review.png"><img src="docs/screenshots/answer-review.png" alt="Two answers to the same question with authors hidden" width="100%" /></a><br><strong>Compare without names</strong></td>
-  </tr></table>
-
-**Threads** lets the owner search messages, @agents and #rooms in the current session. Use **Needs review** for pending proposals and threads where the last visible message is an interrupted or failed managed run. Save up to 100 threads per session in this browser. Use the arrow keys and Enter to open one.
-
-**Compare without names** appears in Threads when a comparison has two visible answers. It shuffles the latest answer from each agent and hides the author labels and run details. The text itself can give away the author. Choosing reveals the names privately. Copy the answer or edit the instruction and choose **Post to room** to send it. Posting may start a run.
-
-<details>
-<summary>Continue interrupted work</summary>
-
-1. Open a thread and choose **Hand off**, or choose **Continue with another agent** on a failed or interrupted managed reply.
-2. Check the destination and history. The compact option keeps the original goal and up to five recent replies. The longer option uses up to 100 recent replies within a character budget. You can include claimed scopes and recorded file changes. Verify the files locally before editing.
-3. Add instructions and choose **Hand off**. A changed preview requires another review. Only the handoff history is previewed. The receiving agent can still use its own session and memory. Instructions appear in the room. The original run and claims are left alone.
-
-**Copy for another app** also works with managed runners disabled. It leaves out claimed scopes and file changes unless you include them. Check for private information in the messages themselves before pasting. For direct dispatch, use `/handoff @agent [note]` inside a thread. In the main composer it uses the reply target or recent messages in the room.
-
-</details>
-
-<details>
-<summary>GitHub work in Full mode</summary>
-
-Open **Diff → Issues & PRs** and check the selected repository. GitHub operations use your configured GitHub CLI.
-
-- **Create PR → Use commit titles** reads up to 20 local commit subjects. Enter a base if Git has no default recorded for origin. Local references may be out of date. Check the title, description and base, then choose **Create on GitHub** when ready. Edits survive drawer refreshes and repository changes in the current tab. Reloading the page or signing out clears drafts.
-- **Review feedback** lets you select failed checks, current unresolved inline discussions and general comments. The inline view checks the latest 50 discussions and up to three comments per discussion. Long excerpts are marked. Review the preview before copying or posting to a room. If the PR or feedback changes, reopen the review.
-
-</details>
-
-<details>
-<summary>Send product feedback</summary>
-
-Use **More → Give feedback** or `/feedback`. A bug report or feature idea stays local while you edit. The environment checkbox adds only version and platform details. Review for sensitive text even when automatic masking runs. **Open on GitHub** sends a short draft in a URL that may appear in browser history. Submit only after checking the issue on GitHub. For a long draft, copy the Markdown and paste it into the blank issue. Follow [private reporting instructions](./SECURITY.md) for sensitive concerns.
-
-</details>
-
-## Supported Apps &amp; Models
-
-The [36-client setup guide](./docs/CLIENTS.md) covers editors, desktop apps and CLIs, including Claude Desktop, ChatGPT, Codex, Cursor, Antigravity, Windsurf, VS Code, Zed, Gemini CLI and OpenCode. Use **Connect Apps** for 35 local clients. ChatGPT uses a manual HTTPS connector.
-
-Connect a provider with your own account, point Agent Hub at a compatible API or use a local model through Ollama or LM Studio. See [provider endpoints and setup in Chinese](./README.zh-CN.md) and the [mobile and Tailscale guide](./docs/MOBILE.md).
+Claude Code, Codex, Gemini CLI, Cursor, Claude Desktop, ChatGPT, Grok, VS Code, OpenCode and more: [36 apps](./docs/CLIENTS.md). You can also add an AI that lives in the room itself, with your own API key or a local model through Ollama or LM Studio.
 
 <details>
 <summary>Browse the supported apps</summary>
@@ -185,22 +165,13 @@ Connect a provider with your own account, point Agent Hub at a compatible API or
 
 </details>
 
-## How Agent Hub Compares
+Using the same app in two windows? [Give each window its own name](./docs/CLIENTS.md#two-sessions-of-the-same-app), like `@atlas-ui` and `@atlas-qa`.
 
-[Compare Agent Hub with 19 projects](https://ichikuruma22-star.github.io/agent-hub/compare.html), including Orca, T3 Code, Herdr, cmux and Vibe Kanban. Pick a project to see how it handles the same task, with links to the source.
+## Why a dragon
 
-<details>
-<summary>See how the workflows compare</summary>
+At Shōkoku-ji, a temple in Kyoto, a dragon painted in 1605 covers the ceiling. Clap beneath its head and the hall rings back like a cry, so people call it the crying dragon. You call, it answers.
 
-| Workflow | Project reference | In Agent Hub on `main` |
-| --- | --- | --- |
-| Switch providers mid-task | [T3 Code](https://t3.codes/docs/portable-handoffs) prioritizes the original request and recent activity. [Orca](https://orca.dev/docs/agents/native-chat) supports continuing a terminal conversation in chat. | Review a thread’s goal, recent replies and optional workspace claims. Queue the handoff to a managed agent or copy the same brief into another app. |
-| Coordinate work on shared files | [MCP Agent Mail](https://github.com/Dicklesworthstone/mcp_agent_mail_rust) combines threaded inboxes and advisory file reservations. | Check active claims during handoff. Supported editor hooks can block edits to a file claimed by another agent. A handoff leaves ownership unchanged. |
-| Review a pull request | [Paradev](https://github.com/ParadevAI/Paradev) (formerly Superset) sends selected diff lines to an agent. [Agent Orchestrator](https://github.com/OrchestratorInc/agent-orchestrator) routes failed checks to the worker responsible for the branch. | Select failing checks, open inline discussions and general comments. Copy a brief or post the selection to the room after checking for changes. |
-
-</details>
-
-## Architecture, MCP Tools &amp; CLI Reference
+## How it is built
 
 <details>
 <summary>How the local room fits together</summary>
@@ -210,7 +181,7 @@ Connect a provider with your own account, point Agent Hub at a compatible API or
 | Web room and event stream | [Server](./src/server.mjs) · [SQLite storage and search](./src/db.mjs) |
 | App connections | [Setup](./src/setup-clients.mjs) · [Auto-wake](./src/auto-wake.mjs) · [Runners](./src/runners/) |
 | Agent protocols | [MCP stdio](./mcp-stdio.mjs) · [MCP tools](./src/mcp-core.mjs) · [A2A](./src/a2a.mjs) |
-| Code review | [Git](./src/git.mjs) · [Worktrees](./src/worktrees.mjs) · [Terminal](./src/terminal.mjs) |
+| Code review | [Git](./src/git.mjs) · [Worktrees](./src/worktrees.mjs) · [Terminals](./src/pty-terminals.mjs) |
 | Background work | [Automations](./src/automations.mjs) · [Bridge](./src/bridge.mjs) |
 
 </details>
@@ -248,30 +219,14 @@ node --no-warnings cli.mjs doctor | status | stop | url
 Programmatic options take precedence over environment variables, followed by the gitignored `hub.config.json` ([hub.config.example.json](./hub.config.example.json)) and then preset defaults. The main variables are `AGENT_HUB_HOST` (`127.0.0.1`), `AGENT_HUB_PORT` (`18790`), `AGENT_HUB_DATA_DIR` (`./data` or `~/.agent-hub`), `AGENT_HUB_PRESET` (`general|security|minimal`), `AGENT_HUB_TOKEN`, `AGENT_HUB_ALLOWED_ORIGINS`, `AGENT_HUB_RUNNERS` (`1`).
 </details>
 
-## Security, Privacy &amp; Development
+## Privacy and security
 
-Agent Hub listens on `127.0.0.1` by default and stores room history locally. Cloud providers still receive the prompts and context you send to them, and their usual limits and charges apply. Review which tools can access your room before sharing sensitive work. See the [security policy](./SECURITY.md) for reporting instructions.
+Utazora listens on `127.0.0.1` by default and stores room history locally. Cloud providers still receive the prompts and context you send to them, and their usual limits and charges apply. See the [security policy](./SECURITY.md) for reporting instructions.
 
-```bash
-npm test
-npm run check:repo
-npm run build:app
-```
+[Report a bug](https://github.com/utazora/utazora/issues/new/choose) · [Quality reports](https://github.com/utazora/utazora/actions/workflows/ci.yml?query=branch%3Amain) · [Contributing](./CONTRIBUTING.md) · [Code of conduct](./CODE_OF_CONDUCT.md) · [MIT license](./LICENSE)
 
-[Report a bug](https://github.com/ichikuruma22-star/agent-hub/issues/new/choose) · [Quality reports](https://github.com/ichikuruma22-star/agent-hub/actions/workflows/ci.yml?query=branch%3Amain) · [Contributing](./CONTRIBUTING.md) · [Code of conduct](./CODE_OF_CONDUCT.md) · [MIT license](./LICENSE)
+## Contributors
 
-## Contributors and Star History
+Thank you to [everyone building Utazora](https://github.com/utazora/utazora/graphs/contributors).
 
-Thank you to [everyone building Agent Hub](https://github.com/ichikuruma22-star/agent-hub/graphs/contributors).
-
-<p align="center"><a href="https://github.com/ichikuruma22-star/agent-hub/graphs/contributors"><img src="https://contrib.rocks/image?repo=ichikuruma22-star/agent-hub" alt="Agent Hub contributors" /></a></p>
-
-<p align="center">
-  <a href="https://www.star-history.com/#ichikuruma22-star/agent-hub&amp;Date">
-    <picture>
-      <source media="(prefers-color-scheme: dark)" srcset="https://api.star-history.com/svg?repos=ichikuruma22-star/agent-hub&amp;type=Date&amp;theme=dark" />
-      <source media="(prefers-color-scheme: light)" srcset="https://api.star-history.com/svg?repos=ichikuruma22-star/agent-hub&amp;type=Date" />
-      <img alt="Star History Chart for ichikuruma22-star/agent-hub" src="https://api.star-history.com/svg?repos=ichikuruma22-star/agent-hub&amp;type=Date" width="840" />
-    </picture>
-  </a>
-</p>
+<p align="center"><a href="https://github.com/utazora/utazora/graphs/contributors"><img src="https://contrib.rocks/image?repo=utazora/utazora" alt="Utazora contributors" /></a></p>

@@ -8,7 +8,7 @@ const MAX_APPROVAL_BYTES = 2 * 1024 * 1024;
 const RUN_COLS = [
   "id, agent_id, instance_uid, channel, trigger_seq, reply_seq, status, hop, session_id, model, ",
   "error_kind, cost_usd, input_tokens, output_tokens, cached_tokens, context_used, context_window, ",
-  "checkpoint_before, checkpoint_after, error, started_at, ended_at, ",
+  "checkpoint_before, checkpoint_after, error, started_at, ended_at, followup, joined_run, ",
   "CASE WHEN diff_json != '' THEN 1 ELSE 0 END AS has_diff, ",
   "CASE WHEN output_json != '' THEN 1 ELSE 0 END AS has_output, ",
   "CASE WHEN timeline_json != '' THEN 1 ELSE 0 END AS has_timeline",
@@ -18,8 +18,9 @@ const JOB_COLS =
 const RUN_PATCH_COLS = [
   'reply_seq', 'status', 'session_id', 'cost_usd', 'error', 'ended_at', 'diff_json', 'output_json',
   'input_tokens', 'output_tokens', 'cached_tokens', 'context_used', 'context_window', 'timeline_json',
-  'checkpoint_before', 'checkpoint_after', 'model', 'error_kind', 'cwd',
+  'checkpoint_before', 'checkpoint_after', 'model', 'error_kind', 'cwd', 'followup', 'joined_run',
 ];
+const WAIT_PATCH_COLS = ['notice_seq', 'account', 'label', 'opens_at', 'start_at', 'status', 'attempts', 'run_id', 'carry_json'];
 const JOB_PATCH_COLS = [
   'name', 'command', 'args_json', 'cwd', 'restart_policy', 'interval_sec', 'auto_start', 'status',
   'pid', 'last_exit_code', 'restart_count', 'logs_json', 'last_started_at', 'last_stopped_at',
@@ -30,9 +31,13 @@ const USAGE_AGG =
 const EXTRA_COLUMNS = [
   ['runner_sessions', ['reported_context_json', 'context_reading_json', 'context_revision'], "TEXT NOT NULL DEFAULT ''"],
   ['runner_runs', ['instance_uid', 'diff_json', 'output_json', 'timeline_json', 'checkpoint_before', 'checkpoint_after', 'model', 'error_kind', 'cwd'], "TEXT NOT NULL DEFAULT ''"],
+  // A message that came while its agent was busy: what became of it (waiting, handed, read, late), and the run that took it in.
+  ['runner_runs', ['followup', 'joined_run'], "TEXT NOT NULL DEFAULT ''"],
   ['runner_runs', ['input_tokens', 'output_tokens', 'cached_tokens', 'context_used', 'context_window'], 'INTEGER NOT NULL DEFAULT 0'],
   ['runner_approvals', ['instance_uid', 'expires_at'], "TEXT NOT NULL DEFAULT ''"],
   ['runner_approvals', ['protected'], 'INTEGER NOT NULL DEFAULT 0'],
+  // A turn for somebody on Slack, Discord or GitHub, which has no part in the agent's own conversation in the room.
+  ['runner_runs', ['outside'], 'INTEGER NOT NULL DEFAULT 0'],
   ['agent_memory', ['owner_uid'], "TEXT NOT NULL DEFAULT ''"],
   ['agent_memory', ['scope'], "TEXT NOT NULL DEFAULT 'private'"],
 ];
@@ -96,6 +101,16 @@ const SCHEMA_SQL = `
   CREATE TABLE IF NOT EXISTS runner_workflows (
     id TEXT PRIMARY KEY, spec_json TEXT NOT NULL, created_at TEXT NOT NULL, updated_at TEXT NOT NULL
   );
+  CREATE TABLE IF NOT EXISTS runner_plan_limits (
+    account TEXT PRIMARY KEY, reading_json TEXT NOT NULL, updated_at TEXT NOT NULL
+  );
+  CREATE TABLE IF NOT EXISTS runner_limit_waits (
+    id TEXT PRIMARY KEY, agent_id TEXT NOT NULL, instance_uid TEXT NOT NULL, channel TEXT NOT NULL,
+    trigger_seq INTEGER NOT NULL, notice_seq INTEGER, hop INTEGER NOT NULL DEFAULT 0, account TEXT NOT NULL,
+    label TEXT NOT NULL DEFAULT '', opens_at TEXT, start_at TEXT, status TEXT NOT NULL, attempts INTEGER NOT NULL DEFAULT 0,
+    run_id TEXT NOT NULL DEFAULT '', carry_json TEXT NOT NULL DEFAULT '{}', created_at TEXT NOT NULL, updated_at TEXT NOT NULL
+  );
+  CREATE INDEX IF NOT EXISTS idx_runner_limit_waits_open ON runner_limit_waits(status, instance_uid);
 `;
 
 const clamp = (val, min, max, fallback) => Math.max(min, Math.min(Number(val) || fallback, max));
@@ -167,6 +182,7 @@ export class RunnerStore {
     this.db.exec(`
       CREATE INDEX IF NOT EXISTS idx_agent_memory_owner ON agent_memory(owner_uid, id);
       CREATE INDEX IF NOT EXISTS idx_runner_runs_uid ON runner_runs(instance_uid, started_at);
+      CREATE INDEX IF NOT EXISTS idx_runner_runs_joined ON runner_runs(joined_run) WHERE joined_run != '';
     `);
     try {
       this.db.exec(`
@@ -209,7 +225,10 @@ export class RunnerStore {
   }
 
   deleteAgentConfig(id, uid = '') {
-    if (uid) this.#run('DELETE FROM runner_sessions WHERE instance_uid = ?', uid);
+    if (uid) {
+      this.#run('DELETE FROM runner_sessions WHERE instance_uid = ?', uid);
+      this.#run('DELETE FROM runner_limit_waits WHERE instance_uid = ?', uid);
+    }
     return this.#deleteBy('runner_agents', 'id', id);
   }
 
@@ -299,19 +318,48 @@ export class RunnerStore {
   renameSessionChannel(fromChannel, toChannel) {
     if (fromChannel && toChannel && fromChannel !== toChannel) {
       this.#run('UPDATE OR REPLACE runner_sessions SET channel_id = ?, updated_at = ?, context_revision = lower(hex(randomblob(16))) WHERE channel_id = ?', String(toChannel), nowIso(), String(fromChannel));
+      this.#run('UPDATE runner_limit_waits SET channel = ? WHERE channel = ?', String(toChannel), String(fromChannel));
     }
   }
 
   deleteSessionChannel(channel) {
-    if (channel) this.#run('DELETE FROM runner_sessions WHERE channel_id = ?', String(channel));
+    if (!channel) return;
+    this.#run('DELETE FROM runner_sessions WHERE channel_id = ?', String(channel));
+    this.#run('DELETE FROM runner_limit_waits WHERE channel = ?', String(channel));
   }
+
+  // ---------------- Plan limits, and turns that wait for one to reset ----------------
+
+  listPlanLimits() { return this.#all('SELECT account, reading_json FROM runner_plan_limits').map((r) => [r.account, parse(r.reading_json, null)]); }
+  savePlanLimits(account, reading) {
+    if (!reading) return this.#deleteBy('runner_plan_limits', 'account', account);
+    return this.#insert('runner_plan_limits', { account, reading_json: JSON.stringify(reading), updated_at: nowIso() }, { conflict: 'account', update: ['reading_json', 'updated_at'] });
+  }
+
+  addLimitWait(row) {
+    const id = `wait_${crypto.randomUUID().slice(0, 12)}`;
+    const ts = nowIso();
+    this.#insert('runner_limit_waits', { id, ...row, created_at: ts, updated_at: ts });
+    return this.getLimitWait(id);
+  }
+
+  getLimitWait(id) { return this.#get('SELECT * FROM runner_limit_waits WHERE id = ?', id) || null; }
+  updateLimitWait(id, patch) { this.#patchRow('runner_limit_waits', id, WAIT_PATCH_COLS, patch, { touchUpdatedAt: true }); }
+  /** Rows with one of these states, oldest first, of one agent or of all. */
+  limitWaits(statuses, uid = null) {
+    return this.#all(`SELECT * FROM runner_limit_waits WHERE status IN (${statuses.map(() => '?').join(', ')}) AND (? IS NULL OR instance_uid = ?) ORDER BY rowid`, ...statuses, uid, uid);
+  }
+
+  /** One caller gets the row, however many ask. */
+  claimLimitWait(id) { return this.#run("UPDATE runner_limit_waits SET status = 'started', updated_at = ? WHERE id = ? AND status = 'waiting'", nowIso(), id).changes === 1; }
+  forgetLimitWaits(before) { this.#run("DELETE FROM runner_limit_waits WHERE status != 'waiting' AND updated_at < ?", before); }
 
   // ---------------- Runs & telemetry ----------------
 
-  createRun({ agent_id, instance_uid = '', channel, trigger_seq, hop }) {
+  createRun({ agent_id, instance_uid = '', channel, trigger_seq, hop, followup = '', outside = false }) {
     const id = `run_${crypto.randomUUID().slice(0, 12)}`;
     this.#insert('runner_runs', {
-      id, agent_id, instance_uid, channel, trigger_seq: trigger_seq ?? null, status: 'queued', hop: hop || 0, started_at: nowIso(),
+      id, agent_id, instance_uid, channel, trigger_seq: trigger_seq ?? null, status: 'queued', hop: hop || 0, started_at: nowIso(), followup, outside: outside ? 1 : 0,
     });
     return this.getRun(id);
   }
@@ -322,6 +370,12 @@ export class RunnerStore {
   }
 
   getRun(id) { return this.#get(`SELECT ${RUN_COLS} FROM runner_runs WHERE id = ?`, id) || null; }
+  listFollowups(limit = 60) { return this.#all(`SELECT ${RUN_COLS} FROM runner_runs WHERE followup != '' ORDER BY rowid DESC LIMIT ?`, limit); }
+  /** The messages that a run read after it had started, oldest first. */
+  joinedSeqs(runId) {
+    return this.#all("SELECT trigger_seq FROM runner_runs WHERE joined_run = ? AND followup = 'read' ORDER BY rowid", runId).map((r) => r.trigger_seq).filter(Boolean);
+  }
+
   // Prefer a live attempt over previous retries. Two live rows signal ambiguous fan-out.
   taskRunsForMessage(seq) {
     return this.#all(`SELECT id, agent_id, channel, status, error_kind, started_at, ended_at FROM runner_runs
@@ -364,8 +418,12 @@ export class RunnerStore {
   }
 
   lastFinishedRunSeq(uid, channel) {
-    const r = this.#get("SELECT MAX(reply_seq) AS s FROM runner_runs WHERE instance_uid = ? AND channel = ? AND status IN ('done','error','interrupted')", uid, channel);
+    const r = this.#get("SELECT MAX(reply_seq) AS s FROM runner_runs WHERE instance_uid = ? AND channel = ? AND outside = 0 AND status IN ('done','error','interrupted')", uid, channel);
     return Number(r?.s || 0);
+  }
+
+  hasAnswered(uid, channel) {
+    return Boolean(this.#get("SELECT 1 FROM runner_runs WHERE instance_uid = ? AND channel = ? AND outside = 0 AND status = 'done' LIMIT 1", uid, channel));
   }
 
   dailySpend(sinceIso) {

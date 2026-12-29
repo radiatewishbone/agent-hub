@@ -227,6 +227,16 @@ test('Voice PTT, pronunciation aliases, and spoken @agent routing', () => {
     'fix the map',
   );
 
+  // Word fixes also find a word where the language writes no space, but never a part of a longer word
+  const heard = [['クロード', '@claude'], ['克劳德', '@claude'], ['클로드', '@claude'], ['клод', '@claude'], ['cloud', '@claude']].map(([from, to]) => ({ from, to }));
+  for (const [said, fixed] of [
+    ['クロードこれを見て', '@claude これを見て'], ['マクロードさん', 'マクロードさん'],
+    ['请克劳德看一下', '请 @claude 看一下'],
+    ['클로드가 고쳐줘', '@claude 가 고쳐줘'], ['안클로드', '안클로드'],
+    ['спроси клод сейчас', 'спроси @claude сейчас'], ['клодович', 'клодович'],
+    ['cloud, fix it', '@claude, fix it'], ['a cloudy day', 'a cloudy day'],
+  ]) assert.equal(applyVoicePostProcess(said, { aliases: heard, agentHandles: [], autoRouteAgents: false }), fixed);
+
   // composeVoiceDraft preserves pre-existing multi-line draft & code blocks untouched
   const multilineBase = 'Error log:\nline 1 with sonnet literal\nline 2\n';
   const composed = composeVoiceDraft(multilineBase, 'hey astrid fix the crate sonnet', {
@@ -322,7 +332,7 @@ test('Coalesced sound cues, /stop all, /ram slash commands, and RAM renderer', (
     policy: { concurrency_cap: 1, memory_paused: false, auto_hibernated_total: 2, auto_browser_closed_total: 1 },
     recent_actions: [{ ts: new Date().toISOString(), detail: 'Hibernated <script>alert(1)</script>' }],
   });
-  assert.match(html, /Windows Commit/);
+  assert.match(html, /With the page file/);
   assert.match(html, /Active \(protected\)/);
   assert.doesNotMatch(html, /<script>alert\(1\)<\/script>/);
 });

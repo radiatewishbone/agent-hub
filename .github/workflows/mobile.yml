@@ -61,7 +61,7 @@ jobs:
         run: npm install -g @tauri-apps/cli@2.13.0
       - name: Initialize Tauri Android wrapper
         working-directory: mobile
-        run: tauri android init --ci
+        run: tauri android init --ci && tauri icon ../brand/phone-icon.json
       - name: Stage the Android activity with system window insets
         run: node scripts/prepare-mobile.mjs --android
       - name: Build installable Android ARM64 APK
@@ -70,8 +70,11 @@ jobs:
       - name: Collect APK and generate SHA-256 checksum
         shell: bash
         run: |
+          shopt -s globstar
           mkdir -p mobile-dist/android
-          find mobile/gen/android/app/build/outputs/apk -type f -name '*.apk' -exec cp -v {} mobile-dist/android/ \;
+          apk=(mobile/gen/android/app/build/outputs/apk/**/*.apk)
+          test "${#apk[@]}" = 1
+          cp -v "${apk[0]}" mobile-dist/android/Utazora-Android-ARM64.apk
           node -e "
             const fs = require('node:fs');
             const path = require('node:path');
@@ -87,7 +90,7 @@ jobs:
           cat mobile-dist/android/SHA256SUMS.txt
       - uses: actions/upload-artifact@v7
         with:
-          name: Agent-Hub-Android-ARM64
+          name: Utazora-Android-ARM64
           path: mobile-dist/android/*
           if-no-files-found: error
 
@@ -121,7 +124,7 @@ jobs:
         run: npm install -g @tauri-apps/cli@2.13.0
       - name: Initialize Tauri iOS wrapper
         working-directory: mobile
-        run: tauri ios init --ci
+        run: tauri ios init --ci && tauri icon ../brand/phone-icon.json
       - name: Build unsigned iOS Simulator bundle
         working-directory: mobile
         run: tauri ios build --ci --target aarch64-sim --debug
@@ -135,12 +138,12 @@ jobs:
             find mobile/gen/apple/build -maxdepth 4 || true
             exit 1
           fi
-          ditto -c -k --sequesterRsrc --keepParent "$APP_PATH" mobile-dist/ios/Agent-Hub-iOS-Simulator.app.zip
-          shasum -a 256 mobile-dist/ios/Agent-Hub-iOS-Simulator.app.zip | sed 's|mobile-dist/ios/||' > mobile-dist/ios/SHA256SUMS.txt
+          ditto -c -k --sequesterRsrc --keepParent "$APP_PATH" mobile-dist/ios/Utazora-iOS-Simulator.app.zip
+          shasum -a 256 mobile-dist/ios/Utazora-iOS-Simulator.app.zip | sed 's|mobile-dist/ios/||' > mobile-dist/ios/SHA256SUMS.txt
           cat mobile-dist/ios/SHA256SUMS.txt
       - uses: actions/upload-artifact@v7
         with:
-          name: Agent-Hub-iOS-Simulator
+          name: Utazora-iOS-Simulator
           path: mobile-dist/ios/*
           if-no-files-found: error
 
@@ -172,5 +175,5 @@ jobs:
           if gh release view "$TAG" >/dev/null 2>&1; then
             gh release upload "$TAG" mobile-release/* --clobber
           else
-            gh release create "$TAG" mobile-release/* --title "Agent Hub $TAG" --generate-notes || gh release upload "$TAG" mobile-release/* --clobber
+            gh release create "$TAG" mobile-release/* --title "Utazora $TAG" --generate-notes || gh release upload "$TAG" mobile-release/* --clobber
           fi
