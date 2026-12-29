@@ -58,11 +58,11 @@ async function site(t, hubPort) {
         document.getElementById('b').onclick = () => { document.getElementById('out').textContent = String(confirm('Delete it?')); };`),
     };
     if (req.url === '/nothing') return res.writeHead(204).end();
-    if (req.url.startsWith('/login')) pages[req.url] = PAGE('<form action="/login"><input class="at" name="p" type="password" style="top:40px"></form>', "console.error('at ' + location.href); fetch('/gone' + location.search)");
+    const login = req.url.startsWith('/login') && PAGE('<form action="/login"><input class="at" name="p" type="password" style="top:40px"></form>', "console.error('at ' + location.href); fetch('/gone' + location.search)");
     if (req.url === '/bounce') return res.writeHead(302, { Location: `${hub}/bounced` }).end();
     if (req.url === '/file.zip') return res.writeHead(200, { 'Content-Type': 'application/zip', 'Content-Disposition': 'attachment' }).end('zip');
-    res.writeHead(pages[req.url] ? 200 : 404, { 'Content-Type': 'text/html' });
-    return res.end(pages[req.url] || '');
+    res.writeHead(login || pages[req.url] ? 200 : 404, { 'Content-Type': 'text/html' });
+    return res.end(login || pages[req.url] || '');
   });
   await new Promise((resolve) => { server.listen(0, '127.0.0.1', resolve); });
   t.after(() => { server.closeAllConnections(); server.close(); });
@@ -205,9 +205,8 @@ test('a photo of one part, or of the whole page, never shows in the live picture
   const view = await watch(r);
   await r.call('POST', '/api/browser/open', { url: r.shop.url });
   await until(() => view.last('page')?.title === 'Shop', 'the page');
-  let seen = await still(view);
-  const [width, ...real] = await small(r, view.frames.at(-1));
-  assert.ok(width >= 2558, `a page that stands still is as sharp as the panel asked for, not ${width}`);
+  let seen, width, real; // the first picture may be a smaller one, and a slow computer takes its time for the sharp one
+  await until(async () => { seen = await still(view); [width, ...real] = await small(r, view.frames.at(-1)); return width >= 2558; }, 'a page that stands still to be as sharp as the panel asked for');
   for (const y of [60, 120, 180, 240]) {
     const { body } = await r.call('POST', '/api/browser/inspect', { x: 60, y });
     assert.ok(body.cropDataUrl, 'the part itself is there');

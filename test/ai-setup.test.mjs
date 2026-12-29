@@ -32,7 +32,8 @@ function freshComputer(t, plan = {}) {
   const set = (next) => fs.writeFileSync(path.join(home, 'plan.json'), JSON.stringify(next));
   set(plan);
   fs.writeFileSync(env.FAKE_SIGNED_OUT_FILE, 'claude codex kimi grok');
-  const ran = () => { try { return fs.readFileSync(path.join(home, 'ran.log'), 'utf8').trim().split('\n').map((l) => ({ pid: Number(l.split(' ')[0]), command: l.slice(l.indexOf(' ') + 1) })); } catch { return []; } };
+  // Only whole lines: the file is there a moment before its first line is, and an empty one would be process 0, which always runs.
+  const ran = () => { try { return fs.readFileSync(path.join(home, 'ran.log'), 'utf8').split('\n').slice(0, -1).map((l) => ({ pid: Number(l.split(' ')[0]), command: l.slice(l.indexOf(' ') + 1) })); } catch { return []; } };
   return { home, env, set, ran, ends, shellFor: () => ({ file: process.execPath, prefixArgs: [FAKE] }) };
 }
 
@@ -271,6 +272,7 @@ test('On Windows the real PowerShell runs the installer, and Cancel ends all of 
   const server = http.createServer((req, res) => res.end(scripts[req.url]));
   await new Promise((r) => server.listen(0, '127.0.0.1', r));
   t.after(() => server.close());
+  const SLOW = 180_000; // one start of PowerShell takes up to a minute on GitHub's machines
   let script = '/bad';
   const setup = new AiSetup({
     env: pc.env,
@@ -284,12 +286,12 @@ test('On Windows the real PowerShell runs the installer, and Cancel ends all of 
   const job = () => setup.list().find((ai) => ai.id === 'claude').job;
   const run = async (next) => { script = next; await setup.start('claude', 'install'); };
   await run('/bad');
-  await until('the failure', () => job().state === 'failed', 60_000);
+  await until('the failure', () => job().state === 'failed', SLOW);
   assert.equal(job().error, 'There is no build for this computer');
   await run('/slow');
-  const pid = Number(await until('the slow script', () => fs.existsSync(path.join(pc.home, 'pid')) && fs.readFileSync(path.join(pc.home, 'pid'), 'utf8'), 60_000));
+  const pid = Number(await until('the slow script', () => fs.existsSync(path.join(pc.home, 'pid')) && fs.readFileSync(path.join(pc.home, 'pid'), 'utf8'), SLOW));
   await setup.cancel('claude');
   await until('its child to end', () => !alive(pid));
   await run('/ok');
-  await until('the install', () => job().state === 'done', 60_000);
+  await until('the install', () => job().state === 'done', SLOW);
 });
