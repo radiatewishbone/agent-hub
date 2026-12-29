@@ -255,6 +255,7 @@ struct HealthResponse {
     proof: Option<String>,
     pid: Option<u32>,
     version: Option<String>,
+    app_gone: bool,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -1085,6 +1086,11 @@ fn launch_and_wait_for_health(
         .env("AGENT_HUB_DATA_DIR", &data_dir)
         .env("AGENT_HUB_HOST", "127.0.0.1")
         .env("AGENT_HUB_PORT", spec.port.to_string())
+        // The room ends once this file is gone: nothing else ends it when somebody throws the app away.
+        .env(
+            "AGENT_HUB_APP_FILE",
+            env::var_os("APPIMAGE").map_or_else(|| server_script.clone(), PathBuf::from),
+        )
         .env_remove("AGENT_HUB_TOKEN")
         .env_remove("AGENT_HUB_CONFIG")
         .env_remove("AGENT_HUB_URL")
@@ -1179,10 +1185,10 @@ fn is_older_version(version: &str) -> bool {
     }
 }
 
-/// The room outlives the app window, so after an update the one from before may still run without its files.
-/// Only a room that proves it has this app's own token counts.
+/// The room outlives the app window, so after an update the one from before may still run without its files. So may one
+/// from before the app was moved, and it says so itself. Only a room that proves it has this app's own token counts.
 fn is_our_older_room(health: &HealthResponse, data_dir: &Path, nonce: &str) -> bool {
-    health.version.as_deref().is_some_and(is_older_version)
+    (health.app_gone || health.version.as_deref().is_some_and(is_older_version))
         && match (try_read_room_token(data_dir), health.proof.as_deref()) {
             (Some(token), Some(proof)) => verify_health_proof(&token, nonce, proof),
             _ => false,
@@ -1196,13 +1202,29 @@ fn replace_older_room(
     data_dir: &Path,
     on_restart: impl FnOnce(),
 ) -> bool {
+    stop_room(settings, runtime_paths, data_dir, on_restart)
+}
+
+/// Ends the room that came with this app. One in a folder of the person's own stays.
+pub fn stop_builtin_room(settings: &Settings, runtime_paths: &RuntimePaths) {
+    if let (None, Some(data_dir)) = (&settings.directory, runtime_paths.builtin_data_dir()) {
+        stop_room(settings, runtime_paths, &data_dir, || {});
+    }
+}
+
+fn stop_room(
+    settings: &Settings,
+    runtime_paths: &RuntimePaths,
+    data_dir: &Path,
+    before: impl FnOnce(),
+) -> bool {
     let Some((runtime_root, _)) = resolve_bundled_runtime(runtime_paths) else {
         return false;
     };
     let Some(node) = find_node_binary(node_candidate_paths(), runtime_paths) else {
         return false;
     };
-    on_restart();
+    before();
 
     // Lets the room finish what it is writing and end its AIs. It gives up by itself after some seconds.
     let runtime_root = strip_windows_verbatim_prefix(&runtime_root);
@@ -1447,6 +1469,7 @@ fn probe_health_with_timeout(
         proof,
         pid,
         version,
+        app_gone: health["app_gone"] == true,
     })
 }
 
@@ -2445,8 +2468,18 @@ mod tests {
             vec!["checking", "verifying", "signing_in", "connected"]
         );
 
-        // Clean shutdown verified via HMAC + PID check.
-        drop(guard);
+        // The uninstaller ends the built-in room, and never one in a folder of the person's own.
+        let own_folder = Settings {
+            directory: Some(config_dir.path().to_path_buf()),
+            ..guard.settings.clone()
+        };
+        stop_builtin_room(&own_folder, &runtime_paths);
+        assert!(probe_health_with_timeout(port, None, Duration::from_secs(2)).is_ok());
+        stop_builtin_room(&guard.settings, &runtime_paths);
+        assert!(
+            !data_dir.join("hub.pid").exists(),
+            "the room must end by itself, not be killed"
+        );
         assert!(matches!(
             probe_health_with_timeout(port, None, Duration::from_millis(300)),
             Err(ProbeError::NotRunning)
@@ -2614,17 +2647,27 @@ mod tests {
         let program = dir.path().join("agent-hub-desktop");
         let copied = Command::new("cp").arg("/bin/sleep").arg(&program).status();
         assert!(copied.unwrap().success());
+        fn soon(mut done: impl FnMut() -> bool) -> bool {
+            (0..100).any(|_| {
+                std::thread::sleep(Duration::from_millis(50));
+                done()
+            })
+        }
         let open = |image: &str| {
-            Command::new(&program)
+            let window = Command::new(&program)
                 .arg("60")
                 .env("APPIMAGE", image)
                 .spawn()
-                .unwrap()
+                .unwrap();
+            // Linux shows the variables of a program only a moment after it started.
+            let vars = format!("/proc/{}/environ", window.id());
+            assert!(soon(|| fs::read(&vars).is_ok_and(|all| !all.is_empty())));
+            window
         };
         let mut before = open("/apps/Utazora.AppImage");
         let mut other = open("/apps/Other.AppImage");
         close_other_windows(std::ffi::OsStr::new("/apps/Utazora.AppImage"));
-        let closed = before.try_wait().unwrap().is_some();
+        let closed = soon(|| before.try_wait().unwrap().is_some());
         let kept = other.try_wait().unwrap().is_none();
         for window in [&mut before, &mut other] {
             let _ = window.kill();
@@ -2742,8 +2785,20 @@ mod tests {
             proof: Some("0".repeat(64)),
             pid: Some(1),
             version: Some("4.4.0".to_owned()),
+            app_gone: true,
         };
         assert!(!is_our_older_room(&stranger, &data_dir, "00"));
+
+        // The app is moved: its room runs on without its files, until the app is opened where it is now.
+        stop_verified_local_hub(&guard.0, &guard.1);
+        fs::write(&config, text).unwrap();
+        let (_, moved_pid, _) = open(&old_paths);
+        assert_eq!(open(&new_paths).1, moved_pid);
+        let script = old_app.path().join("src").join("server.mjs");
+        fs::rename(&script, script.with_extension("moved")).unwrap();
+        let (_, pid, messages) = open(&new_paths);
+        assert_ne!(pid, moved_pid);
+        assert!(messages.iter().any(|m| m == "Restarting your local room…"));
 
         drop(guard);
         assert!(matches!(
