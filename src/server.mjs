@@ -72,6 +72,7 @@ import { createChecks } from './checks.mjs';
 import { branchPull, listIssues, listPulls, openNewPull, readFeedback } from './pull-requests.mjs';
 import { quoted } from './pull-watch.mjs';
 import { ONBOARDING_STARTERS } from './public/assets/starters.js';
+import { createOpenSessions } from './open-sessions.mjs';
 import { createPastSessions, parseSessionKey, PAST_SESSION_APPS, sessionHome, sessionHomeId, sessionHomes } from './past-sessions.mjs';
 import { accountEnv, accountFolder } from './runners/plan-limits.mjs';
 import { ACP_PRESETS, CLI_PRESETS, MODEL_PRESETS } from './runners/presets.mjs';
@@ -1193,8 +1194,9 @@ function createOwnedHubServer(options, config, roomLock) {
   let runner = null;
   let autoWake = null;
   let computerUse = null;
+  let openSessions = null;
 
-  function getAttentionPayload({ agent = config.defaultHuman, workspaceId = null, approvals = true } = {}) {
+  function getAttentionPayload({ agent = config.defaultHuman, workspaceId = null, approvals = true, windows = true } = {}) {
     const cleanAgent = normalizeAgent(agent || config.defaultHuman, config.aliases) || config.defaultHuman;
     const summary = db.getAttentionSummary(cleanAgent, { workspaceId: cleanWorkspaceId(workspaceId) });
     let runnerApprovals = [];
@@ -1203,12 +1205,14 @@ function createOwnedHubServer(options, config, roomLock) {
     }
     const computerApprovals = approvals && computerUse ? computerUse.listPendingApprovals() : [];
     const outsideAnswers = approvals && outside ? outside.pendingAnswers(cleanWorkspaceId(workspaceId)) : [];
+    const openAsks = windows && openSessions ? openSessions.held() : [];
     return {
       ...summary,
       runner_approvals: runnerApprovals,
       computer_approvals: computerApprovals,
       outside_answers: outsideAnswers,
-      count: summary.count + runnerApprovals.length + computerApprovals.length + outsideAnswers.length,
+      open_sessions: openAsks,
+      count: summary.count + runnerApprovals.length + computerApprovals.length + outsideAnswers.length + openAsks.length,
     };
   }
 
@@ -1351,7 +1355,14 @@ function createOwnedHubServer(options, config, roomLock) {
     return broadcastPostedMessage(message, { wake, forceWake, skipAutoWake, deferDelivery });
   }
 
+  /** Rooms opened to answer a question from another window: channel to the id of that question. It stays in Needs You until the first message there. */
+  const openedToAnswer = new Map();
+
   function broadcastPostedMessage(message, { wake = true, forceWake = false, skipAutoWake = false, deferDelivery = false } = {}) {
+    if (openedToAnswer.has(message.channel) && message.sender === config.defaultHuman) {
+      void openSessions.later(openedToAnswer.get(message.channel));
+      openedToAnswer.delete(message.channel);
+    }
     const isSealedBlindReply = message.meta?.blind_sealed === true;
     const canWake = wake && !isSealedBlindReply;
     let bus_delivered = [];
@@ -1698,6 +1709,23 @@ function createOwnedHubServer(options, config, roomLock) {
     homes: () => sessionHomes({ ...appHomes, agents: [...managedConfigs(), ...(accounts?.all() || []).map((a) => accounts.cliOf(a))] }),
   });
   const agentSessionHome = (c) => sessionHomeId(sessionHome(c.provider, { ...appHomes, own: c.env }));
+  openSessions = createOpenSessions({
+    // Only the room itself and a server with a home folder of its own look at windows. Another test never sees the real ones.
+    past: options.waitForRoom || options.setupHomeDir ? pastSessions : null,
+    canAnswer: (claudeDir) => getHooksStatus({ ...userHooksOpts(), claudeDir }).clients['claude-code'].answersHere,
+    store: { load: () => [readHubMetaJson('open_sessions_later')].flat().filter((id) => typeof id === 'string'), save: (ids) => writeHubMetaJson('open_sessions_later', ids) },
+    changed: () => { if (!hubClosed) broadcastAttention(); },
+    notify: (row) => {
+      broadcastEvent('open_session_asks', { row }, null, true);
+      dispatchWebPush('approval', {
+        title: `${row.kind === 'question' ? 'Question from' : 'Approval needed ·'} ${row.app}${row.folder ? ` in ${row.folder}` : ''}`,
+        body: row.questions?.[0]?.question || row.input?.what || row.tool_name || 'A plan is ready',
+        tag: `ahub-${row.id}`,
+      });
+    },
+    watched: () => [...sseClients.values()].some((client) => client.local),
+    ...options.openSessions,
+  });
 
   if (config.runners.enabled) {
     const runnerEnv = options.runnerEnv || process.env;
@@ -1722,9 +1750,10 @@ function createOwnedHubServer(options, config, roomLock) {
         if (sameHome && free) db.setChannelOrigin(channel, { state: 'linked', claimed_by: c.uid });
         return {
           app: PAST_SESSION_APPS[origin.provider], cwd: origin.cwd, last_seq: origin.last_seq,
-          session_id: sameHome && free ? origin.session_id : '', elsewhere: free && !sameHome && origin.provider === c.provider,
+          session_id: sameHome && free ? origin.session_id : '', window_open: sameHome && free && origin.provider === 'claude' && await openSessions.isOpen(origin.session_id), elsewhere: free && !sameHome && origin.provider === c.provider,
         };
       },
+      projectFolder: roomFolder,
       resolveWorktreeCwd: async ({ channel, config: c }) => {
         if (!channel) return null;
         const binding = db.getChannelWorktree(channel);
@@ -2996,6 +3025,20 @@ function createOwnedHubServer(options, config, roomLock) {
     }
   };
 
+  /** Claude Code reads the answer when the reply ends. The spaces before it keep a connection alive that waits for a person. */
+  async function holdQuestion(res, said) {
+    const gone = new AbortController();
+    res.on('close', () => gone.abort());
+    res.writeHead(200, { 'Content-Type': 'application/json; charset=utf-8', 'Cache-Control': 'no-store' });
+    res.write(' ');
+    const beat = setInterval(() => { try { res.write(' '); } catch { gone.abort(); } }, 20_000);
+    try {
+      const answer = await openSessions.ask(said, { signal: gone.signal });
+      if (!res.destroyed) res.end(JSON.stringify(answer));
+    } finally { clearInterval(beat); }
+    return true;
+  }
+
   const HOOK_METHODS = {
     '/api/hooks/claude': 'handleClaudeHook',
     '/api/hooks/cursor': 'handleCursorHook',
@@ -3161,7 +3204,12 @@ function createOwnedHubServer(options, config, roomLock) {
         return jsonDone(415, { error: 'Hook endpoints require Content-Type: application/json' });
       }
       const sp = urlObj.searchParams;
-      return jsonDone(200, autoWake[hookMethod](await readJsonBody(req, 256 * 1024), {
+      const said = await readJsonBody(req, 256 * 1024);
+      if (hookMethod === 'handleClaudeHook') {
+        if (said?.hook_event_name === 'PermissionRequest') return holdQuestion(res, said);
+        openSessions.settle(said);
+      }
+      return jsonDone(200, autoWake[hookMethod](said, {
         agent: sp.get('agent') || '', event: sp.get('event') || '', sessionId: sp.get('session_id') || '',
       }));
     }
@@ -3391,7 +3439,7 @@ function createOwnedHubServer(options, config, roomLock) {
         })
       : null;
     openSseStream(req, res, { onClose: () => { sseClients.delete(res); unregisterPush?.(); }, intervalMs: 20000 });
-    sseClients.set(res, { actor, boundAgent, window: sp.get('window') === 'desktop' });
+    sseClients.set(res, { actor, boundAgent, window: sp.get('window') === 'desktop', local: actor === 'human' && isDirectLoopbackRequest(req) });
 
     const sinceMatch = /^(\d+)(?::\d+)?$/.exec(String((sp.get('since_seq') ?? req.headers['last-event-id']) ?? '').trim());
     const sinceSeq = sinceMatch ? Number(sinceMatch[1]) : null;
@@ -4103,12 +4151,22 @@ function createOwnedHubServer(options, config, roomLock) {
       if (hookAction !== 'install' && hookAction !== 'uninstall') {
         throw new HttpError(400, `Unsupported hooks action '${hookAction}' (expected 'install' or 'uninstall')`);
       }
+      const onlyAnswers = body.only === 'answers', folders = hookClient === 'claude-code' ? await openSessions.folders() : new Map();
+      const claudeDir = onlyAnswers && body.home ? folders.get(String(body.home)) : '';
+      if (claudeDir === undefined) throw new HttpError(404, 'That account of Claude Code is not there any more');
       let result;
       try {
         result = applyHooksConfig({
-          ...userHooksOpts(), client: hookClient, action: hookAction,
-          includeAsyncRewake: body.includeAsyncRewake !== false, nodePath: process.execPath,
+          ...userHooksOpts(), client: hookClient, action: hookAction, claudeDir,
+          includeAsyncRewake: body.includeAsyncRewake !== false, onlyAnswers, nodePath: process.execPath,
         });
+        // Off is off, for the other accounts too.
+        if (hookAction === 'uninstall' && !onlyAnswers) {
+          for (const dir of folders.values()) {
+            const other = { ...userHooksOpts(), claudeDir: dir };
+            if (getHooksStatus(other).clients['claude-code'].answersHere) applyHooksConfig({ ...other, client: hookClient, action: hookAction, onlyAnswers: true });
+          }
+        }
       } catch (err) {
         throw new HttpError(400, err?.message || 'The hooks were not changed');
       }
@@ -4313,7 +4371,7 @@ function createOwnedHubServer(options, config, roomLock) {
       getAttentionPayload({
         agent: getTargetAgent(c, c.sp.get('agent') || '', config.defaultHuman),
         workspaceId: c.sp.get('workspace_id') || c.sp.get('workspaceId') || null,
-        approvals: c.actor !== 'teammate',
+        approvals: c.actor !== 'teammate', windows: c.actor === 'human',
       }),
     'POST /api/attention/read': async (c) => {
       const body = await readJsonBody(c.req);
@@ -4328,7 +4386,7 @@ function createOwnedHubServer(options, config, roomLock) {
       }
       const cursor = body?.channel ? db.setChannelCursor(targetAgent, body.channel, targetSeq) : db.setCursor(targetAgent, targetSeq);
       broadcastAttention();
-      return { ok: true, agent: targetAgent, cursor, ...getAttentionPayload({ agent: targetAgent, workspaceId, approvals: c.actor !== 'teammate' }) };
+      return { ok: true, agent: targetAgent, cursor, ...getAttentionPayload({ agent: targetAgent, workspaceId, approvals: c.actor !== 'teammate', windows: c.actor === 'human' }) };
     },
 
     'GET /api/mcp/traces': withNoTeammate('MCP protocol traces are limited to the room owner', (c) => {
@@ -5086,19 +5144,24 @@ function createOwnedHubServer(options, config, roomLock) {
       if (hubClosed || c.res.destroyed || c.res.writableEnded) return;
       const computer_approvals = computerUse ? computerUse.listPendingApprovals() : [];
       const outside_answers = outside.pendingAnswers();
+      // What a window on this computer says is for the owner at this computer. A question sent here on purpose follows them anywhere.
+      const elsewhere = c.actor === 'human' && isDirectLoopbackRequest(c.req) ? await openSessions.waiting() : [];
+      const open_sessions = [...openSessions.held(), ...elsewhere];
+      // What nobody can answer here does not press.
+      const said = open_sessions.filter((s) => s.kind === 'said' || s.kind === 'window').length;
       const usage = computeUsageWindowsPayload({ workspaceId: wsId });
       const { alerts: usage_alerts, generated_at: usage_generated_at } = usage;
       const paused = new Set(paused_agents.map((p) => `${p.agent}:${p.reason}_paused`));
       const extraAlerts = usage_alerts.filter((alert) => !paused.has(`${alert.agent_id}:${alert.kind}`));
       const blocked = pending_relays.length + pending_approvals.length + computer_approvals.length + pending_proposals.length + paused_agents.length
-        + outside_answers.length + unread_mentions.length + pending_acks.length;
+        + outside_answers.length + unread_mentions.length + pending_acks.length + open_sessions.length - said;
       // An expired lease is already free, so it stays in the list and out of the notices.
       const notices = expiring_leases.filter((cl) => !cl.expired).length + extraAlerts.length + blocked_claims.length;
       return {
         ok: true,
-        total_count: blocked + expiring_leases.length + extraAlerts.length + blocked_claims.length + ready_blind_rounds.length + unmerged_worktrees.length,
-        counts: { blocked, review: ready_blind_rounds.length + unmerged_worktrees.filter((wt) => !wt.in_progress).length, notices },
-        pending_relays, pending_approvals, computer_approvals, outside_answers, pending_proposals, unread_mentions, pending_acks, blocked_claims,
+        total_count: blocked + said + expiring_leases.length + extraAlerts.length + blocked_claims.length + ready_blind_rounds.length + unmerged_worktrees.length,
+        counts: { blocked, review: ready_blind_rounds.length + unmerged_worktrees.filter((wt) => !wt.in_progress).length, asked: said, notices },
+        pending_relays, pending_approvals, computer_approvals, outside_answers, open_sessions, pending_proposals, unread_mentions, pending_acks, blocked_claims,
         usage_alerts, usage_generated_at,
         ...(c.sp.get('include_usage_windows') === 'true' ? { usage_windows: usage } : {}),
         paused_agents, expiring_leases, ready_blind_rounds, unmerged_worktrees,
@@ -5253,6 +5316,28 @@ function createOwnedHubServer(options, config, roomLock) {
       const accountOf = new Map(await Promise.all((accounts?.all() || []).map(async (a) => [await sessionHomeId(a.folder), a.name])));
       return { sessions: sessions.map((s) => ({ ...s, app: PAST_SESSION_APPS[s.provider], account: accountOf.get(s.home) || '', room: rooms.get(s.key) || null })), next };
     }),
+    'POST /api/open-sessions/answer': withOwner(ownerApi('Answering your other AI windows'), async (c) => {
+      const { id, decision, answers, note } = await readJsonObject(c.req);
+      if (decision !== 'allow' && decision !== 'deny') throw new HttpError(400, 'decision must be allow or deny');
+      if (answers !== undefined && (!Array.isArray(answers) || answers.length > 8 || answers.some((a) => typeof a !== 'string'))) throw new HttpError(400, 'answers must be a list of texts');
+      const asked = await openSessions.answer(String(id || ''), { decision, answers, note: String(note || '').trim().slice(0, 2000) });
+      if (!asked) throw new HttpError(409, 'That was already answered in its own window');
+      // Everyone in the room can read what is kept, so only an answer about one of its projects is, and only when a window really asked.
+      const ours = asked.seen && [config.rootDir, ...db.listWorkspaces({ includeArchived: true }).map((w) => w.cwd)].some((dir) => dir && asked.cwd && sameFolder(dir, asked.cwd));
+      const kept = ours && decision === 'allow' && asked.kind === 'question' ? runner?.keptAnswers.keep({ questions: asked.questions, given: (_q, i) => answers?.[i], project_dir: asked.cwd }) : [];
+      runner?.passOn(kept);
+      return { ok: true, ...(kept?.length ? { kept_answers: kept } : {}) };
+    }),
+    'POST /api/open-sessions/later': withPastSessions(async (c) => {
+      const { id, undo } = await readJsonObject(c.req);
+      return { ok: await openSessions.later(String(id || ''), undo !== true) };
+    }),
+    'POST /api/kept-answers/undo': withOwner(ownerApi('Letting go of an answer'), async (c) => {
+      const { ids } = await readJsonObject(c.req);
+      if (!Array.isArray(ids) || ids.length > 8 || ids.some((id) => !Number.isInteger(id))) throw new HttpError(400, 'ids must be a list of note ids');
+      runner?.keptAnswers.undo(ids);
+      return { ok: true };
+    }),
     'GET /api/past-sessions/apps': withPastSessions(async () => ({
       apps: db.hasConversations() ? [] : (await pastSessions.apps()).map((p) => PAST_SESSION_APPS[p]), // offered on the first run only
     })),
@@ -5261,8 +5346,10 @@ function createOwnedHubServer(options, config, roomLock) {
       const id = parseSessionKey(body.key);
       if (!id) throw new HttpError(400, 'Choose a conversation first');
       const known = db.reopenOriginRoom(id);
+      const asked = String(body.asked || '');
       if (known) {
         broadcastChannels();
+        if (asked) openedToAnswer.set(known.name, asked);
         const holder = await pickPastSessionAgent(id, db.getChannelOrigin(known.name)?.claimed_by);
         return { channel: known, created: false, agent: holder?.id || callableApp(id.provider) };
       }
@@ -5277,6 +5364,7 @@ function createOwnedHubServer(options, config, roomLock) {
         ...id, app, cwd: past.cwd, title: past.title, workspace_id: wsId, messages, agent: agent?.id || id.provider,
         topic: `Continued from ${app}${past.cwd ? ` · ${past.cwd}` : ''}`, left_out: past.gone + past.messages.length - messages.length,
       });
+      if (asked) openedToAnswer.set(result.channel.name, asked);
       if (result.created && agent?.channels.length) runner.updateAgent(agent.id, { channels: [...agent.channels, result.channel.name] });
       broadcastChannels();
       return c.json(result.created ? 201 : 200, { ...result, agent: agent?.id || callableApp(id.provider) });
@@ -6528,6 +6616,7 @@ function createOwnedHubServer(options, config, roomLock) {
       remoteTunnel.close();
       pairingCodes.clear();
       autoWake?.close();
+      openSessions.close();
       bridge.stop();
       telegramBridge?.stop();
       await watchDone;

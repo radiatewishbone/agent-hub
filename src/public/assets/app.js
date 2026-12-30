@@ -74,6 +74,7 @@ import { bindSwarmGraphEvents, renderSwarmGraph } from './graph.js';
 import { createFolderPicker } from './folder-picker.js';
 import { createFollower } from './follow.js';
 import { hydrateIcons, iconSvg } from './icons.js';
+import { bindOpenSessions } from './open-sessions-ui.js';
 import { createThreadLibrary } from './thread-library.js';
 import { bindGitChanges } from './git-changes.js';
 import { askText, fileRef } from './file-tools.js';
@@ -161,7 +162,9 @@ import {
   avatar,
   isGeneralChannel,
   loadPinnedChannels,
+  keptAnswer,
   memoryAuthor,
+  noteText,
   ownerStarter,
   notWokenReason,
   parseHandoffSlashCommand,
@@ -617,6 +620,8 @@ const state = {
   needsYou: null,
   pendingRelays: [],
   relayDrafts: new Map(),
+  windowDrafts: new Map(),
+  answeredRows: new Map(),
   needsYouBusy: new Set(),
   githubIssues: null,
   githubPrs: null,
@@ -1842,7 +1847,7 @@ async function loadMemoryList() {
     }
     $('memoryList').innerHTML = memory.length
       ? [...groups.entries()].map(([title, notes]) => `<section class="memory-group"><h3>${escHtml(title)}</h3><ul>${notes.map((n) => `<li class="memory-note${n.archived ? ' is-archived' : ''}">
-          <span class="memory-text">${n.supersedes_id ? `<span class="tag-pill">${t('supersedes #{id}', { id: Number(n.supersedes_id) })}</span> ` : ''}${n.archived ? `<span class="tag-pill">${t('archived')}</span> ` : ''}${escHtml(n.content)}</span>
+          <span class="memory-text">${n.supersedes_id && !keptAnswer(n) ? `<span class="tag-pill">${t('supersedes #{id}', { id: Number(n.supersedes_id) })}</span> ` : ''}${n.archived ? `<span class="tag-pill">${t('archived')}</span> ` : ''}${noteText(n)}</span>
           <span class="mono-meta">#${Number(n.id)} · ${escHtml(formatRelativeTime(n.created_at))}${n.last_used_at && n.last_used_at !== n.created_at ? ` · ${t('used {time}', { time: escHtml(formatRelativeTime(n.last_used_at)) })}` : ''}${n.source ? ` · ${escHtml(memoryAuthor(n.source))}` : ''}</span>
           <button type="button" class="btn-secondary btn-xs" data-owner-only="1" data-archive-note="${n.id}" data-archived="${n.archived ? '1' : '0'}">${n.archived ? t('Restore') : t('Archive')}</button>
           <button type="button" class="ghost-icon-btn" data-owner-only="1" data-del-note="${n.id}" aria-label="${t('Delete note')}">${iconSvg('trash')}</button></li>`).join('')}</ul></section>`).join('')
@@ -2051,6 +2056,22 @@ async function openContinuedRoom(channel) {
   if (channel.workspace_id !== state.workspaceId) await selectWorkspace(channel.workspace_id);
   await selectChannel(channel.name);
   $('msgInput').focus();
+}
+
+const appendMentionToBox = (boxId, handle, rowsMax, extra) => {
+  const box = $(boxId);
+  box.value = `${box.value}${box.value && !/\s$/.test(box.value) ? ' ' : ''}@${handle} `;
+  syncComposerRows(box, 2, rowsMax);
+  box.focus();
+  extra?.();
+};
+function appendParticipantMention(id) {
+  appendMentionToBox('msgInput', id, 8, () => { persistCurrentDraft(); updateNotifyBar(); renderKitchenBarUI(); closeMobileDrawers(); });
+}
+
+async function openContinued(channel, agent) {
+  await openContinuedRoom(channel);
+  if (agent && !$('msgInput').value.trim()) appendParticipantMention(agent);
 }
 
 /** A teammate can lose a room while it is open. */
@@ -3698,15 +3719,22 @@ function renderNeedsYouPill() {
 }
 
 let inboxFocus = null;
+const dataKey = (el) => {
+  const attr = [...(el?.attributes || [])].find((a) => a.name.startsWith('data-'));
+  return attr ? `[${attr.name}="${CSS.escape(attr.value)}"]` : null;
+};
 /** Draws a list of rows again. The focus stays on its control, or goes to the row when that is busy, or to the next row when it is gone. */
 function preserveRowFocus(container, renderFn, emptyFocus = null) {
   // A focused button that gets disabled loses the focus to the page.
   const active = document.activeElement === document.body && inboxFocus?.disabled ? inboxFocus : document.activeElement;
-  if (!container.contains(active)) return renderFn();
-  const keyOf = (el) => {
-    const attr = [...(el?.attributes || [])].find((a) => a.name.startsWith('data-'));
-    return attr ? `[${attr.name}="${CSS.escape(attr.value)}"]` : null;
+  const keyOf = dataKey;
+  const scrolled = [...container.querySelectorAll('.approval-plan, .approval-what')].filter((el) => el.scrollTop).map((el) => [keyOf(el.closest('article')), el.classList[0], el.scrollTop]);
+  const draw = renderFn;
+  renderFn = () => {
+    draw();
+    for (const [key, cls, top] of scrolled) { const el = key && container.querySelector(`${key} .${cls}`); if (el) el.scrollTop = top; }
   };
+  if (!container.contains(active)) return renderFn();
   const row = active.closest('article'), rowKey = keyOf(row), key = active === row ? null : keyOf(active);
   const at = Math.max(0, [...container.querySelectorAll('article')].indexOf(row));
   const range = active.selectionStart != null ? [active.selectionStart, active.selectionEnd] : null;
@@ -3731,17 +3759,42 @@ function inboxRoomLabel(channel) {
 }
 
 let renderedInbox = null;
+let inboxMovedAt = -Infinity;
+
+/** A row you answered keeps its place, with what you decided, until the list closes. Otherwise the next one slides under the finger. */
+function markAnswered(list, id, done) {
+  const key = `${list}:${id}`, before = state.answeredRows.get(key), rows = withAnswered(state.needsYou || {})[list] || [];
+  const at = rows.findIndex((r) => String(r.id) === String(id));
+  if (before) before.done = { ...before.done, ...done };
+  else if (at >= 0) state.answeredRows.set(key, { list, at, item: rows[at], done });
+  renderNeedsYouDrawerUI();
+  inboxMovedAt = performance.now();
+}
+
+function withAnswered(data) {
+  const out = { ...data };
+  for (const { list, at, item, done } of [...state.answeredRows.values()].sort((a, b) => a.at - b.at)) {
+    const rows = (out[list] || []).filter((r) => r.id !== item.id);
+    rows.splice(at, 0, { ...item, done });
+    out[list] = rows;
+  }
+  return out;
+}
 
 function renderNeedsYouDrawerUI() {
   const dlg = $('needsYouDrawer');
   const body = $('needsYouBody');
   if (!dlg?.open || !body) return;
-  const html = renderNeedsYouDrawer(state.needsYou || {}, { channelLabel: inboxRoomLabel, drafts: state.relayDrafts, busyIds: state.needsYouBusy });
+  const html = renderNeedsYouDrawer(withAnswered(state.needsYou || {}), { channelLabel: inboxRoomLabel, drafts: state.relayDrafts, windowDrafts: state.windowDrafts, busyIds: state.needsYouBusy });
   if (html === renderedInbox) return;
+  const rowsNow = () => new Map([...body.querySelectorAll('article')].map((el) => [dataKey(el), el.getBoundingClientRect().top]));
+  const before = rowsNow();
   preserveRowFocus(body, () => {
     body.innerHTML = html;
     renderedInbox = html;
   }, $('refreshNeedsYouBtn'));
+  const after = rowsNow();
+  if ([...before].some(([key, top]) => !(Math.abs(after.get(key) - top) < 8))) inboxMovedAt = performance.now();
 }
 
 async function withNeedsYouBusy(busyKey, fn, { banner = false, settings = false } = {}) {
@@ -3803,13 +3856,9 @@ async function handleDecideComputerApproval(id, decision) {
   const verb = String(decision || '').toLowerCase() === 'approve' ? 'approve' : 'deny';
   await withNeedsYouBusy(`computer:${apId}`, () => withToast(async () => {
     await decideComputerApproval(apId, { decision: verb });
+    markAnswered('computer_approvals', apId, { yes: verb === 'approve', text: verb === 'approve' ? t('Allowed') : t('Denied') });
     await Promise.all([loadNeedsYou(), loadComputerUseStatus()]);
-  }, {
-    okMsg: verb === 'approve' ? t('Desktop action allowed') : t('Desktop action denied'),
-    errMsg: t('Could not answer the desktop request'),
-    variant: verb === 'approve' ? 'success' : 'info',
-    duration: 2400,
-  }));
+  }, { errMsg: t('Could not answer the desktop request') }));
 }
 
 async function handleExportComputerAudit() {
@@ -3948,9 +3997,12 @@ async function loadNeedsYou({ refresh = false } = {}) {
 function openNeedsYouDrawer() {
   const dlg = $('needsYouDrawer');
   if (!dlg) return;
-  if (!dlg.open) dlg.showModal();
+  const first = !dlg.open;
+  if (first) dlg.showModal();
   renderNeedsYouPill();
   renderNeedsYouDrawerUI();
+  const row = first && $('needsYouBody').querySelector('article');
+  if (row) { row.tabIndex = -1; row.focus({ preventScroll: true }); }
   loadNeedsYou({ refresh: true }).catch(() => {});
 }
 
@@ -3994,8 +4046,9 @@ async function handleNeedsYouToolApproval(id, decision) {
   const isDeny = decision === 'deny';
   await withNeedsYouBusy(`approval:${apId}`, () => withToast(async () => {
     await postJson(`/api/runner/approvals/${encodeURIComponent(apId)}`, { decision: isDeny ? 'deny' : 'allow', message: '', by: activeActor() });
+    markAnswered('pending_approvals', apId, { yes: !isDeny, text: isDeny ? t('Denied') : t('Allowed') });
     await loadNeedsYou();
-  }, { okMsg: isDeny ? t('Denied') : t('Allowed once'), errMsg: t('Could not answer the request'), variant: isDeny ? 'info' : 'success', duration: 2200 }));
+  }, { errMsg: t('Could not answer the request') }));
 }
 
 async function handleResumePausedAgent({ agent, channel = '', seq = '', reason = '' }) {
@@ -4086,8 +4139,19 @@ function bindNeedsYouAndRelayEvents() {
     ['[data-drop-relay]', (b) => handleDropRelay(b.dataset.dropRelay)],
   ];
   delegate('relayGateBanner', 'click', relayRoutes);
+  on('needsYouDrawer', 'close', () => { state.answeredRows.clear(); renderedInbox = null; });
+  // A list that just moved under the finger does not take the press that was meant for another row, nor the second half of a double click.
+  $('needsYouBody')?.addEventListener('click', (e) => {
+    if ((e.detail > 1 || (e.detail && performance.now() - inboxMovedAt < 500)) && e.target.closest('.ny-item-actions, .relay-gate-actions')) { e.stopImmediatePropagation(); e.preventDefault(); }
+  }, true);
   delegate('needsYouBody', 'click', [
     ...relayRoutes,
+    ...bindOpenSessions({
+      box: $('needsYouBody'), drafts: state.windowDrafts, reload: loadNeedsYou, workspace: () => state.workspaceId || 'default',
+      answered: (id, done) => markAnswered('open_sessions', id, done), redraw: renderNeedsYouDrawerUI,
+      run: (key, fn, texts) => withNeedsYouBusy(key, () => withToast(fn, texts)),
+      continued: async (channel, agent) => { $('needsYouDrawer').close(); await openContinued(channel, agent); },
+    }),
     ['[data-computer-approve]', (b) => handleDecideComputerApproval(b.dataset.computerApprove, 'approve')],
     ['[data-computer-deny]', (b) => handleDecideComputerApproval(b.dataset.computerDeny, 'deny')],
     ['[data-computer-killswitch]', () => handleToggleComputerUse(false)],
@@ -5823,7 +5887,7 @@ const sideRooms = createSideRooms({
   runCommand: (parsed, channel) => executeSlashCommand(parsed, channel),
   async post(room, body) {
     noteDelivery(await postJson('/api/messages', {
-      channel: room.name, sender: $('senderSelect').value, kind: 'chat', reply_to: room.replyTo, files: [...room.files], body,
+      channel: room.name, sender: $('senderSelect').value, kind: 'chat', reply_to: room.replyTo, files: [...room.files], body, ...callToo(composerRecipients(body, null, room)),
       delivery_mode: state.sendLater[room.box.id] ? 'queue' : 'steer', overrides: turnOverrides(room.name), wake: true,
     }), () => sideRooms.runsChanged());
   },
@@ -7606,6 +7670,11 @@ function connectSSE() {
     if (approval) sendDesktopNotification('approval', approval, () => jumpToApprovalById(approval.id));
   });
   es.addEventListener('approval_resolved', () => loadNeedsYou());
+  es.addEventListener('open_session_asks', (ev) => {
+    const row = safeJson(ev)?.row;
+    playCue('proposal');
+    if (row) sendDesktopNotification('open_session', row, openNeedsYouDrawer);
+  });
   // One run often starts right after another ends. Waiting a moment keeps the inbox pill from flashing in between.
   let inboxRefresh = null;
   const refreshInboxSoon = () => {
@@ -7984,7 +8053,7 @@ async function sendCurrentMessage() {
       body: JSON.stringify({
         channel, sender: $('senderSelect').value, kind: $('kindSelect').value, subject: $('subjectInput').value.trim(),
         reply_to: state.replyTo, files, body, ack_required: ackRequired, delivery_mode: deliveryMode,
-        ...(blind ? { to: blind.ids, require_blind_round: true, meta: { compare: true, blind_compare: true } } : {}),
+        ...(blind ? { to: blind.ids, require_blind_round: true, meta: { compare: true, blind_compare: true } } : callToo(composerRecipients(body))),
         ...(attachedFiles.length ? { attachments: attachedFiles.map((a) => ({ id: a.id, filename: a.filename, mime: a.mime, size: a.size })) } : {}),
         ...(overrides ? { overrides } : {}), ...screenshotPayload(draft), wake: true,
       }),
@@ -8048,6 +8117,9 @@ function composerRecipients(body, thread = null, side = null) {
     liveRuns: Array.isArray(snap?.liveRuns) ? snap.liveRuns : Array.isArray(snap?.live) ? snap.live : [],
   });
 }
+
+/** @all calls the AIs that are ready by name: those shown above the box, and nobody else. */
+const callToo = (result) => (result.callToo.length ? { to: result.callToo } : {});
 
 function updateThreadNotifyBar() {
   const room = state.threadData?.root.channel, elsewhere = room && room !== composerChannel();
@@ -8274,9 +8346,7 @@ function updateMentionAutocomplete() {
   const autoWakeExtras = reachAgents
     .filter((r) => r?.id && !registeredIds.has(String(r.id).toLowerCase()) && (r.state === 'auto_wake' || r.cli_id))
     .map((r) => ({ id: r.id, label: r.label && r.label.toLowerCase() !== String(r.id).toLowerCase() ? r.label : '', status: memberHint(r.id) || reachStatusText(r) || t('ready'), fallback: true, blocked: Boolean(memberHint(r.id)), aliases: r.cli_aliases }));
-  const allPreviewCount = Array.isArray(activeRoster.effective_all)
-    ? activeRoster.effective_all.filter((id) => id !== String(state.currentSender || '').toLowerCase() && id !== String(state.publicConfig.defaultHuman || 'human').toLowerCase()).length
-    : computeRoomRosterBuckets(state.agents, managedMap, state.publicConfig.defaultHuman, { reachability, channel: activeChannel, channelRoster: activeRoster }).activeInRoomCount;
+  const allPreviewCount = composerRecipients('@all', null, sideRooms.typing).everyoneTargets.length;
   const recent = state.recentAuthors.get(activeChannel);
   const cutoff = Date.now() - 86400000;
   const candidates = [
@@ -8301,7 +8371,7 @@ function updateMentionAutocomplete() {
     }),
     ...autoWakeExtras,
     ...roleNames.flatMap((r) => [{ id: r, group: true, status: t('least busy') }, { id: `${r}*`, group: true, status: t('all instances') }]),
-    { id: 'all', group: true, label: allPreviewCount > 0 ? tn(allPreviewCount, 'Notify {n} AI in #{room}', 'Notify {n} AIs in #{room}', { room: activeChDisplay }) : t('No AIs in #{room} yet', { room: activeChDisplay }), status: t('room') },
+    { id: 'all', group: true, count: allPreviewCount, label: allPreviewCount > 0 ? tn(allPreviewCount, 'Call {n} AI in #{room}', 'Call {n} AIs in #{room} at once', { room: activeChDisplay }) : t('No AIs in #{room} yet', { room: activeChDisplay }), status: t('room') },
   ];
   state.slashMatches = [];
   state.mentionMatches = rankMentions(candidates, query);
@@ -10575,7 +10645,7 @@ function bindTalkWindow() {
     hears: (body) => { const r = composerRecipients(body); return [...new Map([...r.recipients, ...r.everyoneTargets].map((one) => [one.id, { id: one.id, why: whyNoAnswer(one) }])).values()]; },
     working: (id) => live().some((r) => r.agent === id), roomOfRun: (id) => live().find((r) => r.run_id === id)?.channel,
     quiet: () => { stopReadAloud(); if (state.voice.active || state.voice.wantActive || state.voice.stopping) stopVoiceDictation({ immediate: true }); },
-    send: async (channel, body) => (await postJson('/api/messages', { channel, sender: $('senderSelect').value, kind: 'chat', body, delivery_mode: 'steer', overrides: turnOverrides(channel), wake: true })).message.seq,
+    send: async (channel, body) => (await postJson('/api/messages', { channel, sender: $('senderSelect').value, kind: 'chat', body, ...callToo(composerRecipients(body)), delivery_mode: 'steer', overrides: turnOverrides(channel), wake: true })).message.seq,
     pending: () => {
       const inbox = state.needsYou || {}, here = composerChannel();
       return [['approval', inbox.pending_approvals, 'agent_id', 'id'], ['proposal', inbox.pending_proposals, 'sender', 'seq'], ['relay', inbox.pending_relays, 'from_agent', 'id']]
@@ -10679,10 +10749,7 @@ function bindEvents() {
   threadLibrary = createThreadLibrary({
     workspace: currentWorkspace, isOwner: () => !isTeammateSession(), roomName: channelLabel,
     thisComputer: () => Boolean(state.publicConfig.thisComputer),
-    continued: async (channel, agent) => {
-      await openContinuedRoom(channel);
-      if (agent && !$('msgInput').value.trim()) appendParticipantMention(agent);
-    },
+    continued: openContinued,
     currentThread: () => state.threadData?.root, handoff: openHandoffDialog,
     review: (t) => handlePickCompareWinner(null, t.root.seq, t), notify: showToast,
     open: (row) => { if (row.channel !== state.channel) selectChannel(row.channel); else switchView('chat'); openThread(row.seq); },
@@ -11137,16 +11204,6 @@ function bindEvents() {
     if (e.key === 'Escape') { e.preventDefault(); const box = sideRooms.roomOf(ta)?.box || $('msgInput'); endEdit(); box.focus(); }
     else if ((e.ctrlKey || e.metaKey) && e.key === 'Enter') { e.preventDefault(); $(id).querySelector(`[data-save-edit="${ta.dataset.editTextarea}"]`)?.click(); }
   });
-  const appendMentionToBox = (boxId, handle, rowsMax, extra) => {
-    const box = $(boxId);
-    box.value = `${box.value}${box.value && !/\s$/.test(box.value) ? ' ' : ''}@${handle} `;
-    syncComposerRows(box, 2, rowsMax);
-    box.focus();
-    extra?.();
-  };
-  function appendParticipantMention(id) {
-    appendMentionToBox('msgInput', id, 8, () => { persistCurrentDraft(); updateNotifyBar(); renderKitchenBarUI(); closeMobileDrawers(); });
-  }
   const mentionParticipant = (e) => { const b = e.target.closest('[data-insert-mention]'); if (b) appendParticipantMention(b.dataset.insertMention); };
 
   const messageMenu = createActionMenu();
@@ -11277,7 +11334,7 @@ function bindEvents() {
         await api('/api/messages', {
           method: 'POST',
           ...(draft ? { headers: { 'Content-Type': 'application/json', 'X-Hub-Screenshot': '1' } } : {}),
-          body: JSON.stringify({ channel: root.channel, sender: state.currentSender, reply_to: root.seq, body, delivery_mode: state.sendLater.thread ? 'queue' : 'steer', ...screenshotPayload(draft), wake: true }),
+          body: JSON.stringify({ channel: root.channel, sender: state.currentSender, reply_to: root.seq, body, ...callToo(composerRecipients(body, state.threadData)), delivery_mode: state.sendLater.thread ? 'queue' : 'steer', ...screenshotPayload(draft), wake: true }),
         });
       }
       if (state.threadSeq === root.seq && $('threadReplyInput').value === submittedText) {
@@ -12486,9 +12543,9 @@ function initToastEnhancer() {
     node.dataset.toastEnhanced = '1';
     node.dataset.toastKey = key;
     const iconName = variant === 'error' ? 'xCircle' : variant === 'success' ? 'checkCircle' : 'bell';
-    node.innerHTML = `<span class="toast-icon" aria-hidden="true">${iconSvg(iconName)}</span><span class="toast-body">${escHtml(rawMsg)}</span><button type="button" class="toast-close" aria-label="${t('Dismiss notification')}">${iconSvg('close')}</button>`;
+    node.innerHTML = `<span class="toast-icon" aria-hidden="true">${iconSvg(iconName)}</span><span class="toast-body">${escHtml(rawMsg)}</span>${node.toastAction ? `<button type="button" class="btn-secondary btn-xs toast-action">${escHtml(node.toastAction.label)}</button>` : ''}<button type="button" class="toast-close" aria-label="${t('Dismiss notification')}">${iconSvg('close')}</button>`;
   };
-  delegate(region, { '.toast-close': (b) => b.closest('.toast')?.remove() });
+  delegate(region, { '.toast-close': (b) => b.closest('.toast')?.remove(), '.toast-action': (b) => { const node = b.closest('.toast'); node.remove(); void node.toastAction.run(); } });
   new MutationObserver((ms) => { for (const m of ms) for (const n of m.addedNodes) enhance(n); }).observe(region, { childList: true });
 }
 

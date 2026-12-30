@@ -6,7 +6,8 @@ import { api, showToast } from './api.js';
 import { t, tn } from './i18n.js';
 import { iconSvg } from './icons.js';
 import { escHtml as esc, renderMarkdown } from './markdown.js';
-import { agentHueClass, APPROVAL_LABELS, approvalAsk, approvalDeadline, approvalTitle, avatar, CHAT_ONLY_TIP, formatRelativeTime, HUB_TOOLS_TIP, joinNames, memoryAuthor, PROVIDER_NAMES, renderRoomStage, renderStructuredToolCards, rosterStatusLabel, SEAL, stepLine } from './views.js';
+import { isTold, qaHead, qaTold, toldKept, wantsHtml } from './open-sessions-ui.js';
+import { agentHueClass, APPROVAL_LABELS, approvalAsk, approvalDeadline, approvalTitle, approvalWants, avatar, CHAT_ONLY_TIP, formatRelativeTime, HUB_TOOLS_TIP, joinNames, memoryAuthor, noteText, stepName, PROVIDER_NAMES, renderRoomStage, renderStructuredToolCards, rosterStatusLabel, SEAL, stepLine } from './views.js';
 import { readyToCall, shortName } from './ux.js';
 import { bindRecentFolders, refreshRecentFolders, rememberWorkingFolder } from './recent-folders.js';
 
@@ -72,7 +73,7 @@ const rs = {
   enabled: false, paused: false, info: null, liveModels: new Map(), modelLoadSeq: 0,
   agents: [], live: new Map(), failedRuns: new Map(), approvals: new Map(), queues: new Map(),
   editingId: null, dirty: new Set(), dirtyThinking: new Set(), frame: 0, ctx: null,
-  recovery: [], openSteps: new Set(), openThinking: new Set(), openOutput: new Set(),
+  recovery: [], openSteps: new Set(), openThinking: new Set(), openOutput: new Set(), openWants: new Set(),
   eventVersion: 0, structuralVersion: 0, loadedStream: null, tick: 0, cards: new Map(), cardObserver: null,
   followups: new Map(), // message → agent → what became of a message sent while that agent was working
 };
@@ -799,7 +800,7 @@ const statusPill = (status) =>
 
 function activityHtml(activity = [], runId = '') {
   if (!activity.length) return '';
-  const row = (a) => `<li class="run-act run-act-${esc(a.status)}"><span class="run-act-dot" aria-hidden="true"></span><span class="run-act-name">${esc(a.name)}</span><span class="run-act-sum">${esc(a.summary || '')}</span></li>`;
+  const row = (a) => `<li class="run-act run-act-${esc(a.status)}"><span class="run-act-dot" aria-hidden="true"></span><span class="run-act-name">${stepName(a.name)}</span><span class="run-act-sum">${esc(a.summary || '')}</span></li>`;
   const earlier = activity.slice(0, -1).slice(-30);
   const fold = earlier.length
     ? detailsHtml('run-steps', `data-steps-run="${esc(runId)}"`, rs.openSteps.has(runId), tn(earlier.length, '{n} earlier step', '{n} earlier steps'), `<ul class="run-activity">${earlier.map(row).join('')}</ul>`)
@@ -808,14 +809,13 @@ function activityHtml(activity = [], runId = '') {
 }
 
 function qaQuestionHtml(idEsc, q, qi) {
-  const question = `<div class="qa-question-text">${esc(String(q.question || q.prompt || q.header || t('Question {n}', { n: qi + 1 })))}</div>`;
+  const question = `<div class="qa-question-text">${qaHead(q)}${esc(String(q.question || q.prompt || q.header || t('Question {n}', { n: qi + 1 })))}</div>`;
   if (isTeammate()) return `<li class="qa-question-item">${question}</li>`;
   const opts = Array.isArray(q.options) ? q.options : [];
   const optBtns = opts.length
-    ? `<div class="qa-options-row" data-qa-multi="${q.multiSelect ? '1' : '0'}">${opts.map((opt) => {
+    ? `<div class="qa-options-row${isTold(opts) ? ' is-told' : ''}" data-qa-multi="${q.multiSelect ? '1' : '0'}">${opts.map((opt) => {
         const label = typeof opt === 'string' ? opt : opt.label || opt.value || '';
-        const desc = typeof opt === 'object' && opt.description ? ` — ${opt.description}` : '';
-        return btnHtml('qa-opt-chip', `data-qa-pick="${idEsc}" data-qa-qidx="${qi}" data-qa-val="${esc(label)}" aria-pressed="false" title="${esc(label + desc)}"`, esc(label));
+        return btnHtml('qa-opt-chip', `data-qa-pick="${idEsc}" data-qa-qidx="${qi}" data-qa-val="${esc(label)}" aria-pressed="false"`, esc(label) + qaTold(opt));
       }).join('')}</div>`
     : '';
   return `<li class="qa-question-item" data-qa-item="${qi}">${question}${optBtns}`
@@ -830,23 +830,24 @@ function approvalVerdict(a) {
 
 function approvalHtml(a) {
   const idEsc = esc(a.id);
+  const isQuestion = a.tool_name === 'AskUserQuestion' || a.tool_name === 'requestUserInput';
   if (a.status !== 'pending') {
+    const said = isQuestion && a.status === 'allowed' ? a.note : '';
     // The seal is yours: what a rule or a timeout decided gets none.
     const mine = a.decided_by && a.decided_by === defaultHuman();
     const by = mine ? (isTeammate() ? '' : t('by you')) : a.decided_by && !['timeout', 'system'].includes(a.decided_by) ? t('by {name}', { name: `@${esc(a.decided_by)}` }) : '';
-    return `<div class="approval-card resolved approval-${esc(a.status)}" data-decided-id="${idEsc}">${mine && a.status === 'allowed' ? SEAL : ''}<strong>${approvalVerdict(a)}</strong>${by ? `<span class="proposal-by">${by}</span>` : ''}<code class="approval-sum">${esc(approvalAsk(a).what || a.tool_name)}</code></div>`;
+    return `<div class="approval-card resolved approval-${esc(a.status)}" data-decided-id="${idEsc}">${mine && a.status === 'allowed' ? SEAL : ''}<strong>${said ? t('Answered') : approvalVerdict(a)}</strong>${by ? `<span class="proposal-by">${by}</span>` : ''}${said ? `<span class="approval-sum">${esc(said)}</span>` : `<code class="approval-sum">${esc(approvalAsk(a).what || a.tool_name)}</code>`}</div>`;
   }
   const isPlan = a.tool_name === 'ExitPlanMode';
-  const isQuestion = a.tool_name === 'AskUserQuestion' || a.tool_name === 'requestUserInput';
   const questions = isQuestion && Array.isArray(a.input?.questions) ? a.input.questions : [];
   const detail = isPlan && a.input?.plan
-    ? `<div class="approval-plan msg-body">${renderMarkdown(String(a.input.plan).slice(0, 12000), knownAgents())}</div>`
+    ? `<div class="approval-plan msg-body">${renderMarkdown(String(a.input.plan), knownAgents())}</div>`
     : isQuestion
       ? (questions.length ? `<ul class="approval-questions qa-interactive-list">${questions.map((q, qi) => qaQuestionHtml(idEsc, q, qi)).join('')}</ul>` : isTeammate() ? '' : `<p class="approval-hint">${t('Type your answer below and press Submit.')}</p>`)
       : '';
-  const ask = approvalAsk(a), name = esc(shortName(rs.ctx.state.agents?.find((one) => one.id === a.agent_id)?.display_name) || `@${a.agent_id}`);
+  const told = isPlan || isQuestion, { cut, input: wants } = told ? {} : approvalWants(a);
+  const name = esc(shortName(rs.ctx.state.agents?.find((one) => one.id === a.agent_id)?.display_name) || `@${a.agent_id}`);
   const title = isPlan ? t('Approve this plan?') : isQuestion ? t('The agent has a question') : approvalTitle(a, name);
-  const about = !isPlan && !isQuestion && typeof a.input?.description === 'string' && a.input.description !== ask.what ? a.input.description.slice(0, 200) : '';
   const actionsHtml = isTeammate() ? `<p class="approval-hint">${t('Only the owner can answer this.')}</p>` : isQuestion
     ? `<div class="approval-actions">
         ${!questions.length ? `<input type="text" class="field-input compact flex-1" data-deny-note="${idEsc}" placeholder="${t('Your answer…')}" maxlength="2000" />` : metaSpan(t('Select options or type answers above'), 'flex-1')}
@@ -860,15 +861,15 @@ function approvalHtml(a) {
     : `<div class="approval-choice">
         ${btnHtml('btn-primary', `data-approve="${idEsc}" data-decision="allow"`, t('Allow once'))}${btnHtml('btn-secondary', `data-approve="${idEsc}" data-decision="deny"`, t('Deny'))}
       </div>`;
-  const moreHtml = isPlan || isQuestion ? '' : detailsHtml('approval-input', '', false, `${t('More')}${approvalDeadline(a.expires_at)}`, `${isTeammate() ? '' : `<div class="approval-actions">
+  const moreHtml = told || (isTeammate() && !cut) ? '' : detailsHtml('approval-input', '', cut, `${t('More')}${approvalDeadline(a.expires_at)}`, `${isTeammate() ? '' : `<div class="approval-actions">
         ${a.can_always && !a.protected ? btnHtml('btn-secondary btn-xs', `data-approve="${idEsc}" data-decision="allow_always" title="${t('Allow this until the agent starts a new session')}"`, t('Allow this session')) : ''}
         ${!a.protected ? btnHtml('btn-secondary btn-xs', `data-approve="${idEsc}" data-decision="allow" data-save-rule="1" title="${t('Allow this exact command in this folder from now on. You can revoke it in Settings.')}"`, t('Always allow')) : ''}
         <input type="text" class="field-input compact flex-1" data-deny-note="${idEsc}" placeholder="${t('Deny, and say what to do instead')}" maxlength="2000" />
-      </div>`}<pre>${esc(JSON.stringify(a.input || {}, null, 2).slice(0, 6000))}</pre>`);
+      </div>`}${cut ? `<pre>${esc(JSON.stringify(a.input, null, 2))}</pre>` : ''}`);
   return `<div class="approval-card ${a.protected ? 'approval-protected' : ''}" data-approval-id="${idEsc}">
-    <div class="approval-head">${iconSvg('shield')}<strong>${title}</strong>${isPlan || isQuestion ? approvalDeadline(a.expires_at) : ''}</div>
-    ${!isPlan && !isQuestion && ask.what ? `<pre class="approval-what">${esc(ask.what)}</pre>` : ''}${about ? `<p class="approval-hint">${esc(about)}</p>` : ''}
-    ${a.reason && !isPlan && !isQuestion ? `<p class="approval-reason">${esc(a.reason)}</p>` : ''}${detail}${actionsHtml}${moreHtml}
+    <div class="approval-head">${iconSvg('shield')}<strong>${title}</strong>${moreHtml ? '' : approvalDeadline(a.expires_at)}</div>
+    ${told ? '' : wantsHtml(cut && wants.kind === 'command' ? { ...wants, what: '' } : wants, rs.openWants.has(a.id))}
+    ${a.reason && !told && a.reason !== wants.description ? `<p class="approval-reason">${esc(a.reason)}</p>` : ''}${detail}${actionsHtml}${moreHtml}
   </div>`;
 }
 
@@ -985,6 +986,7 @@ async function decide(id, decision, message = '', { saveRule = false, updatedInp
       decision, message, by: rs.ctx.state.currentSender || defaultHuman(),
       ...(saveRule ? { save_rule: true } : {}), ...(updatedInput ? { updatedInput } : {}),
     });
+    toldKept(res?.kept_answers);
     if (res?.saved_rule) showToast(t('Allowed & saved hub rule ({rule})', { rule: res.saved_rule.pattern }), 'success', 2600);
     return true;
   } catch (err) { showToast(err.message, 'error'); return false; }
@@ -996,7 +998,7 @@ async function decideBtn(btn, id, decision, message, opts) {
 
 async function onLiveClick(e) {
   const el = e.target.closest(
-    '[data-failed-dismiss],[data-failed-retry],[data-config-agent],[data-open-diff-file],[data-qa-pick],[data-submit-qa],[data-approve],[data-stop-agent],[data-jump-seq]',
+    '[data-failed-dismiss],[data-failed-retry],[data-config-agent],[data-open-diff-file],[data-qa-pick],[data-submit-qa],[data-approve],[data-stop-agent],[data-jump-seq],[data-os-unfold]',
   );
   if (!el) return;
   const d = el.dataset;
@@ -1004,6 +1006,12 @@ async function onLiveClick(e) {
   if (d.configAgent) return openAgentsDialog(d.configAgent);
   if (d.openDiffFile) return rs.ctx?.openDiffDrawer?.({ scope: 'all', file: d.openDiffFile });
   if (d.jumpSeq) return rs.ctx.jumpToMessage(Number(d.jumpSeq), el);
+  if (d.osUnfold) {
+    const { approvalId } = el.closest('[data-approval-id]').dataset;
+    if (!rs.openWants.delete(approvalId)) rs.openWants.add(approvalId);
+    cardMeta.delete(el.closest('[data-run-id]'));
+    return renderLiveRuns();
+  }
   if (d.failedRetry) {
     const chosenModel = String(el.closest('[data-failed-run-id]')?.querySelector('[data-failed-model-select]')?.value || '').trim();
     return runBtnAction(el, async () => {
@@ -1618,7 +1626,7 @@ async function loadMemory(id) {
   try {
     const { memory } = await api(agentUrl(id, '/memory'));
     $('acMemoryList').innerHTML = memory.length
-      ? memory.map((m) => `<li class="memory-item"><span class="memory-text">${m.scope === 'shared' ? `${pill(t('shared'))} ` : ''}${esc(m.content)}</span>`
+      ? memory.map((m) => `<li class="memory-item"><span class="memory-text">${m.scope === 'shared' ? `${pill(t('shared'))} ` : ''}${noteText(m)}</span>`
           + `${metaSpan(`${formatRelativeTime(m.created_at)}${m.source ? ` · ${memoryAuthor(m.source)}` : ''}`)}${btnHtml('ghost-icon-btn', `data-del-memory="${m.id}" aria-label="${t('Delete note')}"`, iconSvg('trash'))}</li>`).join('')
       : `<li class="mono-meta">${t('No notes yet. Agents with hub tools can also save their own.')}</li>`;
   } catch (err) { $('acMemoryList').innerHTML = `<li class="form-error">${esc(err.message)}</li>`; }

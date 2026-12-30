@@ -8,6 +8,8 @@ import { escHtml, previewText, renderMarkdown } from './markdown.js';
 import { agentContext, agentHueClass } from './mentions.js';
 import { renderLimitWait } from './plan-limits.js';
 import { renderWorkRow } from './pull-row.js';
+import { openSessionItem, wantsHtml } from './open-sessions-ui.js';
+import { wantsOf } from './wants.js';
 import { outsideIdentity, renderAnswerState, senderHandle } from './outside-ui.js';
 import { aboutOf, isUnclear, renderAsked, renderCheck, renderVerdict, withoutVerdict } from './check-ui.js';
 import { ONBOARDING_STARTERS } from './starters.js';
@@ -1168,8 +1170,9 @@ export function calledAgents(m, state) {
 export function renderCallRings(m, state) {
   // What happened to a message sent while an AI works has a line of its own.
   const told = state.followups?.get(Number(m.seq));
-  // An AI that failed has said so in the room.
-  const called = calledAgents(m, state).filter((c) => c.status !== 'failed' && (c.status === 'answered' || !told?.get(c.id)?.followup));
+  const all = calledAgents(m, state);
+  // An AI that failed has said so in the room. Among several it keeps its place, or it would look as if everyone had answered.
+  const called = all.filter((c) => (c.status !== 'failed' || all.length > 1) && (c.status === 'answered' || !told?.get(c.id)?.followup));
   const answered = called.filter((c) => c.status === 'answered').length;
   const human = state.publicConfig?.defaultHuman || 'human';
   // One answer needs its ring only until you write the next message.
@@ -1178,21 +1181,26 @@ export function renderCallRings(m, state) {
   const calling = new Map(wakeStatusEntriesForSeq(state, m.seq).filter((e) => ['grace', 'waking'].includes(e.phase)).map((e) => [String(e.agent).toLowerCase(), e]));
   const rings = called.map((c) => {
     const name = escHtml(c.name);
-    const text = c.status === 'answered' ? t('{name} answered', { name }) : c.status === 'working' ? t('{name} is working', { name }) : t('{name} has not answered yet', { name });
+    const text = c.status === 'answered' ? t('{name} answered', { name }) : c.status === 'failed' ? t('{name} failed', { name }) : c.status === 'working' ? t('{name} is working', { name }) : t('{name} has not answered yet', { name });
     const cls = `call-ring is-${c.status}${c.status === 'waiting' && calling.has(c.id.toLowerCase()) ? ' is-calling' : ''} ${agentHueClass(c.id)}`;
+    if (called.length > 1) {
+      const inside = `<span class="${cls}" aria-hidden="true"></span><span>${c.status === 'failed' ? text : name}</span>`;
+      return c.seq ? btn('call-name', `data-jump-seq="${Number(c.seq)}" data-jump-ch="${escHtml(m.channel)}" aria-label="${joined([text, t('Show the answer')], '. ')}"`, inside) : `<span class="call-name" role="img" aria-label="${text}">${inside}</span>`;
+    }
     return c.seq
       ? btn(cls, `data-jump-seq="${Number(c.seq)}" data-jump-ch="${escHtml(m.channel)}" title="${text}" aria-label="${joined([text, t('Show the answer')], '. ')}"`, '')
       : `<span class="${cls}" role="img" title="${text}" aria-label="${text}"></span>`;
   }).join('');
   const waiting = called.filter((c) => c.status !== 'answered');
-  const names = joinNames(waiting.map((c) => escHtml(c.name)));
-  const line = !waiting.length ? called.length === 1 ? t('{name} answered', { name: escHtml(called[0].name) }) : called.length === 2 ? t('Both answered') : t('All {n} answered', { n: called.length })
-    : waiting.every((c) => c.status === 'working') ? tn(waiting.length, '{names} is on it', '{names} are on it', { names })
+  const names = escHtml(called[0].name);
+  // With several, each ring has its name beside it and says the rest.
+  const line = called.length > 1 ? '' : !waiting.length ? t('{name} answered', { name: escHtml(called[0].name) })
+    : waiting.every((c) => c.status === 'working') ? tn(1, '{names} is on it', '{names} are on it', { names })
     : waiting.every((c) => calling.has(c.id.toLowerCase())) ? t('Calling {name}…', { name: names }) : t('Waiting for {names}', { names });
   // An AI with an open window of its own gets a few seconds to answer there.
   const held = isTeammateView(state) ? null : waiting.map((c) => calling.get(c.id.toLowerCase())).find((e) => e?.phase === 'grace' && e.grace_ms > 1000);
   const go = held ? btn('msg-own-app-btn', `data-wake-agent="${escHtml(held.agent)}" data-wake-seq="${Number(m.seq)}" data-wake-channel="${escHtml(held.channel || m.channel)}" title="${t('Its own window has a moment to answer first')}"`, t('Don’t wait')) : '';
-  return `<div class="msg-calls" role="group" aria-label="${t('Who you called')}">${rings}<span class="msg-calls-text">${line}</span>${go}</div>`;
+  return `<div class="msg-calls" role="group" aria-label="${t('Who you called')}">${rings}${line && `<span class="msg-calls-text">${line}</span>`}${go}</div>`;
 }
 
 /** An AI that Utazora knows and that is not installed. */
@@ -1796,6 +1804,7 @@ export function renderCompareDeck(root, replies = [], state = {}) {
 export const renderCompareGrid = renderCompareDeck;
 
 const STEP_WORDS = [
+  [/^earlier_answer$/, (x) => t('Going by your earlier answer: {what}', { what: x })],
   [/^(?:read|view|cat|open_file|notebookread|read_file)$/i, (x) => t('Reading {what}', { what: x })],
   [/^(?:edit|write|multiedit|notebookedit|apply_patch|write_file|str_replace|file_change|replace)$/i, (x) => t('Changing {what}', { what: x })],
   [/^(?:grep|glob|search|ls|find|list_dir|search_files|codebase_search)$/i, (x) => t('Looking for {what}', { what: x })],
@@ -1808,7 +1817,7 @@ export function stepLine(step) {
   const what = previewText(String(step?.summary || step?.target || step?.path || step?.command || ''), 90);
   const words = what && STEP_WORDS.find(([re]) => re.test(name))?.[1];
   if (/^(?:execute|script)$/i.test(name)) return t('Working'); // OpenCode's script of several calls. Each one has its own step.
-  return words ? words(what) : t('Using {tool}', { tool: name.replace(/^mcp__/, '').replace(/__/g, ' · ') || t('tool') });
+  return words ? words(what) : t('Using {tool}', { tool: plainTool(name) || t('tool') });
 }
 
 export function renderStructuredToolCards(items = [], { uiMode = 'full', open = false } = {}) {
@@ -1823,7 +1832,7 @@ export function renderStructuredToolCards(items = [], { uiMode = 'full', open = 
     const inRaw = c.input != null ? (typeof c.input === 'string' ? c.input : JSON.stringify(c.input, null, 2)) : '';
     const outRaw = c.output != null ? (typeof c.output === 'string' ? c.output : JSON.stringify(c.output, null, 2)) : '';
     const head = `<span class="turn-tool-badge ${isErr ? 'tool-st-err' : isRun ? 'tool-st-run' : 'tool-st-ok'}">${isErr ? t('fail') : isRun ? t('running') : t('ok')}</span>
-      <strong class="turn-tool-name">${escHtml(c.name || c.tool || t('tool'))}</strong>
+      <strong class="turn-tool-name">${stepName(c.name || c.tool)}</strong>
       ${target ? `<code class="turn-tool-target">${escHtml(target.slice(0, 120))}</code>` : ''}
       ${dur > 0 ? `<span class="turn-tool-dur mono-meta">${escHtml(formatDur(dur))}</span>` : ''}`;
     if (!inRaw && !outRaw) return `<div class="turn-tool-card">${head}</div>`;
@@ -2417,6 +2426,19 @@ export function renderFindingsList(findings, presetLabels = {}, { uiMode = 'full
 /** Who saved a memory note. The hub stores "owner:human from #12" or "agent:claude". */
 export const memoryAuthor = (source = '') => /^compact/.test(source) ? t('session compaction') : source === 'api' ? t('the API') : String(source).replace(/^(?:owner|agent):/, '@');
 
+/** A question you answered once, kept for the project: { question, answer }, or null for any other note. */
+export function keptAnswer(note) {
+  const [, question, answer] = (note?.tags || []).includes('answer') && /^owner:/.test(note.source || '') && /^Question: ([^\n]*)\nAnswer: ([\s\S]*)$/.exec(note.content || '') || [];
+  return question ? { question, answer } : null;
+}
+/** What a step is called on the page. Most are tools, by their own names. */
+export const stepName = (name) => (name === 'earlier_answer' ? t('Your earlier answer') : escHtml(name || t('tool')));
+
+export function noteText(note) {
+  const kept = keptAnswer(note);
+  return kept ? `<span class="memory-asked">${escHtml(kept.question)}</span> <strong>${escHtml(kept.answer)}</strong>` : escHtml(note.content);
+}
+
 export function renderLedgerMemoryList(notes = []) {
   const list = Array.isArray(notes) ? notes : [];
   if (!list.length) {
@@ -2432,7 +2454,7 @@ export function renderLedgerMemoryList(notes = []) {
       attrs: ` data-memory-id="${nid}"`,
       headLeft: `${pill(scopeLabel)}${n.project_dir ? `<code class="scope-path-chip">${escHtml(n.project_dir)}</code>` : ''}${n.archived ? `<span class="tag-pill">${t('archived')}</span>` : ''}`,
       headRight: `<span class="mono-meta">#${nid} · ${escHtml(formatRelativeTime(n.created_at))}</span>`,
-      body: `<div class="entry-detail-line">${escHtml(n.content || '')}</div>`,
+      body: `<div class="entry-detail-line">${noteText(n)}</div>`,
       footLeft: `${n.source ? `<span>${t('Saved by {name}', { name: escHtml(memoryAuthor(n.source)) })}</span>` : ''}${n.last_used_at && n.last_used_at !== n.created_at ? `<span>${t('Last used {time}', { time: escHtml(formatRelativeTime(n.last_used_at)) })}</span>` : ''}`,
       footRight: btn('btn-secondary btn-xs', `data-owner-only="1" data-ledger-archive-mem="${nid}" data-archived="${n.archived ? '1' : '0'}"`, n.archived ? t('Restore') : t('Archive')) +
         btn('btn-danger btn-xs', `data-owner-only="1" data-ledger-del-mem="${nid}"`, t('Delete')),
@@ -2849,7 +2871,7 @@ const connectCopyBar = (label, value, { copyLabel = '', title = '', btnText = t(
 export const HOOK_APPS = {
   'claude-code': {
     app: 'Claude Code', feature: t('live @mentions and file protection'),
-    does: t('Shows new @mentions in your open Claude Code window and stops it from editing files that another AI has claimed.'),
+    does: t('Shows new @mentions in your open Claude Code window, lets you answer its questions here, and stops it from editing files that another AI has claimed.'),
   },
   cursor: { app: 'Cursor', feature: t('file protection'), does: t('Stops Cursor from editing files that another AI has claimed.') },
   antigravity: {
@@ -2869,14 +2891,15 @@ function renderConnectHooksSection(snippetId, { hooksStatus, hooksBusy, hooksRes
   const { feature, does } = HOOK_APPS[hookKey];
   const title = feature[0].toUpperCase() + feature.slice(1);
   const info = hooksInfo(hooksStatus, snippetId);
-  const installed = Boolean(info?.installed);
+  const installed = Boolean(info?.installed || info?.answersHere);
+  const answersOnly = isClaude && installed && !info.installed;
   // Claude Code hooks from before file protection only deliver @mentions.
-  const mentionsOnly = isClaude && installed && !(info.leaseGuardInstalled ?? info.events?.includes('PreToolUse'));
+  const mentionsOnly = isClaude && installed && !answersOnly && !(info.leaseGuardInstalled ?? info.events?.includes('PreToolUse'));
   const dis = hooksBusy ? ' disabled' : '';
   const hookBtn = (action, label) => btn('btn-secondary btn-sm', `title="${does}" data-setup-hooks-action="${action}" data-hooks-client="${escHtml(hookKey)}"${dis}`, label);
-  const controls = (mentionsOnly ? hookBtn('install', t('Turn On File Protection')) : '') + (installed ? hookBtn('uninstall', t('Turn Off')) : hookBtn('install', t('Turn On')));
+  const controls = (mentionsOnly ? hookBtn('install', t('Turn On File Protection')) : answersOnly ? hookBtn('install', t('Turn On')) : '') + (installed ? hookBtn('uninstall', t('Turn Off')) : hookBtn('install', t('Turn On')));
   const pillHtml = installed
-    ? `<span class="connect-hooks-pill"><span class="status-dot status-dot-green" aria-hidden="true"></span>${mentionsOnly ? t('Live @mentions only') : t('On')}</span>`
+    ? `<span class="connect-hooks-pill"><span class="status-dot status-dot-green" aria-hidden="true"></span>${mentionsOnly ? t('Live @mentions only') : answersOnly ? t('Answers only') : t('On')}</span>`
     : '';
 
   const noteHtml = hooksResult?.client !== hookKey || hooksResult.ok ? '' : `<div class="connect-hooks-feedback is-err" role="alert">${escHtml(hooksResult.error || t('The settings file was not changed.'))}</div>`;
@@ -3211,22 +3234,37 @@ export function approvalAsk(a) {
   return { command: Boolean(what), file: !what && Boolean(file) && /edit|write|patch/i.test(a.tool_name), what: what || file || String(input.url || a.summary || '') };
 }
 
+/** All an AI of the room asks for. */
+export function approvalWants(a) {
+  const wants = wantsOf(a.input, { skip: ['commandActions', 'itemId'] });
+  if (!wants.input.what && !wants.input.more) wants.input.what = approvalAsk(a).what;
+  return wants;
+}
+
 /** `name` is HTML. */
+const plainTool = (name) => name.replace(/^mcp__/, '').replace(/__/g, ' · ');
 export function approvalTitle(a, name) {
-  const ask = approvalAsk(a), tool = escHtml(String(a.tool_name || ''));
-  return a.protected ? t('Protected action: allow {tool} once?', { tool }) : ask.command ? t('Let {name} run this command?', { name }) : ask.file ? t('Let {name} change this file?', { name })
+  const ask = approvalAsk(a), tool = escHtml(plainTool(String(a.tool_name || '')));
+  return a.protected ? t('Let {name} do this? It leaves your computer.', { name }) : ask.command ? t('Let {name} run this command?', { name }) : ask.file ? t('Let {name} change this file?', { name })
     : tool ? t('Let {name} use {tool}?', { name, tool }) : t('{name} wants to use a tool', { name });
 }
 
+const DONE = '<span class="ny-done"';
 /** Inbox row: who wants what on the left, what you can do about it on the right. */
-const nyItem = (cls, attrs, { title, meta = '', body = '', actions = '' }) => `<article class="ny-item ${cls}" ${attrs}>
-  <div class="ny-item-main"><div class="ny-item-top"><span class="ny-item-title">${title}</span>${meta && `<span class="mono-meta">${meta}</span>`}</div>${body}</div>
-  ${actions && `<div class="ny-item-actions">${actions}</div>`}
+export const nyItem = (cls, attrs, { title, meta = '', body = '', actions = '' }) => {
+  const id = `ny-${cls.split(' ')[0]}-${(/="([^"]*)"/.exec(attrs)?.[1] || '').replace(/[^\w-]/g, '_')}`, done = actions.startsWith(DONE);
+  return `<article class="ny-item ${cls}" ${attrs} aria-labelledby="${done ? `${id}-done ` : ''}${id}">
+  <div class="ny-item-main"><div class="ny-item-top"><span class="ny-item-title" id="${id}">${title}</span>${meta && `<span class="mono-meta">${meta}</span>`}</div>${body}</div>
+  ${actions && `<div class="ny-item-actions">${actions.replace(DONE, `${DONE} id="${id}-done"`).replaceAll('<button ', `<button aria-describedby="${id}" `)}</div>`}
 </article>`;
-const nyText = (text) => (text ? `<div class="ny-item-desc">${escHtml(String(text))}</div>` : '');
+};
+/** What you decided, in the place of the buttons. The row stays until the list closes, so a second press never lands on the next one. */
+export const nyDone = ({ yes, text, kept }) => `${DONE}>${yes ? SEAL : ''}<strong>${text}</strong></span>${
+  kept ? `<span class="ny-kept">${kept.length ? `${t('Kept for this project')}${btn('btn-ghost-xs', `data-ny-once="${kept.map(Number).join(',')}"`, t('Only this time'))}` : t('Not kept')}</span>` : ''}`;
+export const nyText = (text) => (text ? `<div class="ny-item-desc">${escHtml(String(text))}</div>` : '');
 
 const nyGroup = (title, items, extra = '') => (items.length
-  ? `<section class="ny-group"><div class="ny-group-head"><h3>${title} <span class="mono-meta">${items.length}</span></h3>${extra}</div><div class="ny-list">${items.join('')}</div></section>` : '');
+  ? `<section class="ny-group"><div class="ny-group-head"><h3>${title} <span class="mono-meta">${items.filter((i) => !i.includes(DONE)).length || ''}</span></h3>${extra}</div><div class="ny-list">${items.join('')}</div></section>` : '');
 
 /** What stopped a paused agent. A spending cap is raised in its settings; waking it would only pause it again. */
 function describePause(p) {
@@ -3249,9 +3287,10 @@ function describePause(p) {
 
 /** What the top bar says about the inbox: work blocked on the owner, else finished work, else notices. */
 export function summarizeNeedsYou(data) {
-  const { blocked = 0, review = 0, notices = 0 } = data?.counts || {};
+  const { blocked = 0, review = 0, asked = 0, notices = 0 } = data?.counts || {};
   if (blocked) return { blocked: true, label: t('Needs you · {n}', { n: blocked }) };
   if (review) return { blocked: false, label: t('{n} to review', { n: review }) };
+  if (asked) return { blocked: false, label: tn(asked, '{n} question', '{n} questions') };
   if (notices) return { blocked: false, label: plural(notices, 'notice') };
   return null;
 }
@@ -3269,7 +3308,7 @@ export function mentionsOnlyInbox({ unread_mentions = [], pending_acks = [] }, w
   };
 }
 
-export function renderNeedsYouDrawer(data = {}, { nowMs = Date.now(), channelLabel = (name) => name, drafts = null, busyIds = null } = {}) {
+export function renderNeedsYouDrawer(data = {}, { nowMs = Date.now(), channelLabel = (name) => name, drafts = null, windowDrafts = null, busyIds = null } = {}) {
   const listOf = (k) => (Array.isArray(data?.[k]) ? data[k] : []);
   const metaOf = (channel, at) => nyMeta(channel && channelLabel(channel), at);
   const act = (cls, attrs, label, busyKey = '') => btn(`${cls} btn-xs`, `${attrs}${busyKey && isBusyId(busyIds, busyKey) ? ' disabled' : ''}`, label);
@@ -3293,7 +3332,7 @@ export function renderNeedsYouDrawer(data = {}, { nowMs = Date.now(), channelLab
       title,
       meta: approvalDeadline(ca.expires_at, nowMs),
       body: `${said.startsWith(`${who} `) ? '' : nyText(said)}${btn('btn-ghost-xs', `data-computer-killswitch="1" title="${t('Denies every pending desktop action')}"`, t('Turn Off Computer Use'), 'computer:killswitch')}`,
-      actions: act('btn-danger', `data-computer-deny="${eid}"`, t('Deny'), `computer:${ca.id}`) + act('btn-primary', `data-computer-approve="${eid}"`, t('Allow once'), `computer:${ca.id}`),
+      actions: ca.done ? nyDone(ca.done) : act('btn-danger', `data-computer-deny="${eid}"`, t('Deny'), `computer:${ca.id}`) + act('btn-primary', `data-computer-approve="${eid}"`, t('Allow once'), `computer:${ca.id}`),
     });
   });
 
@@ -3313,12 +3352,12 @@ export function renderNeedsYouDrawer(data = {}, { nowMs = Date.now(), channelLab
         actions: act('btn-secondary', `data-ny-open-approval="${eid}"`, isPlan ? t('Open Plan') : t('Open Question')),
       });
     }
-    const { what } = approvalAsk(ap);
-    return nyItem(`ny-approval-item${ap.protected ? ' is-protected' : ''}`, `data-ny-approval-id="${eid}"`, {
+    const { cut, input } = approvalWants(ap), open = Boolean(windowDrafts?.get(`${ap.id}:open`));
+    return nyItem(`ny-approval-item${ap.protected ? ' is-protected' : ''}${open ? ' is-tall' : ''}`, `data-ny-approval-id="${eid}"`, {
       title: `${ap.protected ? iconSvg('shield') : ''}${approvalTitle(ap, name)}`,
-      meta: ap.protected ? [name, meta].filter(Boolean).join(' · ') : meta,
-      body: `${what ? `<pre class="approval-what">${escHtml(what)}</pre>` : ''}${nyText(ap.reason)}`,
-      actions: act('btn-danger', `data-ny-deny-tool="${eid}" data-decision="deny"`, t('Deny'), `approval:${ap.id}`) + act('btn-primary', `data-ny-approve-tool="${eid}" data-decision="allow"`, t('Allow once'), `approval:${ap.id}`),
+      meta,
+      body: wantsHtml(input, open) + (ap.reason === input.description ? '' : nyText(ap.reason)),
+      actions: ap.done ? nyDone(ap.done) : cut ? act('btn-secondary', `data-ny-open-approval="${eid}"`, t('Open Message')) : act('btn-danger', `data-ny-deny-tool="${eid}" data-decision="deny"`, t('Deny'), `approval:${ap.id}`) + act('btn-primary', `data-ny-approve-tool="${eid}" data-decision="allow"`, t('Allow once'), `approval:${ap.id}`),
     });
   });
 
@@ -3327,6 +3366,8 @@ export function renderNeedsYouDrawer(data = {}, { nowMs = Date.now(), channelLab
   const mentions = listOf('unread_mentions').map((m) => messageItem(m, t('{name} mentioned you', { name: nyHandle(m.sender) }), t('Open Message')));
 
   const answers = listOf('outside_answers').map((m) => messageItem(m, t('{name}’s answer for {service} is ready', { name: nyHandle(m.sender), service: { slack: 'Slack', discord: 'Discord', github: 'GitHub' }[m.service] || escHtml(String(m.service)) }), t('Open Answer')));
+
+  const windowRows = (said) => listOf('open_sessions').filter((s) => (s.kind === 'said') === said).map((s) => openSessionItem(s, { drafts: windowDrafts, busyIds }));
 
   const paused = listOf('paused_agents').map((p) => {
     const id = String(p.agent);
@@ -3403,8 +3444,9 @@ export function renderNeedsYouDrawer(data = {}, { nowMs = Date.now(), channelLab
   });
 
   const markRead = mentions.length > 1 ? btn('btn-ghost-xs', 'data-ny-mark-read="1"', t('Mark mentions as read')) : '';
-  const groups = nyGroup(t('Waiting on you'), [...computer, ...relays, ...tools, ...proposals, ...answers, ...acks, ...mentions, ...paused], markRead)
+  const groups = nyGroup(t('Waiting on you'), [...computer, ...relays, ...tools, ...windowRows(false), ...proposals, ...answers, ...acks, ...mentions, ...paused], markRead)
     + nyGroup(t('Ready to review'), [...blind, ...worktrees])
+    + nyGroup(t('Asked in your other windows'), windowRows(true))
     + nyGroup(t('Notices'), [...usage, ...blockedScopes, ...leases]);
   const inUse = listOf('unmerged_worktrees').filter((wt) => wt.in_progress).map((wt) => `<code>${escHtml(String(wt.branch || wt.id))}</code>`);
   return (groups || emptyBox(t('All clear'), t('No agent is waiting on you, and there is no finished work to review.'), {
