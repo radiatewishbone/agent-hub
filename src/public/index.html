@@ -160,7 +160,10 @@
             <div class="topbar-title-row">
               <h1 id="topTitle" class="topbar-title">#general</h1>
             </div>
-            <p id="topTopic" class="topbar-topic">Loading…</p>
+            <div class="topbar-sub">
+              <p id="topTopic" class="topbar-topic">Loading…</p>
+              <button type="button" id="topChecks" class="check-said topbar-checks hidden" data-owner-only="1"></button>
+            </div>
           </div>
         </div>
 
@@ -1290,6 +1293,10 @@
         <label class="check-row" for="chDlgAutoNotify" data-owner-only="1">
           <input id="chDlgAutoNotify" type="checkbox" />
           <span><strong>Reply without @mention:</strong> every AI in this room gets each message you send</span>
+        </label>
+        <label class="field-label" data-owner-only="1">
+          <span>When an AI changes files</span>
+          <select id="chDlgChecker" class="field-select compact"></select>
         </label>
         <p id="chDlgInfo" class="modal-desc"></p>
         <div class="ch-dlg-actions">

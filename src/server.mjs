@@ -67,6 +67,7 @@ import { createRamGuard, normalizeRamMode, RAM_MODES } from './ram-guard.mjs';
 import { prepareHandoff, RunnerManager } from './runners/manager.mjs';
 import { prReviewMessage } from './public/assets/pr-review.js';
 import { createPullDesk } from './pull-desk.mjs';
+import { createChecks } from './checks.mjs';
 import { branchPull, listIssues, listPulls, openNewPull, readFeedback } from './pull-requests.mjs';
 import { quoted } from './pull-watch.mjs';
 import { ONBOARDING_STARTERS } from './public/assets/starters.js';
@@ -1312,6 +1313,7 @@ function createOwnedHubServer(options, config, roomLock) {
   let browserCdp = null;
   let automationEngine = null;
   let pullDesk = null;
+  let checks = null;
   let telegramBridge = null;
   let outside = null;
   let runnerTurnCounter = 0;
@@ -1351,6 +1353,7 @@ function createOwnedHubServer(options, config, roomLock) {
     }
     broadcastNewMessage(message, canWake);
     pullDesk?.watch.onMessage(message);
+    checks?.onMessage(message);
     if (message.meta?.blind_round?.status === 'sealed') {
       broadcastEvent('blind_round_updated', { round: message.meta.blind_round, prompt: message, replies: [], channel: message.channel });
     } else if (typeof message.meta?.blind_round_id === 'string' && message.meta.blind_round_id) {
@@ -1640,6 +1643,8 @@ function createOwnedHubServer(options, config, roomLock) {
     postAndBroadcast, broadcastPostedMessage, waitForMessages, waitForProposalDecision, decideProposalAndNotify, broadcastAttention,
     dispatchWebhookNotification, subscribeResource, unsubscribeResource, mcpTraces, secretKeychain,
     getBaseUrl: () => `http://${localHost}:${serverPort}`, broadcastEvent, getActiveWaiters, runner: null,
+    onReplyChanges: (message) => { broadcastEvent('message_updated', message); checks?.onChanges(message); },
+    onWaitsChanged: () => checks?.onRuns(),
     onLeaseConflict: (payload) => fireAutomationHook('on_lease_conflict', {
       ...payload, workspaceId: payload?.workspace_id || payload?.workspaceId || 'default',
     }),
@@ -1785,6 +1790,7 @@ function createOwnedHubServer(options, config, roomLock) {
   if (typeof origBroadcastRunner === 'function') {
     runtime.broadcastEvent = (type, payload, workspaceId = null, ownerOnly = false) => {
       if (type === 'run_started' || type === 'run_finished') keepAwake?.sync();
+      if (['run_started', 'run_finished', 'run_queue'].includes(type)) checks?.onRuns(payload);
       if (type === 'approval_requested') {
         const ap = payload?.approval || payload || {};
         dispatchWebPush('approval', {
@@ -3440,14 +3446,49 @@ function createOwnedHubServer(options, config, roomLock) {
   /** A title from outside, for a subject line: names in it must not call anybody. */
   const withoutMentions = (title) => String(title).replace(/@/g, '');
   const forge = { env: options.runnerEnv || process.env, ghBin: options.ghBin || 'gh', glabBin: options.glabBin || 'glab' };
+  const agentName = (raw) => {
+    const id = normalizeAgent(String(raw).trim().replace(/^@/, ''), config.aliases);
+    return id && !['system', config.defaultHuman].includes(id) ? id : '';
+  };
   pullDesk = createPullDesk({
     db, human: config.defaultHuman, options, forge,
     room: {
-      resolveQueryTarget, resolveTargetCwd, resolveWritableChannel, readJsonBody, post: postAndBroadcast,
+      resolveQueryTarget, resolveTargetCwd, resolveWritableChannel, readJsonBody, post: postAndBroadcast, agentName,
       broadcast: (event, data) => broadcastEvent(event, data, null, event === 'pull_changed'),
-      agentName: (raw) => {
-        const id = normalizeAgent(String(raw).trim().replace(/^@/, ''), config.aliases);
-        return id && !['system', config.defaultHuman].includes(id) ? id : '';
+    },
+  });
+  checks = createChecks({
+    db, human: config.defaultHuman, env: forge.env,
+    room: {
+      post: postAndBroadcast,
+      changed: (message) => broadcastEvent('message_updated', message),
+      callable: (raw) => {
+        const id = agentName(raw || '');
+        const row = id && db.getAgent(id);
+        const known = runner?.agents.has(id) ? runner.agents.get(id).config.enabled : (row && !row.metadata?.removed_at && !row.metadata?.retired_at) || autoWake?.getReachability().agents.some((a) => a.id === id && a.state === 'auto_wake');
+        return id && known ? id : '';
+      },
+      checkerOf: (channel) => { const ch = db.getChannel(channel); return ch && !ch.archived ? ch.checker || '' : ''; },
+      // Only one that has worked in this room, and rather one of another maker.
+      another: (channel, author) => {
+        const makerOf = (id) => runner?.agents.get(id)?.config.provider;
+        const here = db.recentSenders(channel).filter((id) => id !== author && makerOf(id));
+        return here.find((id) => makerOf(id) !== makerOf(author)) || here[0] || '';
+      },
+      // Null for an AI in its own app: it never says that it gave up.
+      owes: (id, seq) => runner?.owes(id, seq) ?? null,
+      runs: (id) => Boolean(runner?.agents.has(id)),
+      stepsOf: (m) => {
+        const steps = m.meta?.timeline || (m.meta?.run_id && runner?.store.getRunTimeline(m.meta.run_id)) || [];
+        // Qoder never names its tools, and of a long run only the end is kept.
+        return steps.length < 60 && runner?.agents.get(m.sender)?.config.provider !== 'qoder' ? steps : [...steps, { type: 'tool', name: 'unknown' }];
+      },
+      diffOf: (m) => (m.meta?.run_id && runner?.store.getRunDiff(m.meta.run_id)) || null,
+      folderOf: (m) => (m.meta?.run_id && runner?.runFolder(m.meta.run_id)) || '',
+      changesOf: (m) => (m.meta?.run_id && (runner?.changesOf(m.meta.run_id) ?? runner?.store.getRunDiff(m.meta.run_id))) || null,
+      elsewhere: (id, folder) => {
+        const st = runner?.agents.get(id);
+        return !st || path.resolve(st.worktreePath || st.config.cwd || config.runners.rootDir || config.rootDir || '.') !== path.resolve(folder);
       },
     },
   });
@@ -5915,6 +5956,19 @@ function createOwnedHubServer(options, config, roomLock) {
       });
       return { ok: true, ...res, channels: broadcastChannels() };
     }],
+    ['POST', /^\/api\/checks$/, withOwner(ownerApi('Having work checked'), async (c) => {
+      const body = await readJsonBody(c.req);
+      return c.created({ ok: true, message: await checks.ask(body.seq, { checker: body.checker }) });
+    })],
+    ['POST', /^\/api\/checks\/fix$/, withOwner(ownerApi('Having work fixed'), async (c) => {
+      const body = await readJsonBody(c.req);
+      return c.created({ ok: true, message: await checks.fix(body.seq) });
+    })],
+    ['POST', /^\/api\/checks\/refresh$/, withOwner(ownerApi('Having work checked'), async (c) => {
+      const body = await readJsonBody(c.req);
+      await checks.refresh(normalizeChannel(body.channel || 'general'));
+      return { ok: true };
+    })],
     ['PATCH', /^\/api\/channels\/([^/]+)$/, async (c, m) => {
       let current = requireChannel(m[1]);
       const body = await readJsonBody(c.req);
@@ -5929,6 +5983,13 @@ function createOwnedHubServer(options, config, roomLock) {
         if (Boolean(body.auto_notify) !== Boolean(current.auto_notify)) {
           c.requireOwner(ownerApi('Changing channel auto-notify policy'));
         }
+      }
+      let checker; // From then on an AI starts without being asked, so an AI cannot turn this on.
+      if (body.checker !== undefined) {
+        c.requireOwner(ownerApi('Choosing who checks changes'));
+        if (c.actor !== 'human' || c.boundAgent) throw new HttpError(403, 'Only you can do this, in the app itself.');
+        checker = body.checker ? agentName(body.checker) : '';
+        if (body.checker && !checker) throw new HttpError(400, 'Choose an AI in this room.');
       }
       if (body.name !== undefined && String(body.name).replace(/^#/, '') !== current.name) {
         c.requireOwner(ownerApi('Renaming a channel'));
@@ -5946,6 +6007,7 @@ function createOwnedHubServer(options, config, roomLock) {
           kind: body.kind,
           parent_channel: body.parent_channel,
           auto_notify: body.auto_notify,
+          checker,
         }),
         channels: broadcastChannels(),
       };
@@ -6419,6 +6481,7 @@ function createOwnedHubServer(options, config, roomLock) {
       clearInterval(sessionPruneTimer);
       ramGuard.stop();
       const watchDone = pullDesk.watch.close();
+      const checksDone = checks.close();
       keepAwake?.close();
       remoteTunnel.close();
       pairingCodes.clear();
@@ -6426,6 +6489,7 @@ function createOwnedHubServer(options, config, roomLock) {
       bridge.stop();
       telegramBridge?.stop();
       await watchDone;
+      await checksDone;
       await outside.stop();
       await automationEngine?.shutdown().catch(() => {});
       await terminalManager?.shutdown().catch(() => {});
