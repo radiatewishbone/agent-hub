@@ -53,6 +53,8 @@ export class CodexAppServerSession extends StdioSession {
     this.steerMissing = false; // an older server without turn/steer
     this.steers = new Map(); // id -> { read, accepted }
     this.steerCalls = new Set();
+    this.asked = new Set(); // the items that asked something in this turn
+    this.parts = []; // { id, phase, text }: what Codex said in this turn
   }
 
   /** null: not yet, the turn is still being set up. */
@@ -70,7 +72,7 @@ export class CodexAppServerSession extends StdioSession {
   #buildTurnEnd(ok, error) {
     const model = this.activeModel || this.config.model || '';
     return {
-      ok, resultText: this.turnText, costUsd: estimateTurnCost(model, this.lastUsage, { provider: 'codex' }),
+      ok, resultText: this.turnText, ...(ok ? this.#answer() : {}), costUsd: estimateTurnCost(model, this.lastUsage, { provider: 'codex' }),
       usage: this.lastUsage, lastStepUsage: this.lastStepUsage,
       ...resolveContextWindow(model, { provider: 'codex' }, this.modelContextWindow),
       model, sessionId: this.sessionId, diff: this.lastTurnDiff, error, denials: [],
@@ -109,6 +111,8 @@ export class CodexAppServerSession extends StdioSession {
     this.turnReady = false;
     this.lastError = '';
     this.steers.clear();
+    this.asked.clear();
+    this.parts = [];
 
     const overrides = turnOpts?.overrides && typeof turnOpts.overrides === 'object' ? turnOpts.overrides : {};
     const effectiveMode = overrides.planMode === true ? 'plan' : overrides.approvalMode || this.config.approvalMode;
@@ -325,7 +329,7 @@ export class CodexAppServerSession extends StdioSession {
         return this.#compacted();
       case 'item/agentMessage/delta':
         if (params.itemId) this.streamedItems.add(params.itemId);
-        if (params.delta) this.emitText(params.delta, params.itemId || null);
+        if (params.delta) this.#say(params.delta, params.itemId);
         return;
       case 'item/reasoning/summaryTextDelta':
       case 'item/reasoning/textDelta':
@@ -351,6 +355,7 @@ export class CodexAppServerSession extends StdioSession {
       case 'item/started': {
         const item = params.item || {};
         if (item.type === 'userMessage') return this.#noteRead(item.clientId);
+        if (item.type === 'agentMessage') return void (item.questions?.length ? this.#ask(item) : this.#part(item.id, item.phase));
         if (item.id) this.toolStartedAt.set(item.id, Date.now());
         const emitTool = (name, input) => { this.lastEmittedTool = true; this.emit('tool', { id: item.id, name, input, summary: summarizeToolInput(name, input) }); };
         if (item.type === 'commandExecution') emitTool('exec_command', { command: item.command, cwd: item.cwd });
@@ -367,7 +372,9 @@ export class CodexAppServerSession extends StdioSession {
         if (item.type === 'contextCompaction') return this.#compacted(item.id || 'compaction');
         const durationMs = toolDuration(this.toolStartedAt, item.id);
         if (item.type === 'agentMessage') {
-          if (!this.streamedItems.has(item.id) && item.text) this.emitText(item.text, item.id || null);
+          if (item.questions?.length) return this.#ask(item);
+          this.#part(item.id, item.phase);
+          if (!this.streamedItems.has(item.id) && item.text) this.#say(item.text, item.id);
         } else if (item.type === 'reasoning') {
           const text = Array.isArray(item.summary) ? item.summary.map((s) => (typeof s === 'string' ? s : s?.text || '')).join('\n') : String(item.summary || item.text || this.turnThinking || '');
           if (text.trim()) this.emit('thinking', { text: text.trim() });
@@ -421,6 +428,41 @@ export class CodexAppServerSession extends StdioSession {
       default:
         return;
     }
+  }
+
+  /**
+   * Codex asks the owner in a message of its own, and works on or ends its turn: it waits for nothing (codex-rs, tag
+   * rust-v0.177.4, core/src/tools/handlers/request_user_input_async.rs). The message comes as started and as completed, whole both times.
+   */
+  #ask(item) {
+    if (this.asked.has(item.id)) return;
+    this.asked.add(item.id);
+    this.emit('question', { id: item.id, questions: item.questions.map((q) => ({ question: String(q?.title || ''), options: (Array.isArray(q?.options) ? q.options : []).map((label) => ({ label: String(label) })) })) });
+  }
+
+  #part(id = '', phase = '') {
+    let part = this.parts.find((p) => p.id === id);
+    if (!part) this.parts.push(part = { id, phase: '', text: '' });
+    if (phase) part.phase = phase;
+    return part;
+  }
+
+  /** Each message of Codex is a paragraph of its own. */
+  #say(delta, id) {
+    const part = this.#part(id);
+    if (id && !part.text && this.turnText && !this.turnText.endsWith('\n\n')) {
+      this.turnText += '\n\n';
+      this.emit('text', { delta: '\n\n' });
+    }
+    part.text += delta;
+    this.emitText(delta, id || null);
+  }
+
+  /** The room reads the answer. What Codex calls commentary, said on the way to it, stays with the steps. */
+  #answer() {
+    const text = (parts) => parts.map((p) => p.text.trim()).filter(Boolean).join('\n\n');
+    const [aside, finalText] = [text(this.parts.filter((p) => p.phase === 'commentary')), text(this.parts.filter((p) => p.phase !== 'commentary'))];
+    return aside && finalText ? { finalText, aside } : {};
   }
 
   #setModel(model) {

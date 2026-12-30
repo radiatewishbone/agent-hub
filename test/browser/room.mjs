@@ -1080,12 +1080,68 @@ async function redraws({ page, post, db, url, broadcast }) {
   await page.locator('#channelList [data-ch="design"]').click();
   await card.waitFor({ state: 'detached' });
   broadcast('run_activity', { run_id: 'r1', activity: [step(1), step(2), step(3), step(4)] });
+  // What an AI asks in a room that is not open is announced as a question.
+  broadcast('run_started', { run: { run_id: 'r2', agent: 'codi', channel: 'general', status: 'running', started_at: new Date().toISOString(), activity: [] } });
+  broadcast('approval_requested', { approval: { ...approval('a5', 'AskUserQuestion', { questions: [{ question: 'Which port?' }] }), run_id: 'r2' } });
+  await page.getByText('@codi has a question for you', { exact: true }).waitFor();
   await page.locator('#channelList [data-ch="general"]').click();
   await card.getByText('3 earlier steps').waitFor();
   assert.equal(await card.locator('[data-qa-input]').inputValue(), 'web, ios, android and tv');
   assert.equal(await option('ios').getAttribute('aria-pressed'), 'true');
   assert.ok(await card.locator('.approval-input pre').isVisible());
   assert.ok(await option('Show less').isVisible());
+
+  // On a phone every answer is big enough for a thumb.
+  await page.setViewportSize({ width: 390, height: 844 });
+  for (const answer of [option('web'), card.locator('[data-qa-input]')]) assert.ok(Math.round((await answer.boundingBox()).height) >= 44);
+  await page.setViewportSize({ width: 1280, height: 850 });
+
+  // The agent is done and its question is still open: with what is typed in it, and not a second time in the reply it came with.
+  const asked = page.locator('.run-card[data-run-id="r3"]'), field = '.run-card[data-run-id="r3"] [data-qa-input]';
+  const question = { ...approval('a6', 'AskUserQuestion', { questions: [{ question: 'Which port?', options: [{ label: '8080' }] }] }), run_id: 'r3' };
+  broadcast('run_started', { run: { run_id: 'r3', agent: 'codi', channel: 'general', status: 'running', started_at: new Date().toISOString(), activity: [step(1)] } });
+  broadcast('approval_requested', { approval: question });
+  await asked.getByText('Working').waitFor();
+  await page.locator(field).fill('The one from before');
+  await select(field, 4, 7);
+  const reply = db.postMessage({ channel: 'general', sender: 'codi', body: 'I need your choice.\n\n**Which port?**\n- 8080', meta: { asks: { ids: ['a6'], text: '**Which port?**\n- 8080' } } });
+  broadcast('message', reply);
+  broadcast('run_finished', { run_id: 'r3', agent: 'codi', channel: 'general', status: 'done', message_seq: reply.seq });
+  await asked.getByText('Working').waitFor({ state: 'detached' });
+  assert.deepEqual(await typed(field), ['The one from before', true, 4, 7]);
+  assert.equal(await asked.locator('[data-stop-agent]').count(), 0);
+  const row = page.locator(`#messageList [data-seq="${reply.seq}"]`).first();
+  await row.getByText('I need your choice.').waitFor();
+  assert.equal(await row.getByText('Which port?').isVisible(), false);
+  broadcast('approval_resolved', { approval: { ...question, status: 'allowed', decided_by: 'human', note: '8080' } });
+  await asked.waitFor({ state: 'detached' });
+  assert.equal(await row.getByText('Which port?').isVisible(), true);
+
+  // In All rooms a card says where it is from. It goes along when that room gets another name.
+  broadcast('approval_requested', { approval: { ...approval('a7', 'AskUserQuestion', { questions: [{ question: 'Which logo?' }] }), run_id: 'r4', channel: 'design' } });
+  await page.locator('#channelList [data-ch="all"]').click();
+  const logo = page.locator('.run-card[data-run-id="r4"]'), from = logo.locator('[data-card-room]');
+  await from.getByText('#design', { exact: true }).waitFor();
+  await logo.locator('[data-qa-input]').fill('The fox');
+  await page.request.patch(`${url}/api/channels/design`, { data: { name: 'looks' } });
+  await from.getByText('#looks', { exact: true }).click();
+  await from.waitFor({ state: 'hidden' });
+  assert.equal(await logo.locator('[data-qa-input]').inputValue(), 'The fox');
+  await page.request.patch(`${url}/api/channels/looks`, { data: { name: 'design' } });
+  await page.locator('#channelList [data-ch="design"].active').waitFor();
+  assert.equal(await logo.isVisible(), true);
+  broadcast('approval_resolved', { approval: { ...approval('a7', 'AskUserQuestion', {}), run_id: 'r4', status: 'denied', decided_by: 'human' } });
+  await page.locator('#channelList [data-ch="general"]').click();
+
+  broadcast('run_started', { run: { run_id: 'r5', agent: 'codi', channel: 'design', status: 'running', started_at: new Date().toISOString(), activity: [step(1)] } });
+  await page.locator('#channelList [data-ch="all"]').click();
+  const working = page.locator('.run-card[data-run-id="r5"]');
+  await working.getByText('Working').waitFor();
+  broadcast('approval_requested', { approval: { ...approval('a8', 'AskUserQuestion', { questions: [{ question: 'Which font?' }] }), run_id: 'r5', channel: 'design' } });
+  await working.locator('[data-card-room]').getByText('#design', { exact: true }).waitFor();
+  broadcast('run_finished', { run_id: 'r5', agent: 'codi', channel: 'design', status: 'done' });
+  broadcast('approval_resolved', { approval: { ...approval('a8', 'AskUserQuestion', {}), run_id: 'r5', status: 'denied', decided_by: 'human' } });
+  await page.locator('#channelList [data-ch="general"]').click();
 
   // Another prompt is queued while one is being changed.
   const queue = (...texts) => broadcast('run_queue', { agent_id: 'codi', queue: texts.map((text, i) => ({ id: `q${i}`, text, mode: 'queue', channel: 'general' })) });

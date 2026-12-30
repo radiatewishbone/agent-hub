@@ -12,6 +12,7 @@ import { CodexAppServerSession } from './adapters/codex-app-server.mjs';
 import { CURATED_HUB_TOOL_NAMES, HUB_TOOL_ALIASES, OpenAICompatSession, buildOpenAiTools, listModels, testConnection } from './adapters/openai-compat.mjs';
 import { CHINESE_CLI_PROVIDERS, PerTurnSession } from './adapters/per-turn.mjs';
 import { wrapSystemPrompt } from './adapters/shared.mjs';
+import { summarizeToolInput } from './adapters/summaries.mjs';
 import { captureGitBaseline, captureGitDiff, gitFolderKey, redactDiffForDisplay, revertBlockReason, revertUnifiedDiff, summarizeUnifiedDiff, truncateUtf8Bytes } from './diff.mjs';
 import { buildChildEnv, killTree, resolveAgentCommand, resolveCommand } from './env.mjs';
 import { handleStatus, newInstanceUid, parseRoleMentions, suggestHandle } from './identity.mjs';
@@ -55,7 +56,7 @@ const SESSION_KEY_FIELDS = [
 const LIVE_OVERRIDE_KEYS = ['model', 'effort', 'approvalMode'];
 const LIMITS = {
   queue: 10, rateWindowMs: 60_000, rateMaxRuns: 8, activity: 60, timeline: 60, events: 200, originMessages: 60, originChars: 48_000,
-  thinkingChars: 16 * 1024, outputBytes: 32 * 1024, outputChunks: 200, outputTail: 40,
+  thinkingChars: 16 * 1024, thoughtsKept: 4000, outputBytes: 32 * 1024, outputChunks: 200, outputTail: 40,
   wtCacheTtlMs: 5000, files: 6, fileBytes: 8 * 1024, totalFileBytes: 24 * 1024,
   imageBytes: 6 * 1024 * 1024, totalImageBytes: 16 * 1024 * 1024,
 };
@@ -158,6 +159,30 @@ function safePreview(value, maxChars = 1000) {
   }
   return clip(redactSecrets(raw).trim(), maxChars);
 }
+
+/** Codex likes to answer with what it is going to look at, or that it cannot see a file it never opened. Said last, this makes it look first. */
+const CODEX_WORKS_FIRST = '(If this needs files or commands, open and run them now, before you answer: you are in the project folder. Say that something is missing only after you looked for it, and do not end with what you are going to do.)';
+const WITHOUT_ANSWER = 'Go on without an answer where you can, else stop and say what is missing.';
+/** Why an answer cannot reach the AI that asked. Signed out is none of them: that one gets it after its sign-in. */
+const UNHEARD = {
+  runner_disabled: (id) => `@${id} is switched off. Switch it on, then answer.`,
+  no_channels: (id) => `@${id} is in no room any more.`,
+  channel_not_configured: (id) => `@${id} is not in this room any more.`,
+  channel_roster_blocked: (id) => `@${id} is not in this room any more.`,
+  budget_paused: (id) => `@${id} has used up its budget. Raise it, then answer.`,
+  rate_limited: (id) => `@${id} has had ${LIMITS.rateMaxRuns} messages in a minute. Answer again shortly.`,
+  queue_full: (id) => `@${id} has ${LIMITS.queue} messages waiting. Answer again when it has read some.`,
+};
+const REPLIED_INSTEAD = 'Your question to the owner is closed now. If this message does not answer it and you still have to know, ask again.';
+
+/** A question that nobody waits for (Codex asks and goes on) has no deadline. It stays open after the turn, until the owner answers. */
+const staysOpen = (a) => a.tool_name === 'AskUserQuestion' && !a.expires_at;
+const blocksTurn = (a) => a.status === 'pending' && !staysOpen(a);
+/** One line of a question or an option. A name in it calls nobody. */
+const askedLine = (v) => String(v ?? '').replace(/\s+/g, ' ').trim().replace(/(?<!`)@[\w-]+(?!`)/g, '`$&`');
+const questionText = (questions) => questions.map((q) => [`**${askedLine(q.question).replaceAll('*', '')}**`, ...(q.options || []).map((o) => `- ${askedLine(o.label)}`)].join('\n')).join('\n\n');
+/** What the owner answered, under the question it belongs to. */
+const answerText = (questions, given) => questions.flatMap((q, i) => (given[i] ? [`> ${askedLine(q.question)}\n\n${given[i]}`] : [])).join('\n\n');
 
 /** The run card goes away when the turn ends, so the room keeps a record that a request was never answered. */
 function unansweredNotice(c, { toolName, summary, input }) {
@@ -392,6 +417,11 @@ export class RunnerManager {
       } catch {
         /* skip a stored config that no longer validates */
       }
+    }
+
+    for (const question of this.store.listApprovals({ status: 'pending', limit: 500 })) {
+      if (this.agents.has(question.agent_id)) this.pendingApprovals.set(question.id, { agentId: question.agent_id, question });
+      else this.store.resolveApproval(question.id, { status: 'expired', decided_by: 'system', note: 'agent deleted' });
     }
 
     // Without a real CLI behind the sessions there is nobody to ask.
@@ -1061,6 +1091,11 @@ export class RunnerManager {
     }
   }
 
+  /** Nobody can answer in a room that is archived. */
+  onChannelsChanged() {
+    this.#dropQuestions((q) => this.db.getChannel(this.store.getRun(q.run_id)?.channel)?.archived !== false, 'its room was archived');
+  }
+
   onChannelRenamed(from, to) {
     this.store.renameSessionChannel(from, to);
     for (const st of this.agents.values()) {
@@ -1110,6 +1145,7 @@ export class RunnerManager {
       this.#cancelQueue(st, { status: 'not_started', error: `#${name} was deleted`, filter: (q) => q.msg.channel === name });
     }
     for (const [k, v] of [...this.hopPauses.entries()]) if (v.channel === name) this.hopPauses.delete(k);
+    this.#dropQuestions((q) => !this.store.getRun(q.run_id), `#${name} was deleted`);
     this.#broadcastAgents();
     return stranded;
   }
@@ -1165,9 +1201,11 @@ export class RunnerManager {
       st.current = null;
       this.#closeOutRun(st, ctx, 'agent deleted mid-run; check its work');
     }
+    this.#dropQuestions((q) => q.agent_id === id, 'agent deleted');
     const stopP = this.#stopAllSessions(st).catch(() => {});
     st.stopped = stopP;
     this.agents.delete(id);
+    if (st.config.provider === 'codex') stopP.then(() => this.#kickCodex(st)); // one that waited for this sign-in
     this.#clearPrecompacted(st.config.uid);
     for (const [k, v] of [...this.hopPauses.entries()]) if (v.target === id) this.hopPauses.delete(k);
     this.store.deleteAgentConfig(id, st.config.uid);
@@ -1247,6 +1285,7 @@ export class RunnerManager {
       const { id, role } = st.config;
       if (id !== cleanId && !(role === cleanId && !(roster?.members || []).includes(id))) continue;
       this.#invalidateContext(st, cleanCh);
+      this.#dropQuestions((q) => q.agent_id === id && this.store.getRun(q.run_id)?.channel === cleanCh, `Removed from #${cleanCh}`);
       const dropped = this.#cancelQueue(st, { error: `Removed from #${cleanCh}`, filter: (item) => item.msg?.channel === cleanCh });
       totalDropped += dropped;
       let interrupted = false;
@@ -1636,7 +1675,7 @@ export class RunnerManager {
 
   #pendingApprovalsForAgent(agentId) {
     let n = 0;
-    for (const p of this.pendingApprovals.values()) if (p.agentId === agentId) n += 1;
+    for (const p of this.pendingApprovals.values()) if (p.agentId === agentId && !p.question) n += 1;
     return n;
   }
 
@@ -1803,6 +1842,10 @@ export class RunnerManager {
     }
     const effectiveNote = String(message || note || '').trim();
     const st = this.agents.get(pending.agentId);
+    if (pending.question) {
+      const [{ id, question }] = record.input.questions; // an answer may also come as plain words
+      return this.#answerQuestion(st, record, decision === 'deny' ? {} : updatedInput?.answers || { [id || question]: effectiveNote }, by);
+    }
     let saved_rule = null;
     if (decision !== 'deny' && shouldSaveRule) {
       const derivedPattern = String(
@@ -1821,7 +1864,7 @@ export class RunnerManager {
     const ok = targetSession?.respondPermission(pending.requestId, {
       behavior: decision === 'deny' ? 'deny' : 'allow',
       always: decision === 'allow_always',
-      message: effectiveNote ? `The human declined and said: ${effectiveNote}` : undefined,
+      message: effectiveNote ? `The human declined and said: ${effectiveNote}` : record.tool_name === 'AskUserQuestion' ? `The owner closed this question without an answer. ${WITHOUT_ANSWER}` : undefined,
       ...(forwardedUpdatedInput ? { updatedInput: forwardedUpdatedInput } : {}),
     });
     this.#afterApproval(st, resolved);
@@ -1829,23 +1872,122 @@ export class RunnerManager {
       ? this.keptAnswers.keep({ questions: record.input?.questions, given: (q, i) => forwardedUpdatedInput.answers[q.id || q.question || `q${i}`], project_dir: this.#projectOf(st?.current, st?.config || {}), handed: st?.current?.handedAnswers })
       : [];
     kept.forEach((id) => st?.current?.toldAnswers?.add(id));
-    this.passOn(kept);
+    this.passOn(kept, record);
     return { ok: Boolean(ok), approval: resolved, ...(saved_rule ? { saved_rule } : {}), ...(kept.length ? { kept_answers: kept } : {}) };
   }
 
   /** After `@all` several AIs ask the same at the same moment. The owner says it once, and the others that wait for it get that answer. */
-  passOn(kept) {
+  passOn(kept, answered = null) {
+    const cardOf = (a) => a && JSON.stringify([this.store.getRun(a.run_id)?.channel, a.input?.questions]);
     for (const [id, pending] of kept?.length ? [...this.pendingApprovals] : []) {
-      const record = this.store.getApproval(id), st = this.agents.get(pending.agentId), ctx = st?.current;
-      if (record?.tool_name !== 'AskUserQuestion' || ctx?.run_id !== record.run_id || ctx.outside) continue;
-      const known = this.keptAnswers.before(record.input?.questions, { project_dir: this.#projectOf(ctx, st.config), told: ctx.toldAnswers ??= new Set() });
+      const record = this.store.getApproval(id), st = this.agents.get(pending.agentId), ctx = st?.current?.run_id === record?.run_id ? st.current : null;
+      if (record?.tool_name !== 'AskUserQuestion' || !(ctx || pending.question) || ctx?.outside) continue;
+      const known = this.keptAnswers.before(record.input?.questions, { project_dir: this.#projectOfRun(st, record.run_id), told: ctx ? ctx.toldAnswers ??= new Set() : new Set() });
       if (!known?.all || !known.ids.every((one) => kept.includes(one))) continue;
+      // This answer is a message that the whole room reads. So it goes only to the very same question, in the very same room.
+      if (pending.question) {
+        if (cardOf(record) === cardOf(answered)) try { this.#postAnswer(st, record, known.given, this.config.defaultHuman); } catch (err) { this.#pushLog(st, 'answer', err.message); }
+        continue;
+      }
       clearTimeout(pending.timer);
       this.pendingApprovals.delete(id);
       known.ids.forEach((one) => { ctx.toldAnswers.add(one); (ctx.handedAnswers ??= new Set()).add(one); });
       pending.session?.respondPermission(pending.requestId, { behavior: 'allow', updatedInput: { ...record.input, answers: known.answers } });
       this.#afterApproval(st, this.store.resolveApproval(id, { status: 'allowed', decided_by: this.config.defaultHuman, note: known.summary }));
     }
+  }
+
+  // ---------------- Questions that nobody waits for ----------------
+  //
+  // Codex asks and goes on, or ends its turn. The question stays open in the room, over the end of the turn and a restart.
+  // Its answer is a message of the owner's like any other: into the turn that asked while that runs, else into the next one.
+
+  /** One of `questions` that somebody outside asked for, or that a sealed round hides, is only text in the reply. */
+  #onQuestion(st, { id, questions }, session) {
+    const ctx = st.current;
+    if (!ctx || ctx.session !== session || ctx.interrupted || ctx.cancelRequested) return;
+    if (ctx.outside || this.#blindRound(ctx.msg)) return void ctx.asked.push(questions);
+    const told = ctx.toldAnswers ??= new Set();
+    const known = session.canSteer === true ? this.keptAnswers.before(questions, { project_dir: this.#projectOf(ctx, st.config), told }) : null;
+    if (!known) return this.#openQuestion(st, ctx, questions);
+    known.ids.forEach((one) => { told.add(one); (ctx.handedAnswers ??= new Set()).add(one); });
+    const answers = answerText(questions, questions.map((q, i) => known.answers[q.question || `q${i}`]));
+    ctx.telling = Promise.all([ctx.telling, session.steer(`answer:${id}`, answers).catch(() => false).then((taken) => {
+      if (!taken) return this.#openQuestion(st, ctx, questions);
+      pushBounded(ctx.activity, { id, name: 'earlier_answer', summary: known.summary.slice(0, 240), status: 'ok' }, LIMITS.activity);
+      this.#broadcast('run_activity', { run_id: ctx.run_id, activity: ctx.activity });
+    })]);
+  }
+
+  #openQuestion(st, ctx, questions) {
+    if (st.deleted || ctx.kickedFromChannel) return;
+    const c = st.config, id = `apr_${crypto.randomUUID().slice(0, 12)}`;
+    const question = this.store.createApproval({
+      id, run_id: ctx.run_id, agent_id: c.id, instance_uid: c.uid, reply_seq: ctx.msg.seq,
+      tool_name: 'AskUserQuestion', summary: summarizeToolInput('AskUserQuestion', { questions }), input: { questions },
+    });
+    if (!question) return void ctx.asked.push(questions);
+    this.pendingApprovals.set(id, { agentId: c.id, question });
+    ctx.approvals.push(question);
+    this.#broadcast('approval_requested', { approval: question });
+  }
+
+  #settleQuestion(st, id, patch) {
+    this.pendingApprovals.delete(id);
+    this.#afterApproval(st, this.store.resolveApproval(id, patch));
+  }
+
+  #dropQuestions(match, note) {
+    for (const [id, { question }] of [...this.pendingApprovals]) {
+      if (!question || !match(question)) continue;
+      this.pendingApprovals.delete(id);
+      const gone = this.store.resolveApproval(id, { status: 'expired', decided_by: 'system', note });
+      this.#broadcast('approval_resolved', { approval: gone || { ...question, status: 'expired', decided_by: 'system', note } });
+    }
+  }
+
+  #answerQuestion(st, record, answers, by) {
+    const { questions } = record.input, ctx = st?.current?.run_id === record.run_id ? st.current : null;
+    const given = questions.map((q, i) => String(answers[q.id || q.question || `q${i}`] ?? '').trim());
+    if (!given.some(Boolean)) {
+      this.#settleQuestion(st, record.id, { status: 'denied', decided_by: by });
+      ctx?.session?.steer?.(`skipped:${record.id}`, `The owner closed this question without an answer: "${record.summary}" ${WITHOUT_ANSWER}`).catch(() => {});
+      return { ok: true, approval: this.store.getApproval(record.id) };
+    }
+    this.#postAnswer(st, record, given, by);
+    const kept = by === this.config.defaultHuman
+      ? this.keptAnswers.keep({ questions, given: (_q, i) => given[i], project_dir: this.#projectOfRun(st, record.run_id), handed: ctx?.handedAnswers })
+      : [];
+    kept.forEach((id) => (ctx ? (ctx.toldAnswers ??= new Set()).add(id) : null));
+    this.passOn(kept, record);
+    return { ok: true, approval: this.store.getApproval(record.id), ...(kept.length ? { kept_answers: kept } : {}) };
+  }
+
+  /** The answer goes where the question came from, and asks for the same work: thread, model and plan mode. */
+  #postAnswer(st, record, given, by) {
+    const run = this.store.getRun(record.run_id), { name: channel } = this.#requireOpenChannel(run?.channel || '');
+    const why = this.#blockReasonFor(st, { channel, sender: this.config.defaultHuman }) || this.#queueFull(st);
+    if (UNHEARD[why]) throw new RunnerHttpError(409, UNHEARD[why](st.config.id)); // the question stays, with what was typed
+    const asked = run.trigger_seq ? this.db.getMessage(run.trigger_seq) : null;
+    const overrides = asked?.meta?.overrides || asked?.meta?.turn_overrides, { questions } = record.input;
+    const chosen = given.map((text, i) => (questions[i].options?.some((o) => o.label === text) ? askedLine(text) : text)); // Codex wrote it, the owner only pressed it
+    this.runtime.postAndBroadcast({
+      channel, sender: this.config.defaultHuman, to: [st.config.id], reply_to: asked && !asked.deleted_at ? asked.reply_to ?? asked.seq : null,
+      kind: 'chat', body: answerText(questions, chosen), delivery_mode: 'steer', client: 'web',
+      meta: { actor: by === this.config.defaultHuman ? 'human' : 'api', answers: [record.id], ...(overrides ? { overrides } : {}) },
+    });
+    this.#settleQuestion(st, record.id, { status: 'allowed', decided_by: by, note: redactSecrets(given.filter(Boolean).join(' | ')) });
+  }
+
+  /** What the owner writes to an AI closes what it still asks in that room: it is the answer, or the talk has moved on. */
+  #closeQuestions(st, msg) {
+    let closed = 0;
+    for (const [id, { agentId, question }] of [...this.pendingApprovals]) {
+      if (!question || agentId !== st.config.id || this.store.getRun(question.run_id)?.channel !== msg.channel) continue;
+      this.#settleQuestion(st, id, { status: 'allowed', decided_by: msg.sender, note: redactSecrets(String(msg.body || '').replace(/^\s*@[\w-]+[\s,:]+/, '').replace(/\s+/g, ' ')).slice(0, 240) });
+      closed += 1;
+    }
+    return closed > 0;
   }
 
   /** Once a plan is approved the rest of the turn may carry it out. Each edit still asks, as in "Ask first". */
@@ -1862,10 +2004,10 @@ export class RunnerManager {
     const view = this.live.get(approval.run_id);
     if (view) {
       view.approvals = view.approvals.map((a) => (a.id === approval.id ? approval : a));
-      if (!view.approvals.some((a) => a.status === 'pending')) view.status = 'running';
+      if (!view.approvals.some(blocksTurn)) view.status = 'running';
       this.#broadcast('run_status', { run_id: view.run_id, status: view.status });
     }
-    if (st?.current?.run_id === approval.run_id && !view?.approvals.some((a) => a.status === 'pending')) {
+    if (st?.current?.run_id === approval.run_id && !view?.approvals.some(blocksTurn)) {
       st.current.status = 'running';
       this.store.updateRun(approval.run_id, { status: 'running' });
     }
@@ -2101,11 +2243,11 @@ export class RunnerManager {
     const fromHuman = (msg.meta?.actor === 'human' && msg.sender === this.config.defaultHuman) || msg.meta?.human_teammate === true;
     const isManualWake = Boolean(msg.meta?.manual_wake);
     const isMentionAll = msg.meta?.mention_all === true;
-    const asksOne = Boolean(msg.meta?.checks || msg.meta?.fixes); // A check has one checker. An AI that hears everything would seal its own work.
+    const asksOne = Boolean(msg.meta?.checks || msg.meta?.fixes || msg.meta?.answers); // A check has one checker: an AI that hears everything would seal its own work. An answer is for the one that asked.
     const directMentionList = isMentionAll ? (Array.isArray(msg.meta?.direct_mentions) ? msg.meta.direct_mentions : []) : msg.mentions || [];
     const blockFor = (st, isBroadcastAll = false) => this.#blockReasonFor(st, msg, { isBroadcastAll, isManualWake });
     const eligible = (st, isBroadcastAll = false) => blockFor(st, isBroadcastAll) === null;
-    const targets = new Set();
+    const targets = new Set(), overheard = new Set();
 
     for (const st of this.agents.values()) {
       const c = st.config;
@@ -2126,6 +2268,7 @@ export class RunnerManager {
         }
       } else if ((isMentionAll && !fromManaged && eligible(st, true)) || (c.trigger === 'channel' && fromHuman && !asksOne && eligible(st, false))) {
         targets.add(st);
+        if (!isMentionAll && (msg.mentions?.length || msg.to?.length)) overheard.add(st);
       }
     }
 
@@ -2140,12 +2283,13 @@ export class RunnerManager {
       if (name.endsWith('*') && roles.has(name.slice(0, -1))) all.add(name.slice(0, -1));
       else if (roles.has(name)) one.add(name);
     }
-    for (const role of all) for (const st of roles.get(role)) if (eligible(st)) targets.add(st);
+    for (const role of all) for (const st of roles.get(role)) if (eligible(st)) { targets.add(st); overheard.delete(st); }
     for (const role of one) {
       if (all.has(role)) continue;
       const owner = this.db.getAgent(role);
       if (owner && !owner.metadata?.placeholder && !owner.metadata?.retired_at && !owner.metadata?.removed_at) continue;
       const pool = roles.get(role).filter((st) => eligible(st, false));
+      for (const st of pool) overheard.delete(st);
       if (pool.length && !pool.some((st) => targets.has(st))) targets.add(pickLeastBusy(pool));
     }
 
@@ -2161,7 +2305,7 @@ export class RunnerManager {
         const relay = this.#maybeQueueRelay(st, msg, hop);
         if (relay) { deliveries.push({ agent: st.config.id, status: 'pending_relay', relay_id: relay.id, via: 'managed' }); continue; }
       }
-      const res = this.#enqueue(st, msg, hop);
+      const res = this.#enqueue(st, msg, hop, { overheard: overheard.has(st) });
       deliveries.push(
         res?.queued
           ? { agent: st.config.id, status: 'queued', via: 'managed', ...(this.paused ? { paused: true } : {}) }
@@ -2185,18 +2329,22 @@ export class RunnerManager {
     } catch { /* ignore */ }
   }
 
-  #enqueue(st, msg, hop) {
+  #queueFull(st) {
     const now = Date.now();
     st.recentRuns = st.recentRuns.filter((t) => now - t < LIMITS.rateWindowMs);
-    if (st.recentRuns.length >= LIMITS.rateMaxRuns) {
-      this.#notice(msg, `\`${st.config.id}\` is rate-limited (${LIMITS.rateMaxRuns} runs per minute). Try again shortly.`, st.config.id);
-      return { ok: false, queued: false, reason: 'rate_limited' };
+    return st.recentRuns.length >= LIMITS.rateMaxRuns ? 'rate_limited' : st.queue.length >= LIMITS.queue ? 'queue_full' : '';
+  }
+
+  /** `overheard`: this AI hears everything in the room, and the message is for somebody else. */
+  #enqueue(st, msg, hop, { overheard = false } = {}) {
+    const reason = this.#queueFull(st);
+    if (reason) {
+      this.#notice(msg, reason === 'rate_limited'
+        ? `\`${st.config.id}\` is rate-limited (${LIMITS.rateMaxRuns} runs per minute). Try again shortly.`
+        : `\`${st.config.id}\` already has ${LIMITS.queue} queued requests; this one was dropped.`, st.config.id);
+      return { ok: false, queued: false, reason };
     }
-    if (st.queue.length >= LIMITS.queue) {
-      this.#notice(msg, `\`${st.config.id}\` already has ${LIMITS.queue} queued requests; this one was dropped.`, st.config.id);
-      return { ok: false, queued: false, reason: 'queue_full' };
-    }
-    st.recentRuns.push(now);
+    st.recentRuns.push(Date.now());
     this.hopPauses.delete(`${msg.channel}:${st.config.id}`);
     const followup = (st.current || st.ending) && msg.seq && this.#isHumanSender(msg) ? 'waiting' : '';
     const run = this.store.createRun({ agent_id: st.config.id, instance_uid: st.config.uid, channel: msg.channel, trigger_seq: msg.seq, hop, followup, outside: Boolean(this.#outside(msg)) });
@@ -2206,6 +2354,7 @@ export class RunnerManager {
       mode: String(msg.meta?.delivery_mode || msg.delivery_mode || '').toLowerCase() === 'steer' ? 'steer' : 'queue',
       overrides: rawOv && typeof rawOv === 'object' ? { ...rawOv } : null,
       overrideText: null, created_at: nowIso(),
+      closedQuestion: msg.meta?.typed === true && !overheard && this.#closeQuestions(st, msg),
     };
     if (msg.meta?.priority === 'front' && st.queue.length) st.queue.unshift(item);
     else st.queue.push(item);
@@ -2256,14 +2405,16 @@ export class RunnerManager {
     const c = st.config;
     if (mode !== 'steer' || !msg.seq || msg.channel !== ctx.channel || !this.#isHumanSender(msg) || ctx.outside) return false;
     if (['compare', 'manual_wake', '_handoff_context', '_attempted_models', '_agent_failover_used'].some((k) => msg.meta?.[k])) return false;
-    if (msg.reply_to ? msg.reply_to !== (ctx.msg.reply_to ?? ctx.msg.seq) : ctx.msg.reply_to) return false;
-    if (this.#blindRound(msg) || this.#blindRound(ctx.msg)) return false;
+    if (!msg.meta?.answers?.some((id) => ctx.approvals.some((a) => a.id === id))) { // what this turn asked itself always fits
+      if (msg.reply_to ? msg.reply_to !== (ctx.msg.reply_to ?? ctx.msg.seq) : ctx.msg.reply_to) return false;
+      if (this.#blindRound(msg) || this.#blindRound(ctx.msg)) return false;
 
-    const s = this.#turnSettings(st, msg, overrides);
-    if (s.turnModel !== ctx.turnModel || s.turnEffort !== ctx.turnEffort || (s.overrides?.worktreeCwd || s.overrides?.cwd || '') !== ctx.askedCwd) return false;
-    if (s.untrustedTrigger && !ctx.untrustedTrigger) return false; // that turn may be allowed to act without asking
-    const asksAnyway = ctx.effectiveMode === 'ask' && s.approvalMode !== 'read-only';
-    if (s.planMode !== ctx.planMode || (s.approvalMode !== ctx.effectiveMode && !asksAnyway)) return false;
+      const s = this.#turnSettings(st, msg, overrides);
+      if (s.turnModel !== ctx.turnModel || s.turnEffort !== ctx.turnEffort || (s.overrides?.worktreeCwd || s.overrides?.cwd || '') !== ctx.askedCwd) return false;
+      if (s.untrustedTrigger && !ctx.untrustedTrigger) return false; // that turn may be allowed to act without asking
+      const asksAnyway = ctx.effectiveMode === 'ask' && s.approvalMode !== 'read-only';
+      if (s.planMode !== ctx.planMode || (s.approvalMode !== ctx.effectiveMode && !asksAnyway)) return false;
+    }
     if (c.approvalMode === 'yolo' && c.yoloExpiresAt && Date.parse(c.yoloExpiresAt) <= Date.now()) return false;
 
     const running = Number(ctx.usageLive?.costUsd || 0);
@@ -2306,6 +2457,7 @@ export class RunnerManager {
       const text = [
         `New message for you, sent while you work. Take it into account from here on and answer it in the same reply:\n${fmt(item.msg, 20000)}`,
         ...fileParts(item.msg, textExcerpts),
+        ...(item.closedQuestion ? [REPLIED_INSTEAD] : []),
       ].join('\n\n');
       taken = this.#canJoin(st, item) && (await ctx.session.steer(item.run.id, text, { images }));
     } catch (err) {
@@ -2532,6 +2684,7 @@ export class RunnerManager {
       permission: (p) => this.#onPermission(st, p, session),
       steerable: () => { this.#tellHears(st); this.#steerWaiting(st); },
       steered: ({ id }) => this.#onSteered(st, id),
+      question: (q) => this.#onQuestion(st, q, session),
       turn_end: (r) => this.#trackGit(this.#onTurnEnd(st, r)),
       log: ({ stream, text }) => this.#pushLog(st, stream, text),
       exit: () => {
@@ -2922,12 +3075,17 @@ export class RunnerManager {
     if (msg.meta?._limit_worked) parts.push('Your last turn stopped halfway because the plan\'s usage limit was reached. The limit has reset. Go on where you stopped, and do not repeat what is already done. This was the message:');
     parts.push(`New message for you:\n${fmt(msg, 20000)}`);
     parts.push(...fileParts(msg, textExcerpts));
+    if (st.current?.item.closedQuestion) parts.push(REPLIED_INSTEAD);
     return parts.join('\n\n');
   }
 
   /** Where answers belong: the project of the room, also when the AI works in a copy of it or was set up in another one. */
   #projectOf(ctx, c) {
     return ctx?.origin?.cwd || (ctx?.channel && this.projectFolder?.(ctx.channel, c)) || c.cwd || this.config.rootDir || '';
+  }
+
+  #projectOfRun(st, runId) {
+    return this.#projectOf(st?.current?.run_id === runId ? st.current : { channel: this.store.getRun(runId)?.channel }, st?.config || {});
   }
 
   /** The one who changes files when everyone is called: the first that can. Decided once, so that all of them hear the same name. */
@@ -3109,7 +3267,7 @@ export class RunnerManager {
       overrides: { ...(overrides || {}), approvalMode: effectiveMode, planMode },
       resolvedWorktreeCwd: '', effectiveCwd: c.cwd || this.config.rootDir || '',
       checkpointBefore: '', checkpointAfter: '', tempImageFiles: [],
-      item, steers: [], handing: Promise.resolve(), askedCwd: overrides?.worktreeCwd || overrides?.cwd || '',
+      item, steers: [], handing: Promise.resolve(), asked: [], telling: null, askedCwd: overrides?.worktreeCwd || overrides?.cwd || '',
       // It starts without what was said in the room, and the room's own conversation goes on afterwards as if it had not been.
       outside, discardContext: Boolean(outside),
     };
@@ -3176,6 +3334,7 @@ export class RunnerManager {
         this.#closeOutRun(st, ctx, `removed from #${ctx.kickedFromChannel} mid-run`);
         this.#broadcastAgents();
         setImmediate(() => this.#runNext(st));
+        if (c.provider === 'codex') this.#kickCodex(st);
         return;
       }
       if (ctx.interrupted) {
@@ -3194,7 +3353,9 @@ export class RunnerManager {
         return;
       }
       for (const q of [item, ...st.queue]) q.carriedBy = null; // that process is gone
-      const turnText = outside ? this.#composeOutsideTurn(msg, outside, { planMode }) : this.#composeTurn(st, msg, { planMode, textExcerpts });
+      const asked = outside ? this.#composeOutsideTurn(msg, outside, { planMode }) : this.#composeTurn(st, msg, { planMode, textExcerpts });
+      const onlySays = outside || planMode || effectiveMode === 'plan' || (this.handsBySeq?.get(msg.seq) ?? c.id) !== c.id; // the last one: another AI makes the changes
+      const turnText = c.provider === 'codex' && !onlySays ? `${asked}\n\n${CODEX_WORKS_FIRST}` : asked;
       // The reopened session began under other instructions, and Claude Code keeps those. So the room's go in the message.
       const promptText = ctx.reopening ? wrapSystemPrompt(this.#systemPrompt(c), turnText) : turnText;
       ctx.turnSent = true;
@@ -3495,7 +3656,7 @@ export class RunnerManager {
       if (!this.pendingApprovals.has(id)) return;
       this.pendingApprovals.delete(id);
       const resolved = this.store.resolveApproval(id, { status: 'expired', decided_by: 'timeout', note: 'no decision in time' });
-      targetSession?.respondPermission(p.requestId, { behavior: 'deny', message: 'Nobody approved this in time; it was denied automatically.' });
+      targetSession?.respondPermission(p.requestId, { behavior: 'deny', message: p.toolName === 'AskUserQuestion' ? `Nobody answered in time. ${WITHOUT_ANSWER}` : 'Nobody approved this in time; it was denied automatically.' });
       this.#afterApproval(st, resolved);
       this.#notice(ctx.msg, unansweredNotice(c, p), `${c.id}:${id}`);
     }, c.approvalTimeoutSec * 1000);
@@ -3521,10 +3682,10 @@ export class RunnerManager {
     return released;
   }
 
-  #expireRunApprovals(ctx, note, { swallow = false, active = null } = {}) {
+  #expireRunApprovals(ctx, note, { swallow = false, active = null, keepQuestions = false } = {}) {
     for (const a of ctx.approvals) {
       const pending = this.pendingApprovals.get(a.id);
-      if (!pending) continue;
+      if (!pending || (keepQuestions && pending.question)) continue;
       clearTimeout(pending.timer);
       this.pendingApprovals.delete(a.id);
       try {
@@ -3660,7 +3821,8 @@ export class RunnerManager {
         this.#closeOutRun(st, ctx, reason);
         return;
       }
-      this.#expireRunApprovals(ctx, 'run ended');
+      if (ctx.telling) await ctx.telling;
+      this.#expireRunApprovals(ctx, 'run ended', { keepQuestions: r.ok && !ctx.interrupted });
       const finalDiff = (r.diff ? summarizeUnifiedDiff(r.diff, { source: c.provider }) : null) || ctx.diff || null;
       const recordedDiff = !finalDiff && (r.ok || ctx.activity.length > 0) ? this.#recordFolder(ctx) : null;
 
@@ -3669,7 +3831,9 @@ export class RunnerManager {
         (ctx.interrupted || /^(?:Request )?(?:interrupted|cancell?ed|aborted)(?: by (?:the )?(?:human|user))?\.?$/i.test(r.error));
       if (cancelled) ctx.interrupted = true;
       const status = ctx.interrupted ? 'interrupted' : r.ok ? 'done' : 'error';
-      const rawBody = ctx.text.trim() || (r.resultText || '').trim();
+      const wordy = r.aside?.length > LIMITS.thoughtsKept; // more than its thoughts can hold, so it stays in the reply
+      const rawBody = ((!wordy && r.finalText) || ctx.text).trim() || (r.resultText || '').trim();
+      if (r.aside && !wordy) ctx.thinking = [r.aside, ctx.thinking.trim()].filter(Boolean).join('\n\n').slice(0, LIMITS.thinkingChars);
       const errStr = !r.ok ? String(r.error || 'unknown error').trim().slice(0, 800) : '';
       let errInfo = !r.ok ? classifyTurnError(`${rawBody}\n${errStr}`) : null;
       if (errInfo?.kind === 'auth' && rawBody.length > ERROR_ONLY_CHARS) errInfo = classifyTurnError(errStr);
@@ -3760,26 +3924,29 @@ export class RunnerManager {
       if (status === 'done') Object.assign(st, { lastError: '', lastErrorKind: '', lastErrorAt: null, lastFailedRunId: null });
       else if (status === 'error') Object.assign(st, { lastError: limit ? limitMessage(limit.name, limit.label).replaceAll('*', '') : errStr, lastErrorKind: errInfo?.kind || 'unknown', lastErrorAt: nowIso(), lastFailedRunId: ctx.run_id });
 
+      // What it asked and nobody answered is in its reply: for the other AIs, for a chat outside this app, and for later. If it says nothing else, so is the rest.
+      const mine = ctx.approvals.filter(staysOpen).map((a) => this.store.getApproval(a.id) || a), open = mine.filter((a) => a.status === 'pending');
+      const hubPosts = status === 'done' && !ctx.interrupted && typeof this.db.readMessages === 'function'
+        ? this.db.readMessages({ channel: ctx.channel, since_seq: ctx.startedSeq ?? 0, sender: c.id, limit: 50 }).filter((m) => !m.meta?.managed) : [];
+      const unanswered = status === 'done' && !rawBody && !hubPosts.length ? mine : mine.filter((a) => a.status === 'pending' || a.decided_by === 'system');
+      const asks = redactSecrets(questionText([...ctx.asked, ...unanswered.map((a) => a.input.questions)].flat()));
+
       let suppressPost = false;
       let linkedHubPost = null;
-      if (status === 'interrupted' && !rawBody) {
+      if (status === 'interrupted' && !rawBody && !asks) {
         suppressPost = true;
-      } else if (status === 'done' && !ctx.interrupted && typeof this.db.readMessages === 'function') {
-        const hubPosts = this.db.readMessages({ channel: ctx.channel, since_seq: ctx.startedSeq ?? 0, sender: c.id, limit: 50 }).filter((m) => !m.meta?.managed);
+      } else {
         const lastHubPost = hubPosts.at(-1);
         if (lastHubPost && (!ctx.outside || lastHubPost.reply_to === (ctx.msg.reply_to ?? ctx.msg.seq)) && isDuplicateOfHubPost(rawBody, lastHubPost)) { suppressPost = true; linkedHubPost = lastHubPost; }
       }
 
+      const written = (...parts) => parts.filter(Boolean).join('\n\n');
       let body = rawBody;
-      if (!suppressPost) {
-        if (status === 'interrupted') body = `${rawBody}\n\n_Interrupted._`;
-        else if (!r.ok) {
-          const rawLower = rawBody.toLowerCase();
-          const errLower = errStr.toLowerCase();
-          const said = plainError(errStr);
-          body = !rawBody || rawLower === errLower || (errLower && rawLower.includes(errLower)) ? `**Run failed:** ${said}` : `${rawBody}\n\n**Run failed:** ${said}`;
-        }
-        body = redactSecrets(body || '_(no reply)_');
+      if (!suppressPost || asks) {
+        const errLower = errStr.toLowerCase(), onlyError = status === 'error' && errLower && rawBody.toLowerCase().includes(errLower);
+        const ending = status === 'interrupted' ? '_Interrupted._' : status === 'error' ? `**Run failed:** ${plainError(errStr)}` : '';
+        body = written(suppressPost || onlyError ? '' : redactSecrets(rawBody), asks, redactSecrets(ending)) || '_(no reply)_';
+        suppressPost = false;
       }
 
       // What was written before the limit still goes to the room. The limit itself is said once.
@@ -3787,10 +3954,10 @@ export class RunnerManager {
       const toldAt = limit ? this.limits.toldAt(c.uid, ctx.channel, waitId) : null;
       const told = toldAt && !this.db.getMessage(toldAt)?.deleted_at ? toldAt : null;
       if (limit) {
-        body = redactSecrets([wrote, heir || told ? '' : limitMessage(limit.name, limit.label)].filter(Boolean).join('\n\n'));
+        body = written(redactSecrets(wrote), asks, heir || told ? '' : limitMessage(limit.name, limit.label));
         suppressPost = !body;
       } else if (ctx.stoppedBeforePaying) {
-        body = redactSecrets([rawBody, '**Stopped before it cost extra.** The plan is used up again, and going on would have been billed as extra usage.'].filter(Boolean).join('\n\n'));
+        body = written(redactSecrets(rawBody), asks, '**Stopped before it cost extra.** The plan is used up again, and going on would have been billed as extra usage.');
         suppressPost = false;
       }
 
@@ -3804,7 +3971,7 @@ export class RunnerManager {
         if (st.signIn) st.signIn.watched = signedOut;
         this.#watchSignIns();
         const partial = rawBody.length > ERROR_ONLY_CHARS || !isFatalAuthError(rawBody) ? redactSecrets(rawBody) : '';
-        body = [partial, signInMessage(c, { watched: signedOut })].filter(Boolean).join('\n\n');
+        body = written(partial, asks, signInMessage(c, { watched: signedOut }));
       }
 
       const tokens = extractTokenCounts(r.usage);
@@ -3903,13 +4070,14 @@ export class RunnerManager {
               cost_usd: finalUsageLive.costUsd, usage: r.usage || null, usage_live: finalUsageLive,
               tools: ctx.activity.slice(-20).map((a) => ({ name: a.name, summary: a.summary.slice(0, 120), status: a.status })),
               timeline: timelineCompact,
-              ...(thinkingClean ? { thinking_summary: thinkingClean.replace(/\s+/g, ' ').slice(0, 240), thinking: thinkingClean.slice(0, 4000) } : {}),
+              ...(thinkingClean ? { thinking_summary: thinkingClean.replace(/\s+/g, ' ').slice(0, 240), thinking: thinkingClean.slice(0, LIMITS.thoughtsKept) } : {}),
               ...(ctx.plan?.length ? { plan: ctx.plan } : {}),
-              ...checkpoints, approvals: ctx.approvals.length, memory_used: ctx.memoryUsed || 0,
+              ...checkpoints, approvals: ctx.approvals.filter((a) => a.tool_name !== 'AskUserQuestion').length, memory_used: ctx.memoryUsed || 0,
               ...(ctx.taintGuarded && !fatalAuth ? { taint_guarded: true } : {}),
               ...(r.fallbackFrom || ctx.fallbackFrom ? { fallback_from: r.fallbackFrom || ctx.fallbackFrom, fallback_reason: r.fallbackReason || ctx.fallbackReason || '' } : {}),
               ...errorExtra,
               ...(finalDiff ? diffMeta(finalDiff) : {}),
+              ...(open.length && status === 'done' ? { asks: { ids: open.map((a) => a.id), text: asks } } : {}),
             },
           }).message;
         } catch (err) { this.#pushLog(st, 'post', err.message); }

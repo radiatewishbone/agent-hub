@@ -151,7 +151,7 @@ export function createKeptAnswers({ db, owner, changed = () => {} }) {
       db.touchMemoryNotes(list.map((a) => a.id));
       return {
         ids: list.map((a) => a.id),
-        text: list.length ? `The owner already answered these questions in this project. Use the answers instead of asking again, and say so in a few words when you do. Ask only when something has changed or the step cannot be undone.\n${list.map(line).join('\n')}` : '',
+        text: list.length ? `The owner already answered these questions in this project. Take each answer as if it had just been given: do not ask again, do the whole task with it, and say in a few words which answer you used. Ask only about what it does not cover, or before a step that cannot be undone.\n${list.map(line).join('\n')}` : '',
       };
     },
 
@@ -169,7 +169,7 @@ export function createKeptAnswers({ db, owner, changed = () => {} }) {
       const replies = questions.map((q, i) => [q.id || q.question || `q${i}`, found[i].length
         ? `${found[i].map((a) => `${a.answer} (the owner's answer on ${day(a.at)} to "${a.question}")`).join('; before that: ')}. The owner did not see your question now. If this settles it, go on and say in a few words that you used that answer. If it does not fit, ask the same question once more and it goes to the owner.`
         : 'Not answered yet. Ask this one again on its own, and it goes to the owner.']);
-      return { ids: used.map((a) => a.id), all: found.every((f) => f.length), answers: Object.fromEntries(replies), summary: redactSecrets(used.map((a) => a.answer).join(', ')) };
+      return { ids: used.map((a) => a.id), all: found.every((f) => f.length), answers: Object.fromEntries(replies), given: found.map(([a]) => a?.answer || ''), summary: redactSecrets(used.map((a) => a.answer).join(', ')) };
     },
   };
 }

@@ -445,7 +445,7 @@ test('room participants use exact handles, scoped runs and recent posts even whe
   assert.doesNotMatch(html, /state-working|data-insert-mention="(?:other|old|codex)"/);
   const active = renderRoomStage(state, managed, [{ agent: 'editor', status: 'awaiting_approval' }]);
   assert.match(active, /state-awaiting_approval/);
-  assert.match(active, /1 awaiting approval/);
+  assert.match(active, /1 waiting for you/);
 });
 
 test('message cards use recorded recipients and acknowledgement has only the reaction action', () => {
@@ -936,7 +936,7 @@ test('an agent that waits for approval is not shown as working, on Radar or in i
   const radar = renderSwarmGraph({ agents: [builder, agent('neon', { status: 'working' })], managed: { builder: entry } });
   const under = (id) => radar.match(new RegExp(`data-radar-agent="${id}"[^]*?radar-node-sub"[^>]*>([^<]*)<`))[1];
   assert.match(radar, /radar-node[^"]*node-awaiting_approval/);
-  assert.equal(under('builder'), 'Needs approval');
+  assert.equal(under('builder'), 'Waiting for you');
   assert.equal(under('neon'), 'Working');
 
   const live = { run_id: 'r1', agent: 'builder', channel: 'general', status: 'awaiting_approval', started_at: '2026-11-28T03:00:00Z', activity: [] };
@@ -983,7 +983,7 @@ test('Board, Radar and the details give an agent the same status, and people are
   const switchedOff = (id, live) => ({ config: { id, provider: 'claude', enabled: false }, state: { status: 'disabled' }, run: live });
   const managed = { builder: switchedOff('builder', run), tester: switchedOff('tester') };
   const offBoard = renderBoardView(buildBoardModel({ agents: [off, idle], managed, liveRuns: [run] }), {});
-  for (const [a, label, liveRun] of [[off, 'Needs approval', run], [idle, 'Disabled', null]]) {
+  for (const [a, label, liveRun] of [[off, 'Waiting for you', run], [idle, 'Disabled', null]]) {
     assert.equal(pill(renderRosterList([a], managed, 'human')), label);
     assert.equal(under(a.id, renderSwarmGraph({ agents: [a], managed })), label);
     assert.equal(pill(offBoard.slice(offBoard.indexOf(`data-board-agent="${a.id}"`))), label);
@@ -2862,23 +2862,23 @@ test('v3.4.0 Unified Needs You Drawer groups by what the owner has to do, with A
   );
 
   const [, waiting, review, notices] = fullHtml.split('<section class="ny-group">');
-  assert.match(waiting, /<h3>Waiting on you <span class="mono-meta">3<\/span><\/h3>/);
+  assert.match(waiting, /<h3>Waiting for you <span class="mono-meta">3<\/span><\/h3>/);
   assert.match(review, /<h3>Ready to review <span class="mono-meta">2<\/span><\/h3>/);
   assert.match(notices, /<h3>Notices <span class="mono-meta">1<\/span><\/h3>/);
 
-  // Waiting on you: held relay (with draft override, escaping, Approve & Relay + Drop)
+  // Waiting for you: held relay (with draft override, escaping, Approve & Relay + Drop)
   assert.match(fullHtml, /@claude[\s\S]*?-&gt;[\s\S]*?@codex/);
   assert.match(fullHtml, /class="field-textarea relay-edit-input"[^>]*data-relay-edit-input="rel_42"[^>]*>Edited prompt for &lt;codex&gt;<\/textarea>/);
   assert.match(fullHtml, /data-approve-relay="rel_42"[^>]*>Approve &amp; Relay<\/button>/);
   assert.match(fullHtml, /data-drop-relay="rel_42"[^>]*>Drop<\/button>/);
 
-  // Waiting on you: tool approval
+  // Waiting for you: tool approval
   assert.match(waiting, /Let <strong>@codex<\/strong> use Bash\?/);
   assert.match(waiting, /<pre class="approval-what">rm -rf &lt;tmp&gt;<\/pre>/);
   assert.match(waiting, /data-ny-approve-tool="apr_9"[^>]*>Allow once<\/button>/);
   assert.match(waiting, /data-ny-deny-tool="apr_9"[^>]*>Deny<\/button>/);
 
-  // Waiting on you: paused agent + the files it holds + Resume + Release Leases
+  // Waiting for you: paused agent + the files it holds + Resume + Release Leases
   assert.match(waiting, /<strong>@gemini<\/strong> is on hold after 4 agent-to-agent messages in a row/);
   assert.match(waiting, /Resume lets it answer message #205\./);
   assert.match(waiting, /Other agents cannot edit <code>src\/auth\/oauth\.mjs<\/code> until it is released\./);
@@ -2915,7 +2915,7 @@ test('v3.4.0 Unified Needs You Drawer groups by what the owner has to do, with A
     unmerged_worktrees: [{ id: 'wt_1', branch: 'feat/x', ahead: 2 }, { id: 'wt_2', branch: 'feat/y', ahead: 1, in_progress: true }],
   });
   assert.match(partialHtml, /<h3>Ready to review <span class="mono-meta">1<\/span><\/h3>/);
-  assert.doesNotMatch(partialHtml, /Waiting on you|Notices/);
+  assert.doesNotMatch(partialHtml, /Waiting for you|Notices/);
   assert.match(partialHtml, /Still being worked on: <code>feat\/y<\/code>/);
 });
 
@@ -5802,6 +5802,25 @@ test('Desktop notifications say who waits for what, without the text of any mess
   }
 });
 
+test('What an AI asks is shown as a question, not as something to approve', () => {
+  const asks = { id: 'q', agent_id: 'codex', tool_name: 'AskUserQuestion', summary: 'Which colour? / Who <sees> it?', status: 'pending', created_at: '2026-12-30T03:00:00Z' };
+  const plan = { ...asks, id: 'p', agent_id: 'claude', tool_name: 'ExitPlanMode', summary: '' };
+  const tool = { ...asks, id: 't', agent_id: 'qwen', tool_name: 'Bash', summary: 'npm test' };
+  const html = renderBoardView(buildBoardModel({ agents: [agent('codex'), agent('claude'), agent('qwen')], approvals: [asks, plan, tool] }), {});
+  const text = (part) => part.replace(/<[^>]+>/g, ' ').replace(/\s+/g, ' ').trim();
+  const cards = html.split('<article class="board-card').slice(1).map((part) => text(`<${part.split('</article>')[0]}`).replace(/ (?:\d+\w ago|just now)/, ''));
+  assert.deepEqual(cards, ['A question for you @codex Which colour? / Who &lt;sees&gt; it? Open Question', 'Approval @claude Approve this plan? Open Plan', 'Approval @qwen Bash: npm test Decide']);
+  const tile = (id) => text(html.split(`data-board-agent="${id}">`)[1].split('</article>')[0]);
+  assert.match(tile('codex'), /Waiting for you Which colour\? \/ Who &lt;sees&gt; it\? Open Question Details$/);
+  assert.match(tile('claude'), /Waiting for you Approve this plan\? Open Plan Details$/);
+  assert.match(tile('qwen'), /Waiting for you Bash: npm test Decide Details$/);
+  assert.deepEqual([asks, plan, tool].map((ap) => { const n = formatDesktopNotification('approval', ap); return [n.title, n.body]; }), [
+    ['Utazora · A question for you', '@codex is waiting for you'],
+    ['Utazora · Approval needed', '@claude has a plan for you to approve'],
+    ['Utazora · Approval needed', '@qwen is waiting to run Bash'],
+  ]);
+});
+
 test('A draft that would reach nobody offers the AIs that could answer', () => {
   const base = { defaultHuman: 'human', sender: 'human', channel: 'general', agents: [agent('human'), managedAgent('claude', 'coder')], managed: { claude: inst('claude', 'coder') } };
   const quiet = resolveRecipients('is this right?', { ...base, askFirst: ['claude'] });
@@ -5959,10 +5978,10 @@ test('Needs You shows all that another window wants, and keeps what you answered
   const [, said] = /aria-labelledby="(\S+-done) /.exec(done);
   assert.match(done, new RegExp(`<span class="ny-done" id="${said}">`), 'a screen reader hears what you decided');
   assert.equal(done.match(/data-os-answer="allow"/g).length, 1, 'only the open one has buttons');
-  assert.match(done, /Waiting on you <span class="mono-meta">1<\/span>/);
+  assert.match(done, /Waiting for you <span class="mono-meta">1<\/span>/);
   const question = row({ kind: 'question', questions: [{ question: 'Pay with?', multiSelect: true, header: 'Checkout', options: [{ label: 'Card', description: 'Takes a day', preview: '+--+' }, { label: 'PayPal', description: '' }] }] });
   const drafts = new Map([['open_1:0', 'and invoice'], ['open_1:0:pick', ['PayPal']]]);
-  assert.match(list([question], { windowDrafts: drafts }), /Checkout<\/span>Pay with\?[^]*Card<small>Takes a day<\/small><code class="qa-preview">\+--\+<\/code>[^]*aria-pressed="true">PayPal[^]*value="and invoice"[^]*Skip question/, 'what was typed stays next to what was picked');
+  assert.match(list([question], { windowDrafts: drafts }), /Checkout<\/span>Pay with\?[^]*Card<small>Takes a day<\/small><code class="qa-preview">\+--\+<\/code>[^]*aria-pressed="true">PayPal[^]*value="and invoice"[^]*Skip<\/button>/, 'what was typed stays next to what was picked');
 });
 
 test('A message that named nobody offers the AIs that can answer it', () => {

@@ -230,6 +230,7 @@ import {
   reorderAgentQueue,
   resetManagedAgent,
   retryFailedRun,
+  roomRenamed,
   runnerSnapshot,
   savedContext,
   setChannelOverrides,
@@ -2736,6 +2737,7 @@ function messageRenderState() {
     managed: managedAgentStates(),
     liveRuns: Array.isArray(snap?.liveRuns) ? snap.liveRuns : Array.isArray(snap?.live) ? snap.live : [],
     followups: snap.followups,
+    openAsks: new Set(snap.approvals.map((a) => a.id)),
     runsUnknown: Boolean(state.publicConfig.runnersEnabled) && !snap.loaded,
   };
 }
@@ -7359,7 +7361,7 @@ function connectSSE() {
 
     if (matchesCurrentFeedFilter(msg) && !state.messages.some((m) => m.seq === msg.seq)) {
       const welcomeOnly = !$('messageList').childElementCount && !$('playbookStrip').classList.contains('hidden');
-      const nearBottom = welcomeOnly || chat.follows();
+      const nearBottom = welcomeOnly || chat.follows() || Boolean(msg.meta?.answers); // its card was at the end, and goes now
       state.messages.push(msg);
       const shown = isFeedFiltered() || !isQuiet(msg, findLoadedMessageBySeq);
       if (shown) appendMessageToFeed(msg, { stickToBottom: nearBottom });
@@ -7505,6 +7507,7 @@ function connectSSE() {
     if (state.recentAuthors.has(d.from)) { state.recentAuthors.set(d.to, state.recentAuthors.get(d.from)); state.recentAuthors.delete(d.from); }
     sideRooms.renamed(d.from, d.to);
     if (state.channel === d.from) { state.channel = d.to; loadMessages(); }
+    roomRenamed(d.from, d.to);
   });
   es.addEventListener('channel_deleted', (ev) => {
     const d = JSON.parse(ev.data);
@@ -7605,7 +7608,7 @@ function connectSSE() {
   });
   es.addEventListener('channels_updated', (ev) => {
     const d = safeJson(ev);
-    if (d?.channels) { state.channels = d.channels; if (isTeammateSession()) leaveClosedRooms(); populateChannelAndProjectSelects(); renderChannels(); updateHeader(); syncRoomRosterControls(); updateNotifyBar(); }
+    if (d?.channels) { state.channels = d.channels; if (isTeammateSession()) leaveClosedRooms(); populateChannelAndProjectSelects(); renderChannels(); renderLiveRuns(); updateHeader(); syncRoomRosterControls(); updateNotifyBar(); }
     loadNeedsYou().catch(() => {});
   });
   es.addEventListener('worktrees_updated', () => loadNeedsYou().catch(() => {}));
@@ -12562,6 +12565,7 @@ try { if (localStorage.getItem('ahub_composer_options') === '1') setComposerOpti
 let runnersWerePaused = false;
 initRunners({
   confirmFirst: armDestructiveButton, state, renderRoster, updateDocumentTitle, openDiffDrawer,
+  selectRoom: (name) => selectChannel(name, { resetPinned: false }),
   jumpToMessage: (seq, from) => sideRooms.jump(seq, { from }) || jumpToMessage(seq),
   sideFeeds: () => sideRooms.feeds(),
   refreshUsageTelemetry: () => { loadUsageData().catch(() => {}); },

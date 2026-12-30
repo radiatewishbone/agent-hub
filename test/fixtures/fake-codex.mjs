@@ -8,9 +8,13 @@
 //   SLOW                  -> streams delta and waits 700 ms, and on while the file FAKE_HOLD_FILE exists (or cancels on turn/interrupt)
 //   NEED_APPROVAL: <cmd>  -> sends item/commandExecution/requestApproval
 //   EDIT_FILE: <path>     -> sends item/fileChange/requestApproval + turn/diff/updated
+//   ASK: <q> | <a> | <b>  -> asks as Codex 0.177.4 does (`&&` between two questions of one call): goes on while the file
+//                            FAKE_HOLD_FILE exists, then ends its turn. The answer comes as a message, now or in the next turn.
+//                            JUST ASK: says nothing besides. LONG ASK: says much on the way. `!` at the end: the turn fails.
 // FAKE_LOST_SESSION=<id> makes `thread/resume` fail for that thread.
 // It answers `turn/steer` as a server that does not know the method. With FAKE_CODEX_STEER set it takes the message,
-// reads it before the turn ends, and says so with a userMessage item (`no-echo`: without one, as before clientId).
+// reads it before the turn ends, and says so with a userMessage item (`no-echo`: without one, as before clientId; `late`: the turn
+// is over first, and it is refused).
 // While the file FAKE_SIGNED_OUT_FILE names `codex`, it behaves as Codex 0.177.4 does after its login
 // was revoked: `login status` still says it is logged in, `account/read` and every turn say it is not.
 // FAKE_LIMITS_FILE is JSON, read again each time: { codex: { <CODEX_HOME folder or 'default'>: { read: the answer to
@@ -155,9 +159,11 @@ if (argv[0] === 'app-server') {
       const refuse = (message) => out({ id: msg.id, error: { code: -32600, message } });
       if (!process.env.FAKE_CODEX_STEER) return refuse('Invalid request: unknown variant `turn/steer`, expected one of `initialize`, `thread/start`, `turn/start`');
       if (!activeTurn) return refuse('no active turn to steer');
+      if (process.env.FAKE_CODEX_STEER === 'late') { clearTimeout(activeTurn.timer); activeTurn.finish('completed'); setTimeout(refuse, 60, 'no active turn to steer'); return; }
       if (activeTurn.id !== expectedTurnId) return refuse(`expected active turn id \`${expectedTurnId}\` but found \`${activeTurn.id}\``);
-      activeTurn.steers.push({ id: clientUserMessageId, text: (input || []).map((x) => x.text || '').join('\n') });
+      activeTurn.steers.push({ id: clientUserMessageId, text: (input || []).map((x) => x.text || '').join('\n'), parts: (input || []).length });
       out({ id: msg.id, result: { turnId: activeTurn.id } });
+      activeTurn.answered?.();
       return;
     }
 
@@ -213,9 +219,51 @@ if (argv[0] === 'app-server') {
             },
           },
         });
-        out({ method: 'turn/completed', params: { threadId, turn: { id: turnId, items: [], status } } });
+        out({ method: 'turn/completed', params: { threadId, turn: { id: turnId, items: [], status, ...(status === 'failed' ? { error: { message: 'stream disconnected' } } : {}) } } });
       };
       turnState.finish = finish;
+
+      const say = (id, text, phase) => {
+        out({ method: 'item/started', params: { threadId, turnId, item: { id, type: 'agentMessage', text: '', phase } } });
+        for (const delta of text.match(/.{1,12}/gs)) out({ method: 'item/agentMessage/delta', params: { threadId, turnId, itemId: id, delta } });
+        out({ method: 'item/completed', params: { threadId, turnId, item: { id, type: 'agentMessage', text, phase } } });
+      };
+      const answersIn = (text) => [...text.matchAll(/(?:^|: )> (.+)\n\n(.+)$/gm)].map(([, question, answer]) => `${question} -> ${answer}`).join('; ');
+      const write = () => out({ method: 'turn/diff/updated', params: { threadId, turnId, diff: `diff --git a/${turnId}.md b/${turnId}.md\nnew file mode 100644\n--- /dev/null\n+++ b/${turnId}.md\n@@ -0,0 +1 @@\n+${turnId}\n` } });
+      const reply = (text) => {
+        write();
+        say(`go_${turnId}`, 'I have the answer.', 'commentary');
+        say(`final_${turnId}`, answersIn(text) || `Read: ${text.split('\n\n').slice(-2).join(' ')}`, 'final_answer');
+      };
+      const ask = /(JUST |LONG )?ASK:\s*(.+?)(!?)$/m.exec(inputText.slice(Math.max(0, inputText.lastIndexOf('New message for you')))); // not one from earlier in the thread
+      if (ask) {
+        if (ask[1] !== 'JUST ') say(`say_${turnId}`, ask[1] ? `${'I found something. '.repeat(300)}That was all.` : 'I look at the task.', 'commentary');
+        write();
+        const questions = ask[2].split('&&').map((q) => { const [title, ...options] = q.split('|').map((x) => x.trim()); return { title, ...(options.length ? { options } : {}) }; });
+        const item = { id: `call_${turnId}`, type: 'agentMessage', phase: 'final_answer', delivery: 'async', questions, text: questions.map((q) => [q.title, ...(q.options || []).map((o) => `- ${o}`)].join('\n')).join('\n\n') };
+        out({ method: 'item/started', params: { threadId, turnId, item } });
+        out({ method: 'item/completed', params: { threadId, turnId, item } });
+        const waits = () => {
+          if (fs.existsSync(process.env.FAKE_HOLD_FILE || '')) { turnState.timer = setTimeout(waits, 15); return; }
+          if (ask[1] !== 'JUST ') say(`wait_${turnId}`, 'I need your choice first.', 'final_answer');
+          finish(ask[3] ? 'failed' : 'completed');
+        };
+        turnState.answered = () => {
+          clearTimeout(turnState.timer);
+          const { id, text } = turnState.steers.shift();
+          const heard = { id: `user_${id}`, type: 'userMessage', clientId: id, content: [{ type: 'text', text }] };
+          out({ method: 'item/started', params: { threadId, turnId, item: heard } });
+          reply(text);
+          finish('completed');
+        };
+        turnState.timer = setTimeout(waits, 30);
+        return;
+      }
+      if (answersIn(inputText) || inputText.includes('Your question to the owner is closed now.')) {
+        reply(inputText);
+        finish('completed');
+        return;
+      }
 
       const needCmd = /NEED_APPROVAL:\s*(.+)/i.exec(inputText);
       const editFile = /EDIT_FILE:\s*(\S+)/i.exec(inputText);

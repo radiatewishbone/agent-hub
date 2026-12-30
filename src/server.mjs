@@ -1850,10 +1850,10 @@ function createOwnedHubServer(options, config, roomLock) {
       if (type === 'run_started' || type === 'run_finished') keepAwake?.sync();
       if (['run_started', 'run_finished', 'run_queue'].includes(type)) checks?.onRuns(payload);
       if (type === 'approval_requested') {
-        const ap = payload?.approval || payload || {};
+        const ap = payload?.approval || payload || {}, asks = ap.tool_name === 'AskUserQuestion';
         dispatchWebPush('approval', {
-          title: `Approval needed · @${ap.agent_id || ap.agent || 'agent'}`,
-          body: `${ap.tool_name || ap.tool || 'Action'}: ${ap.summary || 'Waiting for your approval'}`,
+          title: `${asks ? 'Question from' : 'Approval needed ·'} @${ap.agent_id || ap.agent || 'agent'}`,
+          body: asks ? ap.summary : ap.tool_name === 'ExitPlanMode' ? 'A plan is ready' : `${ap.tool_name || ap.tool || 'Action'}: ${ap.summary || 'Waiting for your approval'}`,
           tag: `ahub-approval-${ap.id || 'pending'}`,
         });
       } else if (type === 'relay_pending') {
@@ -2520,6 +2520,7 @@ function createOwnedHubServer(options, config, roomLock) {
   const broadcastChannels = () => {
     const channels = db.listChannels({ includeArchived: true });
     broadcastEvent('channels_updated', { channels });
+    runner?.onChannelsChanged();
     return channels;
   };
   const mergeBackChannel = (sourceName, {
@@ -5057,8 +5058,7 @@ function createOwnedHubServer(options, config, roomLock) {
       const wsId = c.sp.get('workspace_id') || '';
       const nowMs = Date.now();
       const pending_relays = db.listPendingRelays({ status: 'pending', limit: 100 });
-      const pending_approvals = (typeof runner?.store?.listApprovals === 'function' ? runner.store.listApprovals({ status: 'pending', limit: 100 }) : [])
-        .map((ap) => ({ ...ap, channel: runner.store.getRun(ap.run_id)?.channel || '' }));
+      const pending_approvals = typeof runner?.store?.listApprovals === 'function' ? runner.store.listApprovals({ status: 'pending', limit: 100 }) : [];
       // Not waiting on the owner: a proposal that another agent can decide, or one left behind in an archived room.
       // People, agents with a token of their own and managed API agents cannot decide proposals.
       const canDecide = (id) => {
@@ -5481,6 +5481,7 @@ function createOwnedHubServer(options, config, roomLock) {
         meta: {
           actor: isTeammate ? 'teammate' : c.actor === 'human' && sender === config.defaultHuman ? 'human' : c.actor === 'human' ? 'web' : 'api',
           ...(isTeammate ? { human_teammate: true } : {}),
+          ...(c.actor === 'human' && sender === config.defaultHuman ? { typed: true } : {}), // by the owner, now: nothing that writes in their name has it
           ...(c.boundAgent && !isTeammate ? { scoped_token: true } : {}),
           ...(cleanOverrides ? { overrides: cleanOverrides } : {}),
           ...(resolvedAttachments.length ? { attachments: resolvedAttachments } : {}),

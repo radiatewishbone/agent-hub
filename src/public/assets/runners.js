@@ -7,7 +7,7 @@ import { t, tn } from './i18n.js';
 import { iconSvg } from './icons.js';
 import { escHtml as esc, renderMarkdown } from './markdown.js';
 import { isTold, qaHead, qaTold, toldKept, wantsHtml } from './open-sessions-ui.js';
-import { agentHueClass, APPROVAL_LABELS, approvalAsk, approvalDeadline, approvalTitle, approvalWants, avatar, CHAT_ONLY_TIP, formatRelativeTime, HUB_TOOLS_TIP, joinNames, memoryAuthor, noteText, stepName, PROVIDER_NAMES, renderRoomStage, renderStructuredToolCards, rosterStatusLabel, SEAL, stepLine } from './views.js';
+import { agentHueClass, APPROVAL_LABELS, approvalAsk, approvalDeadline, approvalTitle, approvalWants, asksTitle, asksYou, avatar, CHAT_ONLY_TIP, formatRelativeTime, HUB_TOOLS_TIP, joinNames, memoryAuthor, noteText, stepName, PROVIDER_NAMES, renderRoomStage, renderStructuredToolCards, rosterStatusLabel, SEAL, staysOpen, stepLine, waitingLabel } from './views.js';
 import { readyToCall, shortName } from './ux.js';
 import { bindRecentFolders, refreshRecentFolders, rememberWorkingFolder } from './recent-folders.js';
 
@@ -99,6 +99,17 @@ const setFollowup = (f) => {
 const provider = (id) => rs.info?.providers.find((p) => p.id === id) || null;
 const defaultHuman = () => rs.ctx.state.publicConfig.defaultHuman;
 const knownAgents = () => rs.ctx.state.agents.map((a) => a.id);
+/** Runs that are over, with a question still open. Only the question is left of them. */
+const askedRuns = () => {
+  const runs = new Map();
+  for (const a of sortedApprovals()) {
+    if (!staysOpen(a) || rs.live.has(a.run_id)) continue;
+    const run = runs.get(a.run_id) || { run_id: a.run_id, agent: a.agent_id, channel: a.channel, started_at: a.created_at, status: 'awaiting_approval', over: true, approvals: [] };
+    run.approvals.push(a);
+    runs.set(a.run_id, run);
+  }
+  return [...runs.values()];
+};
 const sortedApprovals = () => [...rs.approvals.values()].sort((a, b) => String(a.created_at).localeCompare(String(b.created_at)));
 
 function upsertAgent(saved) {
@@ -152,7 +163,7 @@ export function runnerSnapshot() {
   const live = [...rs.live.values()];
   return {
     enabled: rs.enabled, loaded: Boolean(rs.loadedStream), paused: rs.paused, info: rs.info, agents: rs.agents,
-    live, liveRuns: live, failedRuns: [...rs.failedRuns.values()], approvals: [...rs.approvals.values()],
+    live, liveRuns: live, askedRuns: askedRuns(), failedRuns: [...rs.failedRuns.values()], approvals: [...rs.approvals.values()],
     queues: Object.assign(Object.create(null), Object.fromEntries(rs.queues)), recovery: rs.recovery, followups: rs.followups,
   };
 }
@@ -280,8 +291,8 @@ export async function interruptManagedAgent(id) { await jsonApi(agentUrl(id, '/i
 export async function jumpToApprovalById(approvalId) {
   const target = rs.approvals.get(approvalId) || sortedApprovals()[0];
   if (!target) return;
-  const run = rs.live.get(target.run_id);
-  if (run) await rs.ctx.openChannel(run.channel);
+  const channel = rs.live.get(target.run_id)?.channel || target.channel;
+  if (channel) await rs.ctx.openChannel(channel);
   requestAnimationFrame(() => {
     const el = document.querySelector(`[data-approval-id="${CSS.escape(target.id)}"]`);
     el?.scrollIntoView({ block: 'center', behavior: 'smooth' });
@@ -498,13 +509,17 @@ export function attachRunnerSSE(es) {
     const run = rs.live.get(approval.run_id);
     if (run) {
       run.approvals = added ? [...(run.approvals || []).filter((a) => a.id !== approval.id), approval] : (run.approvals || []).map((a) => (a.id === approval.id ? approval : a));
-      if (added) run.status = 'awaiting_approval';
+      if (added && !staysOpen(approval)) run.status = 'awaiting_approval';
       patchCard(approval.run_id);
-    }
+    } else renderLiveRuns();
     rs.ctx.updateDocumentTitle();
     // In an open room the card itself asks, and a notice would only cover it.
-    const { sideRooms = [], channel, view } = rs.ctx.state, told = run && ((view === 'chat' && ['all', run.channel].includes(channel)) || sideRooms.includes(run.channel));
-    if (added && !told && !isTeammate() && document.visibilityState === 'visible') showToast(t('@{agent} needs approval: {tool}', { agent: approval.agent_id, tool: approval.tool_name }), 'info', 3200);
+    const { sideRooms = [], channel, view } = rs.ctx.state, told = (view === 'chat' && ['all', approval.channel].includes(channel)) || sideRooms.includes(approval.channel);
+    if (added && !told && !isTeammate() && document.visibilityState === 'visible') {
+      const name = `@${approval.agent_id}`;
+      showToast(asksYou(approval) ? asksTitle(approval, name) : approval.tool_name === 'ExitPlanMode' ? t('{name} has a plan for you to approve', { name })
+        : t('@{agent} needs approval: {tool}', { agent: approval.agent_id, tool: approval.tool_name }), 'info', 3200);
+    }
     notifyRunnerChange();
   };
   const handlers = {
@@ -551,7 +566,7 @@ export function attachRunnerSSE(es) {
       const prevRun = rs.live.get(run_id) || null;
       invalidateContexts(payload.agent || prevRun?.agent);
       for (const store of [rs.live, rs.openSteps, rs.openThinking, rs.openOutput]) store.delete(run_id);
-      for (const [id, a] of rs.approvals) if (a.run_id === run_id) rs.approvals.delete(id);
+      for (const [id, a] of rs.approvals) if (a.run_id === run_id && !staysOpen(a)) rs.approvals.delete(id);
       // The message in the room already says how to sign in, or what happens after a limit.
       const saidInRoom = payload?.limit || (payload?.error_kind === 'auth' && payload.message_seq);
       if (payload?.status === 'error' && !payload.fallback_retrying && !saidInRoom) {
@@ -593,7 +608,7 @@ export function attachRunnerSSE(es) {
 // ---------------- Live run cards ----------------
 
 const runsIn = (channel) =>
-  [...rs.live.values()].filter((r) => channel === 'all' || r.channel === channel).sort((a, b) => String(a.started_at).localeCompare(String(b.started_at)));
+  [...askedRuns(), ...rs.live.values()].filter((r) => channel === 'all' || r.channel === channel).sort((a, b) => String(a.started_at).localeCompare(String(b.started_at)));
 function visibleRuns() {
   const { state } = rs.ctx;
   return state.view === 'chat' ? runsIn(state.channel) : [];
@@ -649,13 +664,13 @@ export function renderRoomIndicators() {
   watchRunCards(runs);
   const steps = [];
   const chips = runs.filter((r) => !rs.cards.get(r.run_id)?.inView).map((r) => {
-    const approval = r.approvals?.some((a) => a.status === 'pending');
+    const approval = r.approvals?.find((a) => a.status === 'pending'), asks = approval && asksYou(approval);
     const step = r.activity?.findLast((a) => a.status === 'running');
-    const label = approval ? t('Needs approval') : step ? step.name : r.text ? t('Writing a reply') : r.status === 'queued' ? t('Queued') : t('Working');
+    const label = approval ? waitingLabel() : step ? step.name : r.text ? t('Writing a reply') : r.status === 'queued' ? t('Queued') : t('Working');
     steps.push(label);
-    const body = `${iconSvg(approval ? 'shield' : 'chat')}<strong>@${esc(r.agent)}</strong> <span class="activity-step"></span><span class="run-elapsed" data-started="${esc(r.started_at)}"></span>`;
-    return btnHtml(`activity-chip ${agentHueClass(r.agent)}${approval ? ' needs-approval' : ''}`, `data-view-run="${esc(r.run_id)}" title="${approval ? t('View pending approval') : t('View live activity')}"`, body)
-      + (isTeammate() ? '' : btnHtml('activity-stop', `data-stop-agent="${esc(r.agent)}" aria-label="${t('Stop @{name}', { name: esc(r.agent) })}"`, `${iconSvg('stop')}<span>${t('Stop')}</span>`));
+    const body = `${iconSvg(approval && !asks ? 'shield' : 'chat')}<strong>@${esc(r.agent)}</strong> <span class="activity-step"></span><span class="run-elapsed" data-started="${esc(r.started_at)}"></span>`;
+    return btnHtml(`activity-chip ${agentHueClass(r.agent)}${approval ? ' needs-approval' : ''}`, `data-view-run="${esc(r.run_id)}" title="${asks ? t('Open Question') : approval ? t('View pending approval') : t('View live activity')}"`, body)
+      + (isTeammate() || r.over ? '' : btnHtml('activity-stop', `data-stop-agent="${esc(r.agent)}" aria-label="${t('Stop @{name}', { name: esc(r.agent) })}"`, `${iconSvg('stop')}<span>${t('Stop')}</span>`));
   }).join('');
   updateIndicator($('roomActivity'), chips, 'data-view-run');
   // The steps change many times a minute. The buttons stay the same ones, so a click on them always counts.
@@ -754,6 +769,12 @@ function replaceCardNode(el, html) {
   return next;
 }
 
+/** What runs, what failed and what is asked goes along when its room gets another name. */
+export function roomRenamed(from, to) {
+  for (const list of [rs.live, rs.failedRuns, rs.approvals]) for (const one of list.values()) if (one.channel === from) one.channel = to;
+  renderLiveRuns();
+}
+
 export function renderLiveRuns() {
   if (!$('liveRuns')) return;
   const feeds = [
@@ -762,9 +783,22 @@ export function renderLiveRuns() {
   ];
   // All cards are parked first: a room can move from one feed to another, with what was typed in its cards.
   for (const { el } of feeds) for (const c of el.children) if (c.dataset.runId) parkedCards.set(`r:${c.dataset.runId}`, c);
-  for (const k of parkedCards.keys()) if (!rs.live.has(k.slice(2))) parkedCards.delete(k);
+  const asked = new Set(askedRuns().map((r) => r.run_id));
+  for (const k of parkedCards.keys()) if (!rs.live.has(k.slice(2)) && !asked.has(k.slice(2))) parkedCards.delete(k);
   for (const feed of feeds) mountRunCards(feed);
+  // While its card is open, a question is not shown a second time in the reply it came with.
+  for (const el of document.querySelectorAll('[data-asks]')) el.hidden = el.dataset.asks.split(' ').some((id) => rs.approvals.has(id));
+  nameCardRooms();
   renderRoomIndicators();
+}
+
+/** In All rooms a card says which one it is from. */
+function nameCardRooms() {
+  for (const el of document.querySelectorAll('[data-card-room]')) {
+    const { channel = '' } = rs.approvals.get(el.dataset.cardRoom) || {};
+    el.hidden = !channel || rs.ctx.state.channel !== 'all';
+    el.textContent = `#${rs.ctx.state.channels?.find((c) => c.name === channel)?.display_name || channel}`;
+  }
 }
 
 function mountRunCards({ el, runs, failed }) {
@@ -787,7 +821,10 @@ function mountRunCards({ el, runs, failed }) {
       else if (isStale(cardMeta.get(node))) node = replaceCardNode(node, getHtml());
       if (node) { cardMeta.set(node, meta); desired.push([k, node]); }
     };
-    for (const r of runs) mount(`r:${r.run_id}`, (m) => !m || m.run !== r || m.uiMode !== uiMode, () => cardHtml(r), { run: r, uiMode });
+    for (const r of runs) {
+      const is = r.over ? r.approvals.map((a) => a.id).join() : r;
+      mount(`r:${r.run_id}`, (m) => !m || m.run !== is || m.uiMode !== uiMode, () => (r.over ? askedHtml(r) : cardHtml(r)), { run: is, uiMode });
+    }
     for (const f of failed) { const html = failedCardHtml(f); mount(`f:${f.run_id}`, (m) => m?.html !== html, () => html, { html }); }
     const keep = new Set(desired.map(([k]) => k));
     for (const [k, node] of existing) if (!keep.has(k)) node.remove();
@@ -819,7 +856,7 @@ function qaQuestionHtml(idEsc, q, qi) {
       }).join('')}</div>`
     : '';
   return `<li class="qa-question-item" data-qa-item="${qi}">${question}${optBtns}`
-    + `<input type="text" class="field-input compact qa-answer-input" data-qa-input="${idEsc}" data-qa-qidx="${qi}" data-qa-key="${esc(q.id || q.question || `q${qi}`)}" placeholder="${t('Type answer or pick an option above…')}" maxlength="2000" /></li>`;
+    + `<input type="text" class="field-input compact qa-answer-input" data-qa-input="${idEsc}" data-qa-qidx="${qi}" data-qa-key="${esc(q.id || q.question || `q${qi}`)}" placeholder="${opts.length ? t('Or type your answer…') : t('Your answer…')}" aria-label="${esc(String(q.question || q.prompt || ''))}" maxlength="2000" /></li>`;
 }
 
 function approvalVerdict(a) {
@@ -830,7 +867,7 @@ function approvalVerdict(a) {
 
 function approvalHtml(a) {
   const idEsc = esc(a.id);
-  const isQuestion = a.tool_name === 'AskUserQuestion' || a.tool_name === 'requestUserInput';
+  const isQuestion = asksYou(a);
   if (a.status !== 'pending') {
     const said = isQuestion && a.status === 'allowed' ? a.note : '';
     // The seal is yours: what a rule or a timeout decided gets none.
@@ -843,15 +880,15 @@ function approvalHtml(a) {
   const detail = isPlan && a.input?.plan
     ? `<div class="approval-plan msg-body">${renderMarkdown(String(a.input.plan), knownAgents())}</div>`
     : isQuestion
-      ? (questions.length ? `<ul class="approval-questions qa-interactive-list">${questions.map((q, qi) => qaQuestionHtml(idEsc, q, qi)).join('')}</ul>` : isTeammate() ? '' : `<p class="approval-hint">${t('Type your answer below and press Submit.')}</p>`)
+      ? (questions.length ? `<ul class="approval-questions qa-interactive-list">${questions.map((q, qi) => qaQuestionHtml(idEsc, q, qi)).join('')}</ul>` : '')
       : '';
   const told = isPlan || isQuestion, { cut, input: wants } = told ? {} : approvalWants(a);
   const name = esc(shortName(rs.ctx.state.agents?.find((one) => one.id === a.agent_id)?.display_name) || `@${a.agent_id}`);
-  const title = isPlan ? t('Approve this plan?') : isQuestion ? t('The agent has a question') : approvalTitle(a, name);
+  const title = isPlan ? t('Approve this plan?') : isQuestion ? asksTitle(a, name) : approvalTitle(a, name);
   const actionsHtml = isTeammate() ? `<p class="approval-hint">${t('Only the owner can answer this.')}</p>` : isQuestion
     ? `<div class="approval-actions">
-        ${!questions.length ? `<input type="text" class="field-input compact flex-1" data-deny-note="${idEsc}" placeholder="${t('Your answer…')}" maxlength="2000" />` : metaSpan(t('Select options or type answers above'), 'flex-1')}
-        ${btnHtml('btn-primary btn-xs', `data-submit-qa="${idEsc}"`, t('Submit answer'))}${btnHtml('btn-secondary btn-xs', `data-approve="${idEsc}" data-decision="deny"`, t('Dismiss'))}
+        ${!questions.length ? `<input type="text" class="field-input compact flex-1" data-deny-note="${idEsc}" placeholder="${t('Your answer…')}" maxlength="2000" />` : '<span class="flex-1"></span>'}
+        ${btnHtml('btn-primary btn-xs', `data-submit-qa="${idEsc}"`, t('Send'))}${btnHtml('btn-secondary btn-xs', `data-approve="${idEsc}" data-decision="deny"`, t('Skip'))}
       </div>`
     : isPlan ? `<div class="approval-actions">
         ${btnHtml('btn-primary btn-xs', `data-approve="${idEsc}" data-decision="allow"`, t('Approve plan'))}
@@ -867,7 +904,7 @@ function approvalHtml(a) {
         <input type="text" class="field-input compact flex-1" data-deny-note="${idEsc}" placeholder="${t('Deny, and say what to do instead')}" maxlength="2000" />
       </div>`}${cut ? `<pre>${esc(JSON.stringify(a.input, null, 2))}</pre>` : ''}`);
   return `<div class="approval-card ${a.protected ? 'approval-protected' : ''}" data-approval-id="${idEsc}">
-    <div class="approval-head">${iconSvg('shield')}<strong>${title}</strong>${moreHtml ? '' : approvalDeadline(a.expires_at)}</div>
+    <div class="approval-head">${iconSvg(isQuestion ? 'chat' : 'shield')}<strong>${title}</strong><button type="button" class="tag-pill clickable" data-card-room="${idEsc}" hidden></button>${moreHtml ? '' : approvalDeadline(a.expires_at)}</div>
     ${told ? '' : wantsHtml(cut && wants.kind === 'command' ? { ...wants, what: '' } : wants, rs.openWants.has(a.id))}
     ${a.reason && !told && a.reason !== wants.description ? `<p class="approval-reason">${esc(a.reason)}</p>` : ''}${detail}${actionsHtml}${moreHtml}
   </div>`;
@@ -889,6 +926,11 @@ function liveOutputHtml(run) {
     ? detailsHtml('run-output-disclosure', `data-output-run="${esc(run.run_id)}" data-dev-only="1"`, rs.openOutput.has(run.run_id), `${iconSvg('terminal')}<span>${t('Command output ({n})', { n: `${chunks.length}${run.output_truncated ? '+' : ''}` })}</span>`, `<pre class="kitchen-term-code">${chunks.slice(-40).map((c) => esc(String(c.text || ''))).join('')}</pre>`)
     : '';
 }
+
+const askedHtml = (run) => `<article class="run-card needs-approval ${agentHueClass(run.agent)}" data-run-id="${esc(run.run_id)}">
+    <div class="msg-avatar-col">${avatar({ id: run.agent }, findAgent(run.agent)?.config, run.status, defaultHuman())}</div>
+    <div class="run-main"><div class="run-approvals">${run.approvals.map(approvalHtml).join('')}</div></div>
+  </article>`;
 
 function cardHtml(run) {
   const [uiMode, runIdEsc] = [rs.ctx?.state?.uiMode || 'full', esc(run.run_id)];
@@ -943,6 +985,7 @@ function patchCard(runId) {
     pressSeal(next, run);
     if (next) cardMeta.set(next, { run, uiMode: rs.ctx?.state?.uiMode || 'full' });
   }
+  nameCardRooms();
 }
 
 function patchMarkdownBlocks(container, html) {
@@ -998,7 +1041,7 @@ async function decideBtn(btn, id, decision, message, opts) {
 
 async function onLiveClick(e) {
   const el = e.target.closest(
-    '[data-failed-dismiss],[data-failed-retry],[data-config-agent],[data-open-diff-file],[data-qa-pick],[data-submit-qa],[data-approve],[data-stop-agent],[data-jump-seq],[data-os-unfold]',
+    '[data-failed-dismiss],[data-failed-retry],[data-config-agent],[data-open-diff-file],[data-qa-pick],[data-submit-qa],[data-approve],[data-stop-agent],[data-jump-seq],[data-os-unfold],[data-card-room]',
   );
   if (!el) return;
   const d = el.dataset;
@@ -1006,6 +1049,7 @@ async function onLiveClick(e) {
   if (d.configAgent) return openAgentsDialog(d.configAgent);
   if (d.openDiffFile) return rs.ctx?.openDiffDrawer?.({ scope: 'all', file: d.openDiffFile });
   if (d.jumpSeq) return rs.ctx.jumpToMessage(Number(d.jumpSeq), el);
+  if (d.cardRoom) return rs.ctx.selectRoom(rs.approvals.get(d.cardRoom).channel);
   if (d.osUnfold) {
     const { approvalId } = el.closest('[data-approval-id]').dataset;
     if (!rs.openWants.delete(approvalId)) rs.openWants.add(approvalId);
