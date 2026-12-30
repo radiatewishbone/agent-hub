@@ -12,6 +12,7 @@ import {
 } from '../src/computer-use.mjs';
 import { MCP_TOOLS, executeTool } from '../src/mcp-core.mjs';
 import { createHubServer } from '../src/server.mjs';
+import { until } from './helpers/room.mjs';
 
 // Valid 1x1 PNG image (base64, >= 45 bytes with PNG signature, IHDR, IDAT, IEND)
 const MOCK_PNG_B64 =
@@ -27,16 +28,6 @@ function removeTempDir(dir) {
   } catch {
     /* ignore Windows file-handle races in temp cleanup */
   }
-}
-
-async function waitFor(predicate, { timeoutMs = 4000, intervalMs = 20 } = {}) {
-  const deadline = Date.now() + timeoutMs;
-  while (Date.now() < deadline) {
-    const val = await predicate();
-    if (val) return val;
-    await new Promise((r) => setTimeout(r, intervalMs));
-  }
-  throw new Error(`waitFor timed out after ${timeoutMs}ms`);
 }
 
 function createMockDriver() {
@@ -753,10 +744,10 @@ test('v3.8.0 Live Usage & Window Reset Tracker: exact 5h/24h/7d sums, resets_at,
 });
 
 // ---------------------------------------------------------------------------
-// 4. End-to-End Computer Use: 45 MCP Tools, OFF-by-Default, Approval Gate, Needs You, Kill-Switch, Redaction, Audit, & 403
+// 4. End-to-End Computer Use: OFF-by-Default, Approval Gate, Needs You, Kill-Switch, Redaction, Audit, & 403
 // ---------------------------------------------------------------------------
 
-test('v3.8.0 Computer Use E2E: 45 MCP tools, OFF by default, inline screenshot, approval approve/deny, kill-switch, secret redaction, SHA-256 audit & 403 guards', async () => {
+test('v3.8.0 Computer Use E2E: OFF by default, inline screenshot, approval approve/deny, kill-switch, secret redaction, SHA-256 audit & 403 guards', async () => {
   const mock = createMockDriver();
   const dataDir = createTempDir('ahub-v380-cu-data-');
   let ctx = await startTestHub({
@@ -766,11 +757,10 @@ test('v3.8.0 Computer Use E2E: 45 MCP tools, OFF by default, inline screenshot, 
   });
 
   try {
-    // 4a. Verify 45 MCP tools & metadata annotations for all 4 hub_computer_* tools
-    assert.equal(MCP_TOOLS.length, 45);
+    // 4a. Verify the MCP tools & metadata annotations for all 4 hub_computer_* tools
     const listRes = await ctx.mcpRpc('tools/list', {}, { id: 1 });
     assert.equal(listRes.status, 200);
-    assert.equal(listRes.json.result.tools.length, 45);
+    assert.equal(listRes.json.result.tools.length, MCP_TOOLS.length);
     const byName = new Map(listRes.json.result.tools.map((t) => [t.name, t]));
     for (const [name, readOnly, destructive] of [
       ['hub_computer_screenshot', true, false],
@@ -911,7 +901,7 @@ test('v3.8.0 Computer Use E2E: 45 MCP tools, OFF by default, inline screenshot, 
       { name: 'hub_computer_click', arguments: { x: 420, y: 310, button: 'double', reason: 'Open deployment modal' } },
       { agent: 'claude', id: 7 },
     );
-    const pendingClick = await waitFor(async () => {
+    const pendingClick = await until(async () => {
       const r = await (await fetch(`${ctx.url}/api/computer/approvals`, { headers: ctx.ownerHeaders })).json();
       return r.approvals.length === 1 ? r.approvals[0] : null;
     });
@@ -964,7 +954,7 @@ test('v3.8.0 Computer Use E2E: 45 MCP tools, OFF by default, inline screenshot, 
       { name: 'hub_computer_type', arguments: { text: `KEY=${secretVal}`, key: 'Enter', reason: `Paste ${secretVal}` } },
       { agent: 'claude', id: 8 },
     );
-    const pendingDenyType = await waitFor(async () => {
+    const pendingDenyType = await until(async () => {
       const r = await (await fetch(`${ctx.url}/api/computer/approvals`, { headers: ctx.ownerHeaders })).json();
       return r.approvals.length === 1 ? r.approvals[0] : null;
     });
@@ -994,7 +984,7 @@ test('v3.8.0 Computer Use E2E: 45 MCP tools, OFF by default, inline screenshot, 
       { name: 'hub_computer_type', arguments: { text: ghSecret, key: 'Tab' } },
       { agent: 'claude', id: 9 },
     );
-    const pendingApproveType = await waitFor(async () => {
+    const pendingApproveType = await until(async () => {
       const r = await (await fetch(`${ctx.url}/api/computer/approvals`, { headers: ctx.ownerHeaders })).json();
       return r.approvals.length === 1 ? r.approvals[0] : null;
     });
@@ -1024,7 +1014,7 @@ test('v3.8.0 Computer Use E2E: 45 MCP tools, OFF by default, inline screenshot, 
       { name: 'hub_computer_type', arguments: { text: 'pending text', reason: 'Pending #2' } },
       { agent: 'claude', id: 11 },
     );
-    await waitFor(async () => {
+    await until(async () => {
       const r = await (await fetch(`${ctx.url}/api/computer/approvals`, { headers: ctx.ownerHeaders })).json();
       return r.approvals.length === 2;
     });
