@@ -41,7 +41,7 @@ npx github:utazora/utazora start --open
 
 ## 開一個聊天室
 
-1. 開啟 Utazora，按**連接 App**。它會找出你電腦上的 AI App，再接上你選的那些。每個 App 都保留自己的登入。
+1. 開啟 Utazora，按**加入 AI**。它會找出你電腦上的 AI App，再接上你選的那些。每個 App 都保留自己的登入。還沒有任何 AI？**OpenCode** 按一下就能安裝，免費回答，不需要帳號。
 2. 輸入 `@claude` 和你的問題。Claude 回答後，訊息旁的圓圈就會填滿。
 3. 再叫一個來：`@codex 這樣對嗎？` Codex 讀的是同一段對話，所以你什麼都不用貼。
 
@@ -50,7 +50,7 @@ npx github:utazora/utazora start --open
 | 你想要 | 在 Utazora 裡 |
 | --- | --- |
 | 多聽一個意見 | 同一個問題問兩個 AI，[先隱藏名字](../../docs/screenshots/answer-review.png)，再讀兩邊的回答。 |
-| 讓一個 AI 檢查另一個 | 在同一則訊息裡 @ 兩個 AI。它們看得到彼此的訊息，也能互相呼叫。 |
+| 讓一個 AI 檢查另一個 | 在修改下方按**請 Codex 檢查**。沒有問題就會蓋上紅色印章，檔案再次變動時印章會變灰。 |
 | 用說的，不打字 | 按**說話**，說出你要找誰。回答會唸給你聽，唸完聊天室會繼續聽你說。 |
 | 自己做決定 | 讓 AI 開 pull request 之前先問你。你可以核准、要求修改，或拒絕。 |
 | 看改了什麼 | 在聊天旁開啟任何檔案或 [diff](../../docs/screenshots/diff-drawer.png)，在某一行留言，或回到先前的檢查點。 |
@@ -87,11 +87,11 @@ npx github:utazora/utazora start --open
 
 ## 安裝
 
-**桌面 App。** [下載](https://utazora.com/#download) Windows、macOS 或 Linux 版。第一次開啟如果被擋下：在 Windows 上按**其他資訊**，再按**仍要執行**；在 Mac 上開啟「系統設定」裡的「隱私權與安全性」，按**強制打開**。Linux 的 AppImage 要先用 `chmod +x` 設為可執行。
+**桌面 App。** [下載](https://utazora.com/#download) Windows、macOS 或 Linux 版。第一次開啟如果被擋下：在 Windows 上按**其他資訊**，再按**仍要執行**；在 Mac 上開啟「系統設定」裡的「隱私權與安全性」，按**強制打開**。Linux 的 AppImage 要先用 `chmod +x` 設為可執行。如果 Edge 攔下檔案，按旁邊的 **…**，再按**保留**和**仍要保留**。在 Ubuntu 和 Debian 上，用 DEB 安裝會出現在應用程式選單裡。
 
 **一行指令。** `npx github:utazora/utazora start --open` 需要 Git 和 [Node.js 22.13 或更新版本](https://nodejs.org/en/download)。桌面應用程式內建真正的終端機。用其他方式執行時，需要 Rust，並先建置一次：`node scripts/build-terminal.mjs`。
 
-**解除安裝。** 先在**加入 AI** 裡對每個應用程式按**中斷連接**，再結束 Utazora。接著：Windows 在系統設定裡解除安裝，如果聊天室也要刪掉，就勾選 **Delete the application data**；Mac 把 Utazora 移到垃圾桶；Linux 用 `sudo apt remove utazora`，或刪掉 AppImage。不勾選的話，聊天室會留在電腦上。[它們在哪個資料夾](../../README.md#uninstall)
+**解除安裝。** 先在**加入 AI** 裡對每個應用程式按**中斷連接**，再結束 Utazora。接著：Windows 在系統設定裡解除安裝，如果聊天室也要刪掉，就勾選 **Delete the application data**；Mac 把 Utazora 移到垃圾桶；Linux 用 `sudo apt remove utazora`，或刪掉 AppImage。不勾選的話，聊天室會留在電腦上。家目錄裡的 `Utazora` 資料夾，以及 Utazora 幫你安裝的 AI App 也會留下。[它們在哪個資料夾](../../README.md#uninstall)
 
 Homebrew、Docker、編輯器按鈕和所有指令，都在[英文版 README](../../README.md#install)。
 

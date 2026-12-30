@@ -51,7 +51,7 @@ npx github:utazora/utazora start --open
 
 ## Start a room
 
-1. Open Utazora and press **Add AI**. It finds the AI apps on your computer and connects the ones you pick. Each keeps its own sign-in.
+1. Open Utazora and press **Add AI**. It finds the AI apps on your computer and connects the ones you pick. Each keeps its own sign-in. None yet? **OpenCode** installs with one click and answers for free, without an account.
 2. Type `@claude` and your question. A ring next to your message fills when Claude answers.
 3. Call a second one: `@codex is that right?` Codex reads the same conversation, so you don't paste anything.
 
@@ -60,7 +60,7 @@ npx github:utazora/utazora start --open
 | You want to | In Utazora |
 | --- | --- |
 | Get a second opinion | Send one question to two AIs and read both answers [with the names hidden](./docs/screenshots/answer-review.png). |
-| Have one AI check another | Mention both. They read each other's messages and can call each other. |
+| Have one AI check another | Press **Ask Codex to check** below a change. If it looks good, it gets a red seal, which turns grey when those files change again. |
 | Talk instead of typing | Press **Talk** and say who you want. The answer is read aloud, then the room listens again. |
 | Stay in charge | Let an AI ask before it opens a pull request. Approve it, ask for changes or say no. |
 | See what changed | Open any file or [the diff](./docs/screenshots/diff-drawer.png) beside the chat, comment on a line, or go back to a checkpoint. |
@@ -97,7 +97,7 @@ Everyday chat stays in **Simple**. Switch to **Full** for diffs, pull requests, 
 
 ## Install
 
-**Desktop app.** [Download it](https://utazora.com/#download) for Windows, macOS or Linux, or get the files and checksums from [version 0.5.2](https://github.com/utazora/utazora/releases/tag/v0.5.2). If the first start is stopped, press **More info** and then **Run anyway** on Windows, or **Open Anyway** in System Settings, under Privacy & Security, on a Mac. The Linux AppImage needs `chmod +x` first.
+**Desktop app.** [Download it](https://utazora.com/#download) for Windows, macOS or Linux, or get the files and checksums from [version 0.6.0](https://github.com/utazora/utazora/releases/tag/v0.6.0). If the first start is stopped, press **More info** and then **Run anyway** on Windows, or **Open Anyway** in System Settings, under Privacy & Security, on a Mac. If Edge holds the file back, press **…** beside it and **Keep**, then the arrow beside Delete and **Keep anyway**. The Linux AppImage needs `chmod +x` first; on Ubuntu and Debian, the DEB puts Utazora in your app menu.
 
 **One line.** `npx github:utazora/utazora start --open` needs Git and [Node.js 22.13 or newer](https://nodejs.org/en/download).
 
@@ -116,7 +116,7 @@ utazora start --open
 **Docker.** The first command opens the room on `127.0.0.1:18790`. An AI app reaches it with the second one.
 
 ```bash
-docker run --rm --name utazora -p 127.0.0.1:18790:18790 -e AGENT_HUB_HOST=0.0.0.0 -v agent-hub-data:/data ghcr.io/utazora/utazora:0.5.2 src/server.mjs
+docker run --rm --name utazora -p 127.0.0.1:18790:18790 -e AGENT_HUB_HOST=0.0.0.0 -v agent-hub-data:/data ghcr.io/utazora/utazora:0.6.0 src/server.mjs
 docker exec -i utazora node --no-warnings mcp-stdio.mjs
 ```
 
@@ -169,7 +169,7 @@ Without the tick, your rooms and settings stay for the next time. To remove them
 | Linux | `~/.local/share/dev.agenthub.desktop` | `~/.config/dev.agenthub.desktop` |
 | Command line | `~/.agent-hub` | |
 
-Docker keeps them in the volume `agent-hub-data`. API keys you saved are in the key store of your system, under `agent-hub`.
+Docker keeps them in the volume `agent-hub-data`. API keys you saved are in the key store of your system, under `agent-hub`. The folder `Utazora` in your home folder, with what the AIs made there, stays as well, and so do AI apps that Utazora installed for you.
 
 ## Works with
 

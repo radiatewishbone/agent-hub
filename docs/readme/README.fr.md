@@ -41,7 +41,7 @@ npx github:utazora/utazora start --open
 
 ## Ouvrir un salon
 
-1. Ouvrez Utazora et cliquez sur **Relier des apps**. Il trouve les apps d’IA de votre ordinateur et relie celles que vous choisissez. Chacune garde sa propre connexion.
+1. Ouvrez Utazora et cliquez sur **Ajouter une IA**. Il trouve les apps d’IA de votre ordinateur et relie celles que vous choisissez. Chacune garde sa propre connexion. Vous n’en avez pas encore ? **OpenCode** s’installe en un clic et répond gratuitement, sans compte.
 2. Tapez `@claude` et votre question. Un anneau à côté de votre message se remplit quand Claude répond.
 3. Appelez-en une deuxième : `@codex tu es d'accord ?` Codex lit la même conversation, vous n’avez donc rien à recopier.
 
@@ -50,7 +50,7 @@ npx github:utazora/utazora start --open
 | Vous voulez | Dans Utazora |
 | --- | --- |
 | Un deuxième avis | Posez une question à deux IA et lisez les deux réponses [sans voir les noms](../../docs/screenshots/answer-review.png). |
-| Qu’une IA en vérifie une autre | Mentionnez les deux. Chacune lit les messages de l’autre, et elles peuvent s’appeler entre elles. |
+| Qu’une IA en vérifie une autre | Cliquez sur **Faire vérifier par Codex** sous une modification. Si tout est bon, elle reçoit un sceau rouge, qui devient gris dès que les fichiers changent à nouveau. |
 | Parler au lieu de taper | Cliquez sur **Parler** et dites qui vous voulez. La réponse est lue à voix haute, puis le salon écoute à nouveau. |
 | Garder la main | Une IA peut vous demander avant d’ouvrir une pull request. Approuvez, demandez des changements ou dites non. |
 | Voir ce qui a changé | Ouvrez un fichier ou [le diff](../../docs/screenshots/diff-drawer.png) à côté de la discussion, commentez une ligne ou revenez à un checkpoint. |
@@ -87,11 +87,11 @@ Pour discuter au quotidien, **Simple** suffit. Passez à **Complet** pour les di
 
 ## Installer
 
-**App de bureau.** [Téléchargez-la](https://utazora.com/#download) pour Windows, macOS ou Linux. Si le premier lancement est bloqué, cliquez sous Windows sur **Informations complémentaires**, puis sur **Exécuter quand même**. Sur Mac, ouvrez Réglages Système, puis Confidentialité et sécurité, et cliquez sur **Ouvrir quand même**. Sous Linux, l’AppImage a d’abord besoin de `chmod +x`.
+**App de bureau.** [Téléchargez-la](https://utazora.com/#download) pour Windows, macOS ou Linux. Si le premier lancement est bloqué, cliquez sous Windows sur **Informations complémentaires**, puis sur **Exécuter quand même**. Sur Mac, ouvrez Réglages Système, puis Confidentialité et sécurité, et cliquez sur **Ouvrir quand même**. Sous Linux, l’AppImage a d’abord besoin de `chmod +x`. Si Edge retient le fichier, cliquez à côté sur **…**, puis sur **Conserver** et **Conserver quand même**. Sous Ubuntu et Debian, le DEB place Utazora dans votre menu d’applications.
 
 **En une ligne.** `npx github:utazora/utazora start --open` demande Git et [Node.js 22.13 ou plus récent](https://nodejs.org/en/download). L’app de bureau contient déjà de vrais terminaux. Ailleurs, compilez-les une fois avec Rust : `node scripts/build-terminal.mjs`.
 
-**Désinstaller.** Cliquez d’abord sur **Dissocier** pour chaque app, sous **Ajouter une IA**, puis quittez Utazora. Ensuite : sous Windows, désinstallez Utazora dans les Paramètres et cochez **Delete the application data** si vos salons doivent partir aussi ; sur Mac, mettez-la à la corbeille ; sous Linux, `sudo apt remove utazora`, ou supprimez l’AppImage. Sans la case cochée, vos salons restent sur l’ordinateur. [Dans quel dossier ils sont](../../README.md#uninstall)
+**Désinstaller.** Cliquez d’abord sur **Dissocier** pour chaque app, sous **Ajouter une IA**, puis quittez Utazora. Ensuite : sous Windows, désinstallez Utazora dans les Paramètres et cochez **Delete the application data** si vos salons doivent partir aussi ; sur Mac, mettez-la à la corbeille ; sous Linux, `sudo apt remove utazora`, ou supprimez l’AppImage. Sans la case cochée, vos salons restent sur l’ordinateur. Le dossier `Utazora` de votre dossier personnel et les apps d’IA installées par Utazora restent aussi. [Dans quel dossier ils sont](../../README.md#uninstall)
 
 Homebrew, Docker, les boutons pour les éditeurs et toutes les commandes sont dans le [README en anglais](../../README.md#install).
 
