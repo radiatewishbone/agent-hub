@@ -19,6 +19,7 @@ const MAX_MESSAGE = 1_048_576;
 const FRAME_MS = [50, 100]; // Chromium sends two pictures before it waits for an answer: up to 40 a second, and half of that for the largest.
 const QUALITY = 85;
 const CHECK_MS = 150;
+const REST_MS = 1_000; // No picture for this long: the page has come to rest.
 const FIRST_FRAME_MS = 2_000;
 const TRAVEL_MS = 260; // The mark arrives before the click does.
 const WORKING_MS = 20_000; // An AI thinks between two steps. For this long the page still counts as its own.
@@ -165,7 +166,8 @@ export function createBrowserLive({
   let checkTimer = null;
   let firstFrameTimer = null;
   let checked = 0;
-  let unsure = false; // Chromium may have left out the last change. A picture that was already on its way does not settle that.
+  let due = 0; // This long after the last picture the page is looked at once more. A picture that was already on its way does not settle it.
+  let before = null; // What the page looked like when that look began.
   let sharpened = 0; // How often a sharper one was asked for.
   let posing = 0; // A part of the page is being photographed, so the picture shows the wrong size.
   let posed = false;
@@ -192,10 +194,9 @@ export function createBrowserLive({
     const { width, height } = browser.status().viewport;
     return between((casting * casting * height) / width / 40_000, ...FRAME_MS);
   };
-  /** Once nothing has come for a moment. */
   const lookAgain = () => {
     clearTimeout(checkTimer);
-    checkTimer = setTimeout(() => film({ again: true }), CHECK_MS);
+    checkTimer = setTimeout(() => { film({ again: true }); before = data; }, due);
   };
   const settle = (number) => {
     settled = Math.max(settled, number);
@@ -203,10 +204,10 @@ export function createBrowserLive({
     answerTimer = setTimeout(() => {
       answerTimer = null;
       answered = Date.now();
-      // With this many open, Chromium may have left out the last change of a page that now stands still. One look tells.
+      // With this many open, Chromium has probably left out a change.
       if (owed.length > 1 && checked !== count) {
         checked = count;
-        unsure = true;
+        due = CHECK_MS;
         lookAgain();
       }
       while (owed[0]?.number <= settled) quietly(browser.send('Page.screencastFrameAck', { sessionId: owed.shift().sessionId }));
@@ -222,14 +223,17 @@ export function createBrowserLive({
     clearTimeout(checkTimer);
     if (posed) return void quietly(browser.send('Page.screencastFrameAck', { sessionId }));
     clearTimeout(firstFrameTimer);
-    if (unsure) lookAgain();
+    if (due) lookAgain();
     const { scrollOffsetX: x = 0, scrollOffsetY: y = 0 } = metadata;
     const scrolled = x !== scroll[0] || y !== scroll[1];
     // The same picture again, for example after a screenshot. Nobody needs it.
     const same = next === data && !scrolled;
     if (!same) count += 1;
     owed.push({ number: count, sessionId });
-    if (same) return settle(settled);
+    if (same) {
+      before = null;
+      return settle(settled);
+    }
     if (scrolled) scroll = [x, y];
     data = next;
     picture = Buffer.from(next, 'base64');
@@ -238,8 +242,16 @@ export function createBrowserLive({
     if (widthOf(picture) >= casting - 2) sharpened = 0;
     else if (sharpened < 3) {
       sharpened += 1;
+      clearTimeout(checkTimer);
+      checkTimer = setTimeout(() => film({ again: true }), CHECK_MS);
+      return undefined;
+    }
+    // Chromium leaves changes out while it still works on earlier pictures, and does not say so. One look at the page at rest tells.
+    if (data !== before && !due) {
+      due = REST_MS;
       lookAgain();
     }
+    before = null;
     return undefined;
   };
   /** Pictures are made only while somebody looks, and no larger than they are shown. */
@@ -249,7 +261,8 @@ export function createBrowserLive({
     const width = Math.round(Math.max(0, ...wanted));
     if (width === casting && !again) return;
     clearTimeout(firstFrameTimer);
-    unsure = false;
+    due = 0;
+    if (width !== casting) before = null;
     // Only a fresh start gives a picture at once, in the new size.
     if (casting && running()) quietly(browser.send('Page.stopScreencast'));
     if (width) quietly(browser.send('Page.startScreencast', { format: 'jpeg', quality: QUALITY, maxWidth: width, maxHeight: width * 4 }));

@@ -46,11 +46,33 @@ test('a silent screencast gets one fresh start at the same size and can still de
   assert.deepEqual(pictures, [jpeg]);
 });
 
-test('a picture arriving normally leaves a still page alone', (t) => {
-  const { calls, event } = panel(t);
-  event('Page.screencastFrame', frame);
+test('a page that has come to rest is looked at once more, for a change Chromium left out without a word, and then left alone', (t) => {
+  const { calls, pictures, event, say } = panel(t);
+  const starts = () => calls.filter(([method]) => method === 'Page.startScreencast').length;
+  const picture = (n, width = 800) => {
+    const data = Buffer.concat([jpeg, Buffer.from([n])]);
+    data.writeUInt16BE(width, 9);
+    event('Page.screencastFrame', { data: data.toString('base64'), sessionId: n });
+    say({ type: 'drawn' });
+  };
+  // One after the other, so there is never more than one open here.
+  picture(1);
+  t.mock.timers.tick(999);
+  picture(2);
+  t.mock.timers.tick(999);
+  assert.equal(starts(), 1, 'a page that moves is left alone');
+  t.mock.timers.tick(1);
+  assert.equal(starts(), 2);
+  picture(3); // Here it is, the change that was left out.
+  assert.equal(pictures.length, 3);
+  t.mock.timers.tick(1_000);
+  assert.equal(starts(), 3);
+  picture(4, 400); // A fresh start can begin with a smaller one.
+  t.mock.timers.tick(150);
+  assert.equal(starts(), 4);
+  picture(3);
   t.mock.timers.tick(60_000);
-  assert.equal(calls.length, 1);
+  assert.equal(starts(), 4, 'nothing new, so nothing more to look for');
 });
 
 for (const action of ['unwatch', 'disconnect', 'room.closed', 'room.connected', 'room.resized']) {

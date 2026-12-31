@@ -2,7 +2,11 @@
 
 All notable changes to Utazora are documented here. It was called Agent Hub up to 4.4.0. After 5.1.0 the numbers started again at 0.5.1.
 
-## [Unreleased]
+## [0.7.3] - 2026-12-31
+
+Background jobs show what they do, and Claude's cost is counted right.
+
+Live job output, heavy jobs, compact reads and several fixes began as pull requests by @radiatewishbone.
 
 ### Added
 - **Background jobs show their output as it comes**: Open **Logs** on the Board and read along for up to 30 seconds.
