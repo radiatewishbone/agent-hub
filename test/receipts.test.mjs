@@ -18,6 +18,7 @@ test('a sender whose own turn is in the way is told so, and is not told to end i
   assert.deepEqual([r.status, r.start, r.waiting_on], ['queued', 'unconfirmed', null], 'accepted, with no claim that it has started');
   assert.equal(post.warnings.length, 1);
   assert.match(post.warnings[0], /@w accepted this but cannot start until your current turn ends/);
+  assert.match(post.warnings[0], /hub_wait.*slot/);
   assert.match(post.warnings[0], /does not promise to bring you back/);
   assert.doesNotMatch(post.warnings[0], /end your turn (?:now|to)/i);
   // A repeat waits behind the first one, and both still wait for the same turn.

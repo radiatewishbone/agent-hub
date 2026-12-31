@@ -4,6 +4,7 @@ import { VERSION, normalizeAgent, normalizeChannel, nowIso } from './config.mjs'
 import { routingMeta, INTENTS } from './routing.mjs';
 import { statusError } from './db.mjs';
 import { leanResult } from './mcp-lean.mjs';
+import { issuedTickets, readTicket } from './runners/tickets.mjs';
 import { redactSecrets } from './runners/schema.mjs';
 import { createWorktree, getWorktreeDiff, listWorktrees, mergeWorktree } from './worktrees.mjs';
 
@@ -215,11 +216,14 @@ export const MCP_TOOLS = [
     {
       agent: CALLER_AGENT,
       recent_limit: intProp('Recent messages (default 15, max 50).'),
-      execution_channel: strProp('Opt in to visible managed workload and provider slots for one channel.'),
+      execution_channel: strProp('See workload and your requests in one channel. Completion alone is not approval.'),
+      execution_ticket: strProp('With execution_channel, return only this delivery ref from hub_post.'),
+      ticket_version: strProp('Last observed ticket version.'),
+      ticket_wait_ms: intProp('Wait for a change (max 30000 ms, managed turns snapshot only).'),
       execution_seq: intProp('Message number in execution_channel.'),
     },
     'hub_name latest_seq:int total_messages:int you:strNull your_cursor:int ' +
-      'unread_mentions_count:int unread_mentions:arr agents:arr away_agents:strArr channels:arr active_claims:arr recent_messages:arr execution:obj',
+      'unread_mentions_count:int unread_mentions:arr agents:arr away_agents:strArr channels:arr active_claims:arr recent_messages:arr execution:obj ticket:obj timeout:bool refresh:bool closed:bool aborted:bool',
     { ui: true },
   ),
   toolDef('hub_session_start', 'Start Agent Session', RO_IDEM,
@@ -286,12 +290,13 @@ export const MCP_TOOLS = [
       intent: enumProp(INTENTS, 'Use wake=false for quiet information. Keep caveats.'),
       revision: strProp('Artifact revision, e.g. commit ID.'),
       terminal: boolProp('Only for an unconditional Received. reply to a receipt or a bare PASS review.'),
+      tickets: boolProp('Return refs and blockers for your scoped managed admissions.'),
       delivery_mode: enumProp(['steer', 'queue'], 'When a working AI reads a person\'s message: steer (default) now, queue after its turn. Messages from AIs always wait.'),
       blind_compare: boolProp('Ask two or more AIs the same; none sees another answer until all are in.'),
       blind_round_id: strProp('The blind round that this answers.'),
       wake: boolProp('false: post without starting anyone.'),
     },
-    'message:obj bus_delivered:arr delivery:obj warnings:strArr',
+    'message:obj bus_delivered:arr delivery:obj warnings:strArr tickets:arr',
     { required: ['body'] },
   ),
   toolDef('hub_propose', 'Submit Human Approval Proposal', RW_ACT,
@@ -387,7 +392,7 @@ export const MCP_TOOLS = [
       subject: T.str,
       delete: boolProp('Delete it.'),
     },
-    'message:obj',
+    'message:obj warnings:strArr',
     { required: ['seq'] },
   ),
   toolDef('hub_wait', 'Wait for Mentions or Messages', RO_IDEM,
@@ -1492,6 +1497,7 @@ const TOOL_HANDLERS = {
   hub_overview(ctx, args) {
     const { runtime, db, config, bridge, getActiveWaiters } = ctx;
     const me = ctx.resolveAgent(args.agent);
+    if (['execution_ticket', 'ticket_version', 'ticket_wait_ms'].some(key => hasOwn(args, key))) return readTicket(ctx, args);
     if (me) db.assertAgentAllowed(me);
     const excluded = me ? db.getAgentExcludedChannels(me) : new Set();
     const unreadMentions = me
@@ -1504,6 +1510,9 @@ const TOOL_HANDLERS = {
       db.assertAgentAllowed(me, ch);
       if (!db.isAgentAllowedInChannel(ch, me)) throw statusError(403, 'channel access denied');
       execution = runtime.runner.execution(ch, me);
+      if (me && runtime.runner.requests) {
+        execution.requests = runtime.runner.requests.list(ch, me, ctx.authCtx, Number.isSafeInteger(args.execution_seq) ? args.execution_seq : null);
+      }
       if (Number.isSafeInteger(args.execution_seq) && args.execution_seq > 0) {
         execution.receipts = runtime.runner.receipts(ch, args.execution_seq, me);
         execution.routing = runtime.routing?.scoped(ch,args.execution_seq,me);
@@ -1685,7 +1694,7 @@ const TOOL_HANDLERS = {
         : {}),
       ...(cleanBlindRoundId ? { blind_round_id: cleanBlindRoundId } : {}),
     });
-    return ctx.postAndBroadcast({
+    const posted = ctx.postAndBroadcast({
       channel: normalizeChannel(args.channel || 'general'),
       sender, managedProof: ctx.authCtx.managedProof,
       to: coerceStringArray(args.to, { splitSpaces: true }),
@@ -1701,6 +1710,7 @@ const TOOL_HANDLERS = {
       forceWake: Boolean(args.force_wake),
       client: args.client || null,
     });
+    return args.tickets === true ? { ...posted, tickets: issuedTickets(ctx, posted) } : posted;
   },
 
   async hub_propose(ctx, args) {
@@ -1884,6 +1894,9 @@ const TOOL_HANDLERS = {
       : ctx.db.editMessage(args.seq, { body: extractBody(args), subject: args.subject });
     if (!msg) throw new Error(`Message #${args.seq} not found`);
     ctx.runtime.broadcastEvent(args.delete ? 'message_deleted' : 'message_updated', msg);
+    if (!args.delete && msg.delivered_to?.length) {
+      return { message: msg, warnings: ['Edits do not notify recipients. For action on a correction, send a new hub_post addressed to the intended recipients.'] };
+    }
     return { message: msg };
   },
 

@@ -136,6 +136,7 @@ function pending(name, list = []) {
 }
 
 function leanStart(d) {
+  if (d.ticket || d.refresh || d.aborted || d.closed) return d;
   const { unread_mentions, recent_messages, agents, channels, workspaces, active_claims, ready_claims, pending_proposals, pending_acks, memory, skills_index, ...rest } = d;
   const { bridge: _bridge, bridge_enabled: _enabled, soul_profile, soul, preset: _preset, ...facts } = rest;
   const seen = new Set((unread_mentions || []).map((m) => m.seq));

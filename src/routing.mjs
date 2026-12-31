@@ -248,6 +248,8 @@ export class Routing {
     if (!row?.scopeCurrent || row.changed || row.reclaimed || row.uid !== uid ||
         row.correction !== 'pending_relay' || row.agent !== relay.target_agent)
       return false;
+    const { attempts, recoverable } = this.evidence(row);
+    if (row.actual === 'queued' ? !recoverable : attempts > 0) return false;
     const m = this.db.getMessage(row.seq);
     return m.sender === relay.from_agent && m.body === relay.original_body;
   }
@@ -380,6 +382,14 @@ export class Routing {
       throw err;
     }
     this.sql('UPDATE routing_log SET correction=? WHERE id=?').run(result.ok ? result.status || 'queued' : null, row.id);
+    if (result.ok) {
+      const delivery = { agent: row.agent, status: result.status || 'queued', relay_id: result.relay_id };
+      try {
+        runner.requests.record(m, [delivery], new Map([[row.agent, result.run_id]]), true);
+      } catch {
+        this.failures++;
+      }
+    }
     return result;
   }
   summary(runner) {

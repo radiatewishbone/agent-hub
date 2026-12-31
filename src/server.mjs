@@ -857,6 +857,28 @@ function createOwnedHubServer(options, config, roomLock) {
   let mcpEventSeq = 0;
   const mcpTraces = createMcpTraceBuffer(500);
   const waiters = new Set();
+  const ticketWaiters = new Set();
+  let ticketCheckPending = false;
+  // Queue and run writes can emit several events in the same stack.
+  function checkTickets() {
+    if (!ticketWaiters.size || ticketCheckPending) return;
+    ticketCheckPending = true;
+    queueMicrotask(() => {
+      ticketCheckPending = false;
+      for (const w of ticketWaiters) {
+        try { if (w.changed()) w.resolve({}); }
+        catch { w.resolve({ closed: true }); }
+      }
+    });
+  }
+  function waitForTicket(changed, timeoutMs, signal) {
+    if (hubClosed) return Promise.resolve({ closed: true });
+    return createWaiterPromise({
+      timeoutMs, signal, onTimeout: () => ({ timeout: true }), onAbort: () => ({ aborted: true }),
+      onSettle: w => ticketWaiters.delete(w),
+      register(w) { w.changed = changed; ticketWaiters.add(w); },
+    });
+  }
   const proposalWaiters = new Map(); // seq -> Set<waiter>
   const mcpSessions = new Map();
   let serverPort = port;
@@ -984,6 +1006,9 @@ function createOwnedHubServer(options, config, roomLock) {
   });
 
   function broadcastEvent(event, data, eventId = null, ownerOnly = false, closedTo = null) {
+    if (ticketWaiters.size && /^(run_(queue|started|finished|status|followup)|runners_updated|agents_updated|channels_updated|channel_.*|message_updated|message_deleted|blind_round_.*)$/.test(event)) {
+      checkTickets();
+    }
     if (event === 'message_updated' || event === 'message_deleted') {
       for (const w of waiters) {
         if (w.readRevision != null && w.channel === data.channel && w.readRevision !== db.channelReadRevision(w.channel)) {
@@ -1492,7 +1517,7 @@ function createOwnedHubServer(options, config, roomLock) {
     const unresolvedList = Array.isArray(message.meta?.unresolved_mentions) ? message.meta.unresolved_mentions : [];
     const warnings = [
       ...runnerDeliveries.filter(d => d.waiting_on === 'your_turn').map(d =>
-        `@${d.agent} accepted this but cannot start until your current turn ends. Waiting here holds its place. Continue without it${d.elsewhere ? ', or ask an agent that does not share your login' : ''}. If you end your turn, the hub does not promise to bring you back.`),
+        `@${d.agent} accepted this but cannot start until your current turn ends. Do not use hub_wait for this reply. It keeps the slot occupied. Continue without it${d.elsewhere ? ', or ask an agent that does not share your login' : ''}. Leave a handoff before finishing. The hub does not promise to bring you back.`),
       ...runnerDeliveries.filter(d => d.holdsMemorySlot).map(d =>
         `@${d.agent} is queued at the memory limit. Waiting holds your slot. Another turn may free capacity. Finish your turn instead of waiting for this reply. The hub does not promise to bring you back.`),
       ...(unresolvedList.length ? [`Unresolved qualified mention(s): ${unresolvedList.map((u) => `@${u}`).join(', ')}`] : []),
@@ -1690,6 +1715,7 @@ function createOwnedHubServer(options, config, roomLock) {
   }
 
   const runtime = {
+    waitForTicket, checkTickets, ticketScope: crypto.randomUUID(),
     routing, provenance: verify => loadedRuntime(startedAt, uiBuildHash, verify),
     db, config, bridge, terminalManager, browserCdp, computerUse, automationEngine, telegramBridge, autoWake,
     skillStorage, skillsHomeDir: options.skillsHomeDir, includeExternalSkills: options.includeExternalSkills !== false,
@@ -5867,6 +5893,7 @@ function createOwnedHubServer(options, config, roomLock) {
     ['DELETE', /^\/api\/tokens\/(\d+)$/, withOwner(ownerWeb('Revoking scoped agent tokens'), (_c, m) => {
       const record = db.revokeParticipantToken(Number(m[1]));
       if (!record) throw new HttpError(404, 'Scoped token not found');
+      checkTickets();
       return { ok: true, record };
     })],
 
@@ -6615,6 +6642,7 @@ function createOwnedHubServer(options, config, roomLock) {
     },
     async close({ removePidFile = false } = {}) {
       hubClosed = true;
+      for (const w of ticketWaiters) w.resolve({ closed: true });
       clearInterval(sessionPruneTimer);
       ramGuard.stop();
       const watchDone = pullDesk.watch.close();

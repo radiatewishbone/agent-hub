@@ -245,7 +245,7 @@ for (const engine of [chromium, webkit])
     await page.locator('#mobileMenuBtn').press('Enter');
     await page.locator('#performanceBtn:enabled').press('Enter');
     await page.locator('#pfRouteSummary').press('Enter');
-    const terminal = page.locator('.pf-routes article').first();
+    const terminal = page.locator('#pfRouting .pf-routes article').first();
     const retire = terminal.getByRole('button', { name: 'Apply PASS and remove queued copy' });
     let promptText;
     page.once('dialog', prompt => { promptText = prompt.message(); return prompt.dismiss(); });
@@ -257,7 +257,7 @@ for (const engine of [chromium, webkit])
     await terminal.getByText(/queued copy removed/).waitFor();
     assert.equal(r.runner.listQueue('worker1').length, 0);
     assert.equal(await terminal.locator('[data-operation=view]:focus').count(), 1);
-    const row = page.locator('.pf-routes article').last();
+    const row = page.locator('#pfRouting .pf-routes article').last();
     const apply = row.locator('[data-operation=apply]');
     await apply.focus();
     page.on('dialog', (prompt) => prompt.accept());

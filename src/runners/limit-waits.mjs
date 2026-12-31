@@ -125,7 +125,7 @@ export class LimitWaits {
   }
 
   /** Keeps the turn a limit cut off. `carry` is what the message itself does not say, such as the context of a hand-over. */
-  hold(config, { sources, msg, hop, waitId = '', noticeSeq, worked, carry = {} }, hit) {
+  hold(config, { runId = '', sources, msg, hop, waitId = '', noticeSeq, worked, carry = {} }, hit) {
     const account = accountKey(config, this.baseEnv);
     const now = this.now();
     const prev = this.store.getLimitWait(waitId) || this.store.limitWaits(OPEN, config.uid).find((r) => r.trigger_seq === msg.seq);
@@ -133,8 +133,8 @@ export class LimitWaits {
     const when = { account, label: hit.label, opens_at: iso(hit.opensAt), start_at: soon ? iso(hit.opensAt + GRACE_MS) : null };
     const status = soon && (prev?.attempts || 0) < MAX_STARTS ? 'waiting' : 'off';
     const carry_json = JSON.stringify({ ...carry, sources, worked: Boolean(worked || (prev && parse(prev.carry_json).worked)) });
-    if (prev) this.store.updateLimitWait(prev.id, { ...when, status, notice_seq: noticeSeq, carry_json, run_id: '' });
-    else this.store.addLimitWait({ agent_id: config.id, instance_uid: config.uid, channel: msg.channel, trigger_seq: msg.seq, notice_seq: noticeSeq, hop: hop || 0, ...when, status, carry_json });
+    if (prev) this.store.updateLimitWait(prev.id, { ...when, status, notice_seq: noticeSeq, carry_json, run_id: runId });
+    else this.store.addLimitWait({ run_id: runId, agent_id: config.id, instance_uid: config.uid, channel: msg.channel, trigger_seq: msg.seq, notice_seq: noticeSeq, hop: hop || 0, ...when, status, carry_json });
     if (hit.wholePlan && hit.opensAt) this.#postpone(account, hit.opensAt);
     this.#schedule();
   }
@@ -244,7 +244,7 @@ export class LimitWaits {
     if (!this.store.claimLimitWait(row.id)) return;
     this.armed.delete(row.id);
     const msg = { ...saved, ...(body ? { body } : {}), meta: { ...(saved.meta || {}), ...carried, _limit_wait: row.id, _limit_by_hand: Boolean(byHand), _limit_worked: Boolean(worked) } };
-    const res = this.host.start(st, msg, row.hop, sources);
+    const res = this.host.start(st, msg, row.hop, sources, row);
     patch(res?.queued ? { run_id: res.run_id, attempts: row.attempts + 1 } : { status: 'waiting' });
   }
 }

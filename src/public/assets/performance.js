@@ -108,6 +108,44 @@ function capacity({ slots, agents, waiting, memory_cap, paused, shutdown = [] })
     }`;
 }
 
+function requestHistory(rows = []) {
+  const panel = $('Requests');
+  const expanded = panel.querySelector('details')?.open;
+  const focus = panel.contains(document.activeElement) ? document.activeElement.id : '';
+  panel.hidden = !rows.length;
+  if (!rows.length) {
+    panel.replaceChildren();
+    if (focus) $('Close').focus({ preventScroll: true });
+    return;
+  }
+  const outcomes = {
+    pending: t('Awaiting relay decision'), edited: t('Request edited'), dropped: t('Relay dropped'),
+    waiting: t('Waiting'), completed: t('Completed'), refused: t('Refused'), failed: t('Failed'),
+    handed_off: t('Handed off'), stopped: t('Stopped'), unknown: t('Unconfirmed'),
+  };
+  const edits = rows.filter(r => r.outcome === 'edit_not_sent').length;
+  const notice = edits ? ' · ' + tn(edits, '{n} edit did not start a turn', '{n} edits did not start a turn') : '';
+  panel.innerHTML = `<details ${expanded ? 'open' : ''}><summary id="pfRequestSummary">${t('Recent requests · {count}', { count: rows.length })}${esc(notice)}</summary>
+    <p class="pf-note">${t('Check the original request and reply before deciding what to do next. A completed run or approved relay does not establish approval of the work.')}</p>
+    <div class="pf-routes">${rows.map(r => {
+      const view = (seq, label) => `<button type="button" class="btn-secondary btn-xs" id="pfRequest-${r.request}-${esc(r.agent)}-${seq}" data-seq="${seq}" data-channel="${esc(r.channel)}">${esc(label)}</button>`;
+      const participants = `#${esc(r.channel)} · @${esc(r.requester)} → @${esc(r.agent)}`;
+      if (r.outcome === 'edit_not_sent') return `<article>${participants}<br>
+        <strong>${t('Edited before the turn started')}</strong>
+        <small>${esc(t('The queued turn never ran. If the correction is still needed, send a new message to @{agent}.', { agent: r.agent }))}</small>
+        ${view(r.request, t('Review edit #{seq}', { seq: r.request }))}
+      </article>`;
+      return `<article>${participants}<br>
+        <strong>${esc(outcomes[r.outcome] || outcomes.unknown)}</strong> ${esc(r.reason === 'plan_wait' && r.start_at ? t('Scheduled retry') + ' · ' + new Date(r.start_at).toLocaleString() : r.reason === 'review_applied' ? t('Review applied by owner') : r.reason || '')}
+        <small>${r.requested_revision ? esc(t('Requested revision {revision}',{revision:r.requested_revision})) + '<br>' : ''}
+        ${r.relay_status ? esc(t('Relay · {status}',{status:r.relay_status})) + '<br>' : ''}
+        ${esc(r.run || t('No linked run'))}<br>${esc(t('Return delivery · {status}', {status:r.return_path}))}</small>
+        ${view(r.request, t('Request #{seq}', {seq:r.request}))} ${r.reply ? view(r.reply, t('Reply #{seq}', {seq:r.reply})) : ''}
+      </article>`;
+    }).join('')}</div></details>`;
+  if (focus) (document.getElementById(focus) || $('RequestSummary')).focus({ preventScroll: true });
+}
+
 function usage() {
   const key = $('Sort').value;
   const rows = data.totals
@@ -437,6 +475,7 @@ async function load(older = false, verify = false) {
     if (verify || !data) runtimeInfo(next.runtime);
     const prev = data;
     data = next;
+    if (!prev || JSON.stringify(prev.execution.requests) !== JSON.stringify(next.execution.requests)) requestHistory(next.execution.requests);
     if (
       verify ||
       JSON.stringify(prev?.routing) !== JSON.stringify(next.routing) ||
@@ -501,6 +540,11 @@ export function openPerformance() {
   if (!initialized) {
     initialized = true;
     $('Routing').onclick = routeClick;
+    $('Requests').onclick = ({target}) => {
+      if (!target.dataset.seq) return;
+      dialog().close();
+      document.dispatchEvent(new CustomEvent('routing:open', {detail:{seq:Number(target.dataset.seq), channel:target.dataset.channel}}));
+    };
     $('Close').onclick = () => dlg.close();
     $('Refresh').onclick = () => load(false, true);
     $('Older').onclick = () => load(true);
@@ -528,7 +572,7 @@ export function openPerformance() {
       data = null;
       $('Older').hidden = true;
       $('Agent').replaceChildren();
-      for (const id of ['Usage', 'History', 'Live', 'Routing', 'Build', 'Warning']) $(id).replaceChildren();
+      for (const id of ['Usage', 'History', 'Live', 'Routing', 'Requests', 'Build', 'Warning']) $(id).replaceChildren();
     };
   }
   if (dlg.open) return;
@@ -548,6 +592,9 @@ export function watchPerformance(es, hash) {
     'message',
     'message_updated',
     'routing_updated',
+    'relay_resolved',
+    'channels_updated',
+    'message_deleted',
     'run_started',
     'run_finished',
     'approval_requested',

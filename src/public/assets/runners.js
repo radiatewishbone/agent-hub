@@ -386,16 +386,24 @@ async function loadRunners(source) {
   notifyRunnerChange();
 }
 
+let recoveryVersion = 0;
 async function loadRecovery() {
   if (isTeammate()) return;
+  const version = ++recoveryVersion;
   try {
     const { runs } = await api('/api/runner/runs?limit=100');
+    if (version !== recoveryVersion) return;
     const dismissed = loadDismissed();
     // A run that a person stopped is 'interrupted' too. Only the hub writes these two reasons.
     const cutOff = (r) => r.status === 'interrupted' && /^hub (?:restarted|stopped)/.test(r.error || '');
     // What a cut-off run had read is asked again together with that run.
-    rs.recovery = (runs || []).filter((r) => !r.joined_run && (r.status === 'not_started' || cutOff(r)) && !dismissed.has(r.id));
-  } catch { rs.recovery = []; }
+    const transferred = ['budget_handoff', 'quota_handoff', 'owner_retry', 'model_retry', 'plan_retry'];
+    rs.recovery = (runs || []).filter((r) => !r.joined_run && !transferred.includes(r.block_code) &&
+      (r.status === 'not_started' || cutOff(r)) && !dismissed.has(r.id));
+  } catch {
+    if (version !== recoveryVersion) return;
+    rs.recovery = [];
+  }
   renderRecovery();
 }
 
@@ -559,11 +567,18 @@ export function attachRunnerSSE(es) {
     },
     run_queue(ev) {
       const aid = ev?.agent_id || ev?.agent;
-      if (aid) { rs.queues.set(aid, Array.isArray(ev.queue) ? ev.queue : []); notifyRunnerChange(); }
+      if (aid) {
+        const queue = Array.isArray(ev.queue) ? ev.queue : [];
+        rs.queues.set(aid, queue);
+        // A correction can arrive from another tab. Confirm the exact run link on the server.
+        if (rs.recovery.some(r => r.agent_id === aid && queue.some(q => q.trigger_seq === r.trigger_seq))) loadRecovery();
+        notifyRunnerChange();
+      }
     },
     approval_requested: ({ approval }) => syncApproval(approval, true),
     approval_resolved: ({ approval }) => syncApproval(approval, false),
     run_finished(payload) {
+      if (payload?.status === 'not_started') loadRecovery();
       const { run_id } = payload || {};
       const prevRun = rs.live.get(run_id) || null;
       invalidateContexts(payload.agent || prevRun?.agent);
@@ -571,7 +586,7 @@ export function attachRunnerSSE(es) {
       for (const [id, a] of rs.approvals) if (a.run_id === run_id && !staysOpen(a)) rs.approvals.delete(id);
       // The message in the room already says how to sign in, or what happens after a limit.
       const saidInRoom = payload?.limit || (payload?.error_kind === 'auth' && payload.message_seq);
-      if (payload?.status === 'error' && !payload.fallback_retrying && !saidInRoom) {
+      if (payload?.status === 'error' && !payload.fallback_retrying && !payload.failover_to && !saidInRoom) {
         const [agent, channel] = [payload.agent || prevRun?.agent || '', payload.channel || prevRun?.channel || ''];
         clearFailedFor(agent, channel);
         rs.failedRuns.set(run_id, {
