@@ -713,6 +713,17 @@ export class HubDB {
         token_hash TEXT NOT NULL UNIQUE, created_by TEXT NOT NULL DEFAULT 'human',
         created_at TEXT NOT NULL, last_used_at TEXT, revoked_at TEXT
       );
+      CREATE TABLE IF NOT EXISTS compact_pages (
+        reader TEXT NOT NULL, channel TEXT NOT NULL, processed TEXT, offered TEXT NOT NULL,
+        PRIMARY KEY (reader, channel)
+      );
+      CREATE TRIGGER IF NOT EXISTS compact_pages_revoke AFTER UPDATE OF revoked_at ON participant_tokens
+      WHEN NEW.revoked_at IS NOT NULL BEGIN
+        DELETE FROM compact_pages WHERE reader = 'token:' || NEW.id;
+      END;
+      CREATE TRIGGER IF NOT EXISTS compact_pages_remove AFTER DELETE ON channels BEGIN
+        DELETE FROM compact_pages WHERE channel = OLD.name;
+      END;
       CREATE TABLE IF NOT EXISTS shared_secrets (
         name TEXT PRIMARY KEY, description ${T_STR}, allowed_agents_json ${T_ARR},
         created_by TEXT NOT NULL DEFAULT 'human', created_at TEXT NOT NULL, updated_at TEXT NOT NULL,
@@ -797,6 +808,16 @@ export class HubDB {
         INSERT INTO channel_stats (channel, message_count, pinned_count, last_seq, last_message_at)
         SELECT NEW.channel, 1, CASE WHEN NEW.pinned = 1 THEN 1 ELSE 0 END, NEW.seq, NEW.created_at
         WHERE NEW.deleted_at IS NULL ${CHANNEL_STATS_UPSERT_SQL}
+      END;
+    `);
+    // Appends page forward. A change behind a reader's cursor requires a fresh snapshot.
+    this.addColumnIfMissing('channel_stats', 'read_revision', T_INT0);
+    this.db.exec(`
+      CREATE TRIGGER IF NOT EXISTS channel_read_update AFTER UPDATE ON messages BEGIN
+        UPDATE channel_stats SET read_revision = read_revision + 1 WHERE channel IN (OLD.channel, NEW.channel);
+      END;
+      CREATE TRIGGER IF NOT EXISTS channel_read_delete AFTER DELETE ON messages BEGIN
+        UPDATE channel_stats SET read_revision = read_revision + 1 WHERE channel = OLD.channel;
       END;
     `);
     if (hasMessages && !this.db.prepare('SELECT 1 FROM channel_stats LIMIT 1').get()) {
@@ -3438,7 +3459,7 @@ export class HubDB {
 
   readMessages({
     channel = null, exclude_channels = null, viewer = null, workspace_id = null,
-    since_seq = null, before_seq = null, mentions_for = null, delivered_for = null,
+    since_seq = null, before_seq = null, mentions_for = null, delivered_for = null, include_broadcast_mentions = true,
     after_channel_cursor = false, sender = null, exclude_sender = null, reply_to = null,
     kind = null, pinned = null, query = null, include_deleted = false, limit = 50,
   } = {}) {
@@ -3472,10 +3493,9 @@ export class HubDB {
       );
     }
     if (mentions_for) {
-      w.and(
-        "EXISTS (SELECT 1 FROM message_mentions mm WHERE mm.seq = m.seq AND (mm.agent_id = ? OR mm.agent_id = '*'))",
-        normalizeAgent(mentions_for, this.aliases),
-      );
+      // Explicit recipients have their own index entry even on an @all message.
+      const recipient = include_broadcast_mentions ? "(mm.agent_id = ? OR mm.agent_id = '*')" : 'mm.agent_id = ?';
+      w.and(`EXISTS (SELECT 1 FROM message_mentions mm WHERE mm.seq = m.seq AND ${recipient})`, normalizeAgent(mentions_for, this.aliases));
     }
     const qRaw = query ? String(query).trim() : '';
     const likeExpr = '(m.body LIKE ? OR m.subject LIKE ? OR m.files_json LIKE ?)';
@@ -3541,6 +3561,29 @@ export class HubDB {
   getCursor(agentId) {
     const norm = normalizeAgent(agentId, this.aliases);
     return Number(this._stmt('SELECT last_read_seq FROM agent_cursors WHERE agent_id = ?').get(norm)?.last_read_seq || 0);
+  }
+
+  // Only advance on a client's explicit acknowledgement. An interrupted response can be replayed.
+  compactDelivery(reader, channel, cursor, select) {
+    return this.#withTx(() => {
+      const old = this._stmt('SELECT processed, offered FROM compact_pages WHERE reader=? AND channel=?').get(reader, channel);
+      if (cursor != null && cursor !== old?.offered && cursor !== old?.processed) {
+        throw statusError(409, 'Cursor was not offered to this reader. Resume without it.');
+      }
+      const processed = cursor ?? old?.processed ?? null;
+      const page = select(processed);
+      if (page.refresh) {
+        this._stmt('DELETE FROM compact_pages WHERE reader=? AND channel=?').run(reader, channel);
+      } else if (processed !== old?.processed || page.cursor !== old?.offered) {
+        this._stmt('INSERT OR REPLACE INTO compact_pages (reader, channel, processed, offered) VALUES (?,?,?,?)')
+          .run(reader, channel, processed, page.cursor);
+      }
+      return page;
+    });
+  }
+
+  channelReadRevision(channel) {
+    return this._stmt('SELECT read_revision FROM channel_stats WHERE channel = ?').get(channel)?.read_revision || 0;
   }
 
   getChannelCursor(agentId, channel) {

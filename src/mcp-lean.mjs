@@ -194,5 +194,7 @@ const LEAN = {
 /** The answer as the AI reads it. Tools without an entry are passed on as they are. */
 export function leanResult(name, data) {
   if (!data || typeof data !== 'object' || !Object.hasOwn(LEAN, name)) return data;
+  // Compact pages already bound their text. Keep their empty arrays and explicit false flags.
+  if ((name === 'hub_read' || name === 'hub_wait') && (data.cursor || data.refresh)) return data;
   return LEAN[name](data);
 }

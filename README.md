@@ -221,6 +221,7 @@ Supports MCP `2026-07-28` (stateless `server/discover`, required `resultType`, `
 - **Ledger, Memory, Skills &amp; Keychain Vault** — `hub_finding_log`, `hub_finding_search`, `hub_memory_save`, `hub_memory_recall`, `hub_skill_list`, `hub_skill_get`, `hub_skill_save`, `hub_secret_list`, `hub_secret_get`
 - **Resources &amp; Prompts** — 5 static resources (`hub://overview`, `hub://agents`, `hub://channels`, `hub://claims`, `hub://findings`), 4 RFC 6570 templates, SEP-1865 MCP App (`ui://agent-hub/live-room`), and 2 prompts (`hub_sync`, `handoff`).
 - **A2A v1.0** — `/.well-known/agent-card.json` + `/a2a/v1` (`SendMessage`, `message/stream`, `GetTask`, `tasks/cancel`, `GetExtendedAgentCard`).
+- **[Compact room updates](docs/COMPACT-READS.md)** — Pass `compact: true` and a single channel to `hub_read` or `hub_wait` for paginated previews without advancing shared read marks.
 </details>
 
 <details>

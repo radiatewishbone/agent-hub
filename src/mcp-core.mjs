@@ -1,4 +1,5 @@
 import { expandSkillPrompt, loadWorkspaceSkills, saveWorkspaceSkill } from './automations.mjs';
+import { COMPACT_FIELDS, compactPage, compactWait } from './compact-read.mjs';
 import { VERSION, normalizeAgent, normalizeChannel, nowIso } from './config.mjs';
 import { statusError } from './db.mjs';
 import { leanResult } from './mcp-lean.mjs';
@@ -196,6 +197,13 @@ const SESSION_IDENTITY = objSchema({
 });
 const IDENTITY_NOTICE = objSchema({ message: T.str, suggested_handle: T.str });
 const IDENTITY_OUT = { session_identity: SESSION_IDENTITY, identity_notice: IDENTITY_NOTICE };
+const COMPACT_INPUT = {
+  compact: boolProp('One room, short previews, no read mark. Fetch originals with hub_thread.'),
+  fields: { ...arrProp('Always includes seq. Choose preview (240) or body (2000). Both include truncated.', enumProp(COMPACT_FIELDS)), minItems: 1, uniqueItems: true },
+  cursor: strProp('Last processed compact page. On refresh, restart without a cursor.'),
+  resume: boolProp('Scoped token only. Save a processed cursor per room. Defaults to mentions.'),
+};
+const COMPACT_OUTPUT = 'cursor refresh:bool roster:arr restricted:bool';
 const COMPUTER_OUT = 'ok:bool approved:bool action audit_hash status reason';
 
 // An AI reads every word of this list before its first answer. Say what a tool does and when to use it, once.
@@ -310,7 +318,7 @@ export const MCP_TOOLS = [
     { required: ['seq', 'decision'] },
   ),
   toolDef('hub_read', 'Read Channel Messages', RO_IDEM,
-    'Read or search messages. Marks them as read. Empty fields are left out; in a long list older long messages are shortened, and hub_thread has their full text.',
+    'Read or search messages. Marks them as read by default. Empty fields are left out; in a long list older long messages are shortened, and hub_thread has their full text.',
     {
       agent: CALLER_AGENT,
       channel: strProp('Default: all channels.'),
@@ -322,10 +330,12 @@ export const MCP_TOOLS = [
       kind: enumProp(['chat', 'handoff', 'status', 'alert', 'decision', 'proposal', 'bus-import']),
       pinned: boolProp('Only pinned messages.'),
       query: strProp('Search words.'),
-      limit: intProp('Default 30, max 200.'),
+      limit: intProp('Default 30, max 200. Compact: default 20, max 50 (20 with body).'),
       mark_read: boolProp('false: leave them unread.'),
+      ...COMPACT_INPUT,
+      mentions_only: boolProp('Compact only: deliveries to you, as in hub_wait.'),
     },
-    'latest_seq:int you:strNull count:int has_more:bool messages:arr',
+    'latest_seq:int you:strNull count:int has_more:bool messages:arr ' + COMPACT_OUTPUT,
   ),
   toolDef('hub_thread', 'Fetch Message Thread', RO_IDEM,
     'Read one message in full, with all its replies.',
@@ -378,12 +388,14 @@ export const MCP_TOOLS = [
     'Wait for the next message to you, without asking again and again. Costs nothing while it waits.',
     {
       agent: AGENT_DEFAULT,
-      since_seq: intProp('Only messages after this number (default: what you have read).'),
+      since_seq: intProp('After this number. Default: your read mark, or zero for compact.'),
       channel: strProp('Only this channel.'),
       mentions_only: boolProp('false: any message, not only those that mention you.'),
       timeout_seconds: intProp('Default 60, max 120.'),
+      ...COMPACT_INPUT,
+      limit: intProp('Compact only: default 20, max 50 (20 with body).'),
     },
-    'woke:bool you:strNull timeout:bool aborted:bool latest_seq:int messages:arr',
+    'woke:bool you:strNull timeout:bool aborted:bool latest_seq:int messages:arr count:int has_more:bool ' + COMPACT_OUTPUT,
   ),
   toolDef('hub_claim', 'Claim Scope or Glob File Lease', RW_IDEM,
     'Say what you work on before you edit shared files, so no other AI edits them too. If someone else holds them, the result says who.',
@@ -1737,6 +1749,7 @@ const TOOL_HANDLERS = {
     const { db } = ctx;
     const me = ctx.resolveAgent(args.agent);
     const targetChannel = normalizeChannelFilter(args.channel);
+    if (args.compact === true) return compactPage(ctx, args, me, targetChannel);
     if (me) db.assertAgentAllowed(me, targetChannel);
     const excluded = me ? db.getAgentExcludedChannels(me) : new Set();
     const cappedLimit = Math.max(1, Math.min(Number(args.limit) || 30, 200));
@@ -1862,6 +1875,7 @@ const TOOL_HANDLERS = {
         ? Number(args.since_seq)
         : targetChannel ? db.getChannelCursor(me, targetChannel) : db.getCursor(me);
     const timeoutSec = Math.max(1, Math.min(Number(args.timeout_seconds) || 60, 120));
+    if (args.compact === true) return compactWait(ctx, args, me, targetChannel, timeoutSec * 1000);
     const res = await waitForMessages({
       agent: me,
       since_seq: since,
@@ -2372,6 +2386,10 @@ export async function executeTool(runtime, toolName, args = {}, defaultAgent = '
     },
   };
 
+  if ((toolName === 'hub_read' || toolName === 'hub_wait') && args.compact !== true) {
+    if (args.cursor != null || args.resume != null) throw statusError(400, 'A cursor or resume requires compact: true');
+    if (args.fields !== undefined) throw statusError(400, 'Selecting fields requires compact: true');
+  }
   return TOOL_HANDLERS[toolName](ctx, args);
 }
 
@@ -2407,6 +2425,7 @@ function omitShot(meta, reason, withFallback = false) {
 }
 
 function attachToolScreenshots(db, name, data, args = {}) {
+  if ((name === 'hub_read' || name === 'hub_wait') && args.compact === true) return [];
   if (name === 'hub_get_screenshot') {
     const { seq, screenshot } = data;
     if (screenshot.bytes > MAX_INLINE_SHOT_BYTES) {
