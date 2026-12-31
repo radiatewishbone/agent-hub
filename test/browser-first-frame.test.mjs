@@ -23,12 +23,13 @@ function panel(t) {
   const headers = { host: 'localhost', origin: 'http://localhost', upgrade: 'websocket',
     'sec-websocket-version': '13', 'sec-websocket-key': Buffer.alloc(16).toString('base64') };
   live.handleUpgrade({ method: 'GET', headers }, socket, Buffer.alloc(0));
-  const watch = (on) => {
-    const body = Buffer.from(JSON.stringify({ type: 'watch', on, width: 800 }));
+  const say = (message) => {
+    const body = Buffer.from(JSON.stringify(message));
     socket.emit('data', Buffer.concat([Buffer.from([0x81, 0x80 | body.length, 0, 0, 0, 0]), body]));
   };
+  const watch = (on) => say({ type: 'watch', on, width: 800 });
   watch(true);
-  return { calls, pictures, event, watch, socket };
+  return { calls, pictures, event, watch, say, socket };
 }
 
 const jpeg = Buffer.from('ffd8ffc00011080258032003', 'hex');
@@ -81,4 +82,24 @@ test('a screenshot suspends recovery and its pictures stay out of the viewer', (
   assert.equal(calls.length, 4);
   t.mock.timers.tick(2_000);
   assert.equal(calls.length, 6);
+});
+
+test('the second look for a change Chromium left out also comes when an older picture still arrives', (t) => {
+  const { calls, event, say } = panel(t);
+  const starts = () => calls.filter(([method]) => method === 'Page.startScreencast').length;
+  const picture = (sessionId) => event('Page.screencastFrame', { data: Buffer.concat([jpeg, Buffer.from([sessionId])]).toString('base64'), sessionId });
+  picture(1);
+  picture(2);
+  say({ type: 'drawn' });
+  say({ type: 'drawn' });
+  t.mock.timers.tick(100);
+  picture(3);
+  say({ type: 'drawn' });
+  t.mock.timers.tick(149);
+  assert.equal(starts(), 1);
+  t.mock.timers.tick(1);
+  assert.equal(starts(), 2);
+  event('Page.screencastFrame', { data: Buffer.concat([jpeg, Buffer.from([3])]).toString('base64'), sessionId: 1 });
+  t.mock.timers.tick(60_000);
+  assert.equal(starts(), 2, 'once is enough for a page that stands still');
 });

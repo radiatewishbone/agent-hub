@@ -165,6 +165,7 @@ export function createBrowserLive({
   let checkTimer = null;
   let firstFrameTimer = null;
   let checked = 0;
+  let unsure = false; // Chromium may have left out the last change. A picture that was already on its way does not settle that.
   let sharpened = 0; // How often a sharper one was asked for.
   let posing = 0; // A part of the page is being photographed, so the picture shows the wrong size.
   let posed = false;
@@ -191,6 +192,11 @@ export function createBrowserLive({
     const { width, height } = browser.status().viewport;
     return between((casting * casting * height) / width / 40_000, ...FRAME_MS);
   };
+  /** Once nothing has come for a moment. */
+  const lookAgain = () => {
+    clearTimeout(checkTimer);
+    checkTimer = setTimeout(() => film({ again: true }), CHECK_MS);
+  };
   const settle = (number) => {
     settled = Math.max(settled, number);
     if (answerTimer || !(owed[0]?.number <= settled)) return;
@@ -200,8 +206,8 @@ export function createBrowserLive({
       // With this many open, Chromium may have left out the last change of a page that now stands still. One look tells.
       if (owed.length > 1 && checked !== count) {
         checked = count;
-        clearTimeout(checkTimer);
-        checkTimer = setTimeout(() => film({ again: true }), CHECK_MS);
+        unsure = true;
+        lookAgain();
       }
       while (owed[0]?.number <= settled) quietly(browser.send('Page.screencastFrameAck', { sessionId: owed.shift().sessionId }));
     }, Math.max(0, pace() - (Date.now() - answered)));
@@ -216,6 +222,7 @@ export function createBrowserLive({
     clearTimeout(checkTimer);
     if (posed) return void quietly(browser.send('Page.screencastFrameAck', { sessionId }));
     clearTimeout(firstFrameTimer);
+    if (unsure) lookAgain();
     const { scrollOffsetX: x = 0, scrollOffsetY: y = 0 } = metadata;
     const scrolled = x !== scroll[0] || y !== scroll[1];
     // The same picture again, for example after a screenshot. Nobody needs it.
@@ -231,7 +238,7 @@ export function createBrowserLive({
     if (widthOf(picture) >= casting - 2) sharpened = 0;
     else if (sharpened < 3) {
       sharpened += 1;
-      checkTimer = setTimeout(() => film({ again: true }), CHECK_MS);
+      lookAgain();
     }
     return undefined;
   };
@@ -242,6 +249,7 @@ export function createBrowserLive({
     const width = Math.round(Math.max(0, ...wanted));
     if (width === casting && !again) return;
     clearTimeout(firstFrameTimer);
+    unsure = false;
     // Only a fresh start gives a picture at once, in the new size.
     if (casting && running()) quietly(browser.send('Page.stopScreencast'));
     if (width) quietly(browser.send('Page.startScreencast', { format: 'jpeg', quality: QUALITY, maxWidth: width, maxHeight: width * 4 }));
