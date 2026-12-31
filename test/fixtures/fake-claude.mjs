@@ -139,6 +139,26 @@ async function handleTurn(fullText) {
     await streamText(`Done. Heard: ${heard.join(' | ') || 'nothing'}`);
     return result('ok');
   }
+  if (text.includes('CONSULT_LEAD')) {
+    if (text.includes('could not reach a final answer')) {
+      await streamText('Resumed without advice.');
+    } else if (text.includes('Joint recommendation')) {
+      await streamText('Continuing with the recommendation.');
+    } else if (fullText.includes('reply with ONLY "/council "')) {
+      await streamText('/council COUNCIL_TEST');
+    } else await streamText('No council configured.');
+    return result('ok');
+  }
+  if (text.includes('COUNCIL_TEST')) {
+    if (text.startsWith('Evaluate each response')) {
+      if (/chair|member-|Room secret|New message for you:/.test(text) || !['A', 'B', 'C'].every((x) => text.includes(`Response ${x}:\nIndependent opinion`))) return result('unexpected review context', true);
+      await streamText('B offers the strongest evidence.\nFINAL RANKING:\n1. Response B\n2. Response C\n3. Response A');
+    } else if (text.startsWith('As chair')) {
+      if (!text.includes('Response B · @') || !text.includes('3/3 valid ballots') || text.split('strongest evidence').length !== 4) return result('incomplete synthesis context', true);
+      await streamText('Joint recommendation');
+    } else await streamText('Independent opinion');
+    return result('ok');
+  }
   const lastLine = text.split(/\r?\n/).filter(Boolean).slice(-1)[0] || '';
   const editFile = /EDIT_FILE:\s*(\S+)/i.exec(text);
   if (editFile) {

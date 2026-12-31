@@ -229,6 +229,11 @@ const role = (spec) => Object.freeze({
   ...spec,
 });
 
+const councilMember = {
+  tier: 'reasoning', approvalMode: 'read-only',
+  promptTemplate: 'Follow the current council stage independently. Do not edit files, identify yourself, contact other agents or consult room history. Give your response directly to the human and stop.',
+};
+
 export const WORKFLOW_TEMPLATES = Object.freeze([
   Object.freeze({
     id: 'plan-build-review',
@@ -427,6 +432,26 @@ export const WORKFLOW_TEMPLATES = Object.freeze([
           '3. Report branch/diff summary and test output back to {{lead}}.',
         ].join('\n'),
       }),
+    ]),
+  }),
+
+  Object.freeze({
+    id: 'llm-council',
+    category: 'review',
+    defaultChannel: 'llm-council',
+    entryRoles: ['chair', 'memberB', 'memberC'],
+    blindKickoff: true,
+    flowSteps: ['You', 'chair + memberB + memberC (blind)', 'Peer review', 'chair'],
+    summary: 'The agents rank anonymous answers before the chair synthesizes a recommendation.',
+    name: 'LLM Council',
+    tagline: 'Three independent answers, anonymous peer review and one final answer.',
+    howItWorks: 'Three agents answer independently. Each provider receives all answers without author labels for review and ranking. The chair weighs the reviews and writes the final answer. All seven turns appear in one thread.',
+    whenToUse: 'Use for difficult decisions where you want a recommendation and the arguments behind it.',
+    kickoffPlaceholder: 'What should the council decide?',
+    roles: Object.freeze([
+      role({ key: 'chair', label: 'Chair', defaultHandle: 'chair', roleHint: 'Answers, reviews and writes the final answer', ...councilMember }),
+      role({ key: 'memberB', label: 'Member B', defaultHandle: 'member-b', roleHint: 'Answers independently and ranks the responses', ...councilMember }),
+      role({ key: 'memberC', label: 'Member C', defaultHandle: 'member-c', roleHint: 'Answers independently and ranks the responses', ...councilMember }),
     ]),
   }),
 
