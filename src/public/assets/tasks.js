@@ -752,8 +752,53 @@ function showProbeDraft(draft) {
   send.focus();
 }
 
+function initBuilders() {
+  const panel = $('Builders'),
+    field = $('Limit'),
+    apply = $('Apply'),
+    reload = $('Reload'),
+    status = $('Capacity');
+  let version;
+  async function update(save) {
+    if (reload.disabled || (save && apply.disabled)) return;
+    const focused = document.activeElement;
+    reload.disabled = apply.disabled = field.disabled = true;
+    status.textContent = save ? t('Saving…') : t('Loading…');
+    try {
+      const body = save ? JSON.stringify({ limit: field.valueAsNumber, version }) : null;
+      const { limit, active, held, version: currentVersion } = await api('/api/tasks/builders', save ? { method: 'POST', body } : {});
+      version = currentVersion;
+      field.value = limit;
+      field.disabled = apply.disabled = false;
+      const summary = t('limit {limit} · {active} active · {held} held', { limit: limit || t('Off'), active, held });
+      const free = limit ? t('{free} available', { free: Math.max(0, limit - active - held) }) : '';
+      status.textContent = [save ? t('Saved') : t('Snapshot'), summary, free].filter(Boolean).join(' · ');
+    } catch (err) {
+      status.textContent =
+        err.status === 409
+          ? t('The limit changed. Reload the limit and review it before applying again.')
+          : t('Limit unavailable. Reload the limit to check the current setting.');
+    } finally {
+      reload.disabled = false;
+      const active = document.activeElement;
+      if (panel.open && panel.contains(focused) && (active === document.body || active === focused)) {
+        (apply.disabled ? reload : focused).focus();
+      }
+    }
+  }
+  panel.ontoggle = () => {
+    if (panel.open) update(false);
+  };
+  reload.onclick = () => update(false);
+  $('BuilderForm').onsubmit = (event) => {
+    event.preventDefault();
+    update(true);
+  };
+}
+
 export let openStaffingProbe;
 export function initTasks(state) {
+  initBuilders();
   const open = async (planned) => {
     if (document.documentElement.dataset.actorRole !== 'owner' || dialog().open || busy) return;
     document.querySelector('#tasksBtn span:last-child').textContent = t('Tasks');
@@ -804,6 +849,7 @@ export function initTasks(state) {
   $('Close').onclick = () => dialog().close();
   dialog().onclose = () => {
     if (dialog().open) return;
+    $('Builders').open = false;
     clearTimeout(expiryTimer);
     clearTimeout(deadlineTimer);
     clearTimeout(timer);

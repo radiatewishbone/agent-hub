@@ -881,10 +881,7 @@ export class RunnerManager {
   #releaseTurn(run, active) {
     if (this.closeDone) return;
     try {
-      const {changes} = this.store.db.prepare('DELETE FROM runner_open_turns WHERE run=?').run(run);
-      if (!changes && this.store.db.prepare('SELECT 1 FROM runner_open_turns WHERE run=?').get(run)) {
-        throw new Error('Hold still present');
-      }
+      this.store.releaseTurn(run);
     } catch {
       // Keep the same reservation in memory and on disk. A failed delete is
       // not a successful handoff, even if we did observe a terminal result.
@@ -4264,6 +4261,7 @@ export class RunnerManager {
       this.#tellHears(st);
       this.#steerWaiting(st);
     } catch (err) {
+      if (ctx.task && err?.code === 'builder_limit') ctx.preparationBlock = err.code;
       if (ctx.turnSent) this.#dispatchUnknown(st, ctx, true);
       else if (st.current === ctx) this.#trackGit(this.#onTurnEnd(st, { ok:false, error:err?.message || 'Preparation failed' }));
     } finally {
@@ -4787,9 +4785,11 @@ export class RunnerManager {
         if (ctx.restart) await this.#stopChannelSession(st,ctx.channel);
         const error = r.error;
         this.limits.done(ctx.msg.meta?._limit_wait);
-        this.store.updateRun(ctx.run_id, { status: 'not_started', error, block_code: ctx.preparationBlock || 'restart_stopped', ended_at: nowIso(),
-          ...ctx.editEvidence });
-        if (ctx.task) this.runtime.tasks.finish(ctx.run_id, 'not_started', '', error);
+        if (ctx.preparationBlock !== 'builder_limit') {
+          this.store.updateRun(ctx.run_id, { status: 'not_started', error, block_code: ctx.preparationBlock || 'restart_stopped', ended_at: nowIso(),
+            ...ctx.editEvidence });
+          if (ctx.task) this.runtime.tasks.finish(ctx.run_id, 'not_started', '', error);
+        }
         this.live.delete(ctx.run_id);
         this.db.touchAgent(c.id, 'online');
         this.#broadcast('run_finished', { run_id: ctx.run_id, agent: c.id, channel: ctx.channel, status: 'not_started', error }, true);

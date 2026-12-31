@@ -32,6 +32,14 @@ Name a supported managed worker on an offer and choose **Assign managed worker**
 
 External participants can accept, claim and submit from a scoped client. Once a managed attempt starts on that assignment, even a budget refusal requires a successful retry before submission. A probe does not count as an attempt by the worker. If an external worker needs longer, the local owner can review progress and explicitly extend a current, unexpired grant for 15 minutes. A heartbeat cannot renew it.
 
+### Limiting simultaneous builders
+
+The local owner can cap writable managed task attempts across all workspaces and accounts in one hub. The default is off. A Codex task consumes one place at dispatch with a valid exclusive edit grant. Shared readers, unscoped work, text-only runners and probes do not count. This limit does not cover chat turns, jobs, external workers or other processes. It cannot guarantee a memory or CPU budget.
+
+A full limit leaves the assignment and grant in place. The attempt appears as **not started** with a builder limit message. No provider request or charge is made for that attempt. Start it again manually when capacity opens. Lowering the limit preserves work already underway.
+
+Only a local owner session can read `GET /api/tasks/builders` or change the limit with `POST /api/tasks/builders`. Send the current integer `version` and an integer `limit` from 1 to 64, or 0 to switch off. A stale version returns 409. Refresh before deciding again. Both responses include `active` and `held`. Add those counts to see occupied places. A requested stop or uncertain outcome holds a place until confirmed settlement or explicit reconciliation after inspection. Transfer and restart do not free it. Older unresolved scoped attempts without a recorded capability count conservatively, including possible readers.
+
 ## When something changes
 
 - **Transfer**, **Supersede** and **Cancel** revoke the old assignment. A stop request addresses one attempt. An adapter acknowledgement alone cannot establish that a remote request stopped. Keep late findings with the original attempt.

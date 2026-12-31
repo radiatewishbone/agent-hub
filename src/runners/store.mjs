@@ -165,6 +165,13 @@ export class RunnerStore {
   #run(sql, ...p) { return this.db.prepare(sql).run(...p); }
   #deleteBy(table, col, val) { return this.#run(`DELETE FROM ${table} WHERE ${col} = ?`, val).changes > 0; }
 
+  releaseTurn(run) {
+    const {changes} = this.db.prepare('DELETE FROM runner_open_turns WHERE run=?').run(run);
+    if (!changes && this.db.prepare('SELECT 1 FROM runner_open_turns WHERE run=?').get(run)) {
+      throw new Error('Hold still present');
+    }
+  }
+
   reserveTurn(run,agent,provider,folder,resources,account) {
     if (account === 'default') account = defaultLane(this.env);
     this.db.exec('SAVEPOINT reserve_turn');

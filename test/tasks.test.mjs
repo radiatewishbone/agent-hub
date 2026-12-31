@@ -25,12 +25,16 @@ async function setup(t, size = 6, endpoint) {
     runtime: { tasks },
   } = r.hub;
   db.ensureChannel(room.channel);
-  const get = (id) => tasks.read({ ...room, id }, human).task;
+  const get = (id) => {
+    const { workspace, channel } = tasks.task(id);
+    return tasks.read({ workspace, channel, id }, human).task;
+  };
   const issue = async (actor, action, id, extra = {}) => {
     const task = id && get(id);
     return await tasks.command(
       {
-        ...room,
+        workspace: task?.workspace ?? room.workspace,
+        channel: task?.channel ?? room.channel,
         id,
         op: randomUUID(),
         action,
@@ -149,15 +153,15 @@ test('invalidate obsolete approval and observe effective interruption', async (t
   );
 });
 
-function repo(r) {
-  const cwd = path.join(r.root, 'project');
+function repo(r, workspace = 'default') {
+  const cwd = path.join(r.root, workspace === 'default' ? 'project' : workspace);
   fs.mkdirSync(cwd);
   const git = (...args) => execFileSync('git', args, { cwd, encoding: 'utf8' }).trim();
   git('init', '-q');
   git('config', 'user.name', 'Test');
   git('config', 'user.email', 'test@example.invalid');
   git('commit', '-q', '--allow-empty', '-m', 'initial');
-  r.db.updateWorkspace('default', { cwd });
+  r.db.updateWorkspace(workspace, { cwd });
   return { cwd, base: git('rev-parse', 'HEAD'), paths: ['src/lib/../file.js'] };
 }
 
@@ -1371,4 +1375,167 @@ test('a changed session before dispatch settles the managed attempt without send
   const next = await issue(one, 'start', id);
   await until(() => tasks.attempt(next.run).terminal);
   assert.equal(tasks.attempt(next.run).outcome, 'done');
+});
+
+test('builder limit is local owner only and fences concurrent updates', async (t) => {
+  const { db, url, token } = await setup(t);
+  const endpoint = url + '/api/tasks/builders';
+  const login = await fetch(url + '/api/auth/login', {
+    method: 'POST', headers: { 'content-type': 'application/json' }, body: JSON.stringify({ token }),
+  });
+  const cookie = login.headers.get('set-cookie').split(';')[0];
+  const call = (body, auth) => fetch(endpoint, {
+    method: body === undefined ? 'GET' : 'POST',
+    headers: { ...(auth ? { authorization: 'Bearer ' + auth } : { cookie }), 'content-type': 'application/json' },
+    body: JSON.stringify(body),
+  });
+  const participant = db.createParticipantToken({ agent_id: 'worker1' }).token;
+  const initial = { limit: 0, version: 0, active: 0, held: 0 };
+  assert.deepEqual(await (await call()).json(), initial);
+  assert.equal((await call(undefined, participant)).status, 403);
+  assert.equal((await call({ limit: 1, version: 0 }, participant)).status, 403);
+  for (const body of [null, [], {}, { limit: 1 }, { limit: 1, version: '0' },
+    ...[-1, 65, 1.2, '1', null, true].map(limit => ({ limit, version: 0 }))]) {
+    assert.equal((await call(body)).status, 400, JSON.stringify(body));
+  }
+  const changes = await Promise.all([1, 64].map(limit => call({ limit, version: 0 })));
+  assert.deepEqual(changes.map(r => r.status).sort(), [200, 409]);
+  const saved = await changes.find(r => r.ok).json();
+  assert.equal(saved.version, 1);
+  assert.deepEqual(await (await call()).json(), saved);
+  assert.deepEqual(await (await call({ limit: 0, version: 1 })).json(), { ...initial, version: 2 });
+});
+
+test('builder admission spans accounts and roots, unwinds refusals and never evicts work', async (t) => {
+  const r = await setup(t);
+  const { runner, tasks, issue, get, db, offer } = r;
+  const hold = path.join(r.root, 'hold');
+  fs.writeFileSync(hold, '');
+  const { starter_channel } = db.createWorkspace({ name: 'Other', id: 'other' });
+  const starts = [];
+  for (const [actor, scope] of [[one, room], [two, { workspace: 'other', channel: starter_channel.name }]]) {
+    const { base, paths } = repo(r, scope.workspace);
+    runner.updateAgent(actor.boundAgent, { env: { CODEX_HOME: path.join(r.root, actor.boundAgent), FAKE_HOLD_FILE: hold } });
+    const id = await offer({ ...scope, base, paths, result: 'SLOW' });
+    await issue(actor, 'accept', id);
+    const { generation } = await issue(actor, 'claim', id);
+    starts.push({ actor, id, generation });
+  }
+  tasks.setBuilders({ limit: 1, version: 0 });
+  const snapshot = path.join(r.root, 'snapshot');
+  fs.mkdirSync(snapshot);
+  const dispatch = tasks.dispatch.bind(tasks);
+  tasks.dispatch = (...args) => {
+    try {
+      return dispatch(...args);
+    } catch (error) {
+      // Crash after the dispatch transaction commits, before runner cleanup.
+      if (error.code === 'builder_limit')
+        db.db.prepare('VACUUM INTO ?').run(path.join(snapshot, path.basename(db.dbPath)));
+      throw error;
+    }
+  };
+  await Promise.all(starts.map(async s => {
+    s.request = { op: randomUUID(), revision: get(s.id).revision };
+    s.run = (await issue(s.actor, 'start', s.id, s.request)).run;
+  }));
+  await until(() => starts.every(s => tasks.attempt(s.run).dispatched || runner.store.getRun(s.run).ended_at));
+  const blocked = starts.find(s => !tasks.attempt(s.run).dispatched);
+  assert.ok(blocked);
+  const { run, id, actor, generation } = blocked;
+  assert.equal(runner.store.getRun(run).block_code, 'builder_limit', runner.store.getRun(run).error);
+  assert.equal(tasks.attempt(run).outcome, 'not_started');
+  assert.equal(get(id).lease.generation, generation);
+  assert.equal(get(id).can_write, true);
+  assert.equal(db.supervisedTurns.has(run), false);
+  for (const table of ['runner_open_turns', 'runner_effects', 'runner_turn_accounts'])
+    assert.equal(tasks.sql(`SELECT 1 FROM ${table} WHERE run=?`).get(run), undefined);
+  assert.equal(tasks.sql('SELECT 1 FROM runner_budget_receipts WHERE run_id=?').get(run), undefined);
+  assert.deepEqual(tasks.builders(), { limit: 1, version: 1, active: 1, held: 0 });
+  const copy = await runnerRoom(0, false, null, { snapshot });
+  try {
+    const recovered = copy.hub.runtime.tasks;
+    assert.equal(copy.runner.store.getRun(run).status, 'not_started');
+    assert.equal(copy.runner.store.getRun(run).ended_at, runner.store.getRun(run).ended_at);
+    assert.equal(copy.runner.store.getRun(run).block_code, 'builder_limit');
+    assert.equal(recovered.attempt(run).dispatched, null);
+    assert.equal(recovered.attempt(run).outcome, 'not_started');
+    assert.equal(recovered.sql('SELECT 1 FROM runner_budget_receipts WHERE run_id=?').get(run), undefined);
+    for (const table of ['runner_open_turns', 'runner_effects', 'runner_turn_accounts'])
+      assert.equal(recovered.sql(`SELECT 1 FROM ${table} WHERE run=?`).get(run), undefined);
+    assert.deepEqual([...copy.runner.stopping].map(row => row.run), [starts.find(s => s !== blocked).run]);
+    assert.deepEqual(recovered.builders(), { limit: 1, version: 1, active: 0, held: 1 });
+  } finally {
+    await copy.close();
+  }
+  tasks.setBuilders({ limit: 2, version: 1 });
+  assert.equal((await issue(actor, 'start', id, blocked.request)).run, run);
+  assert.equal(tasks.pending(id).length, 0);
+  const next = await issue(actor, 'start', id);
+  await until(() => runner.agents.get(actor.boundAgent).current?.text?.includes('working'));
+  assert.deepEqual(tasks.setBuilders({ limit: 1, version: 2 }), { limit: 1, version: 3, active: 2, held: 0 });
+  await issue(human, 'stop', id, { run: next.run });
+  await until(() => tasks.attempt(next.run).terminal);
+  assert.equal(tasks.builders().active, 1);
+  fs.unlinkSync(hold);
+  await until(() => tasks.builders().active === 0);
+  assert.equal(tasks.builders().held, 0);
+});
+
+test('builder quarantine survives transfer, restart and late evidence until inspection', async (t) => {
+  const r = await setup(t);
+  const { tasks, runner, offer, issue, db } = r;
+  const { cwd, base } = repo(r);
+  runner.enqueueTask = () => {}; // Drive the durable dispatch boundary without a live session.
+  const reserve = async (actor, file, mode = 'exclusive') => {
+    const id = await offer({ base, paths: [file], mode });
+    await issue(actor, 'accept', id);
+    await issue(actor, 'claim', id);
+    return { id, ...(await issue(actor, 'start', id)) };
+  };
+  const dispatch = async run => tasks.dispatch(run, cwd, await tasks.inspectRun(run, cwd));
+  const first = await reserve(one, 'first');
+  await dispatch(first.run);
+  await assert.rejects(dispatch(first.run), /no longer current/);
+  assert.equal(tasks.setBuilders({ limit: 1, version: 0 }).active, 1);
+  const reader = await reserve(two, 'read', 'shared');
+  assert.match(await dispatch(reader.run), /Analysis only/);
+  runner.createAgent({ id: 'observer', provider: 'openai-compat', baseUrl: 'http://127.0.0.1:1/v1', model: 'fixture' });
+  const probe = await issue(human, 'probe', await offer(), { target: 'observer', note: 'Check independently' });
+  assert.match(await dispatch(probe.run), /read-only challenge/);
+  const text = await reserve({ boundAgent: 'observer' }, 'text');
+  assert.match(await dispatch(text.run), /Analysis only/);
+  assert.equal(tasks.builders().active, 1);
+  for (const { run } of [reader, probe, text]) tasks.finish(run, 'done');
+  const stale = await reserve(two, 'stale');
+  const observation = await tasks.inspectRun(stale.run, cwd);
+  tasks.sql('UPDATE task_leases SET expires=0 WHERE task=?').run(stale.id);
+  assert.throws(() => tasks.dispatch(stale.run, cwd, observation), /no longer current/);
+  tasks.finish(stale.run, 'not_started');
+  await issue(human, 'transfer', first.id, { target: 'worker2' });
+  tasks.acknowledge(first.run, true);
+  const held = { limit: 1, version: 1, active: 0, held: 1 };
+  assert.deepEqual(tasks.builders(), held);
+  tasks.sql('UPDATE task_attempts SET builder=NULL WHERE run=?').run(first.run); // pre-upgrade row
+  const connection = new HubDB(db.dbPath);
+  try {
+    const reopened = new Tasks({ db: connection });
+    reopened.recover();
+    reopened.recover();
+    assert.deepEqual(reopened.builders(), held);
+  } finally {
+    connection.close();
+  }
+  tasks.finish(first.run, 'done', 'late result');
+  tasks.finish(first.run, 'done', 'late result');
+  assert.deepEqual(tasks.builders(), held);
+  const next = await reserve(two, 'next');
+  await assert.rejects(dispatch(next.run), /Builder limit/);
+  await issue(human, 'reconcile', first.id, { run: first.run, confirm: true, note: 'Isolated and inspected' });
+  assert.equal(tasks.builders().held, 0);
+  await assert.rejects(dispatch(next.run), /no longer current/);
+  const fresh = await issue(two, 'start', next.id);
+  await dispatch(fresh.run);
+  assert.equal(tasks.builders().active, 1);
+  tasks.finish(fresh.run, 'done');
 });

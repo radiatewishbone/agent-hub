@@ -5420,6 +5420,9 @@ function createOwnedHubServer(options, config, roomLock) {
       return c.json(result.created ? 201 : 200, { ...result, agent: agent?.id || callableApp(id.provider) });
     }),
 
+    'GET /api/tasks/builders': withLocalOwner('Local owner required', 'Local owner required', () => runtime.tasks.builders()),
+    'POST /api/tasks/builders': withLocalOwner('Local owner required', 'Local owner required', async c =>
+      runtime.tasks.setBuilders(await readJsonBody(c.req))),
     'GET /api/tasks': c => {
       if (!c.boundAgent) c.requireLocalOwner(c.req,'Local owner required');
       return runtime.tasks.readWithEvidence(Object.fromEntries(c.sp),c.boundAgent ? c.authCtx : {localOwner:true});

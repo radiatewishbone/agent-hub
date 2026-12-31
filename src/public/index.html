@@ -2201,6 +2201,17 @@
       <label><input type="checkbox" id="tkBlocked"> Needs attention</label>
       <button id="tkRefresh" type="button" class="btn-secondary btn-sm">Refresh</button>
     </div>
+    <details id="tkBuilders">
+      <summary>Hub-wide writer limit</summary>
+      <div>Counts managed tasks dispatched with write access across all workspaces. Chat, read-only probes and separate jobs are unaffected.</div>
+      <div>Held writers keep slots across restarts until you inspect and resolve them. Existing work continues. Retry refused starts manually.</div>
+      <form id="tkBuilderForm">
+        <label>Limit (1–64, 0 for off)<input id="tkLimit" type="number" min="0" max="64" required disabled></label>
+        <button id="tkApply" type="submit" class="btn-primary btn-sm" disabled>Apply limit</button>
+        <button id="tkReload" type="button" class="btn-secondary btn-sm">Reload limit</button>
+        <span id="tkCapacity" role="status"></span>
+      </form>
+    </details>
     <div id="tkNotice" role="status"></div>
     <div id="tkBoard"><nav aria-label="Room tasks" id="tkList"></nav><section id="tkDetail" aria-label="Task detail"></section></div>
   </dialog>

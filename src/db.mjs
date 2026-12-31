@@ -1054,6 +1054,7 @@ export class HubDB {
     // Store only the credential row reference, never its secret. Pre-lineage
     // grants cannot prove which credential delegated them: keep for inspection.
     this.addColumnIfMissing('task_events','specification','TEXT');
+    this.addColumnIfMissing('task_attempts','builder','INTEGER');
     if (!this.hasColumn('task_leases','credential')) this.db.exec('UPDATE task_leases SET held=1');
     for (const table of ['task_leases','task_attempts']) this.addColumnIfMissing(table,'credential','INTEGER');
     this.db.exec(`CREATE TRIGGER IF NOT EXISTS task_token_hold AFTER UPDATE OF revoked_at ON participant_tokens
