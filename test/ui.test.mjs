@@ -4539,6 +4539,30 @@ test('v3.8.0 API helpers (all 9 endpoints) and index.html markup', async () => {
 // v3.9.0: Multi-Repo Diff Switcher, Project Scripts, /handoff, Visual Replies & Prompt Links
 // ============================================================================
 
+test('diff write controls wait for the checked file list and unlock after the refresh', () => {
+  const files = [{ path: 'a', unstaged: true }, { path: 'b', staged: true }];
+  for (const loading of [true, false]) {
+    const draw = scope => renderDiffDrawer({ status: { isGit: true, files }, scope, loading, branches: ['main'] });
+    const both = draw('unstaged') + draw('staged');
+    for (const key of ['stage', 'unstage', 'discard', 'stage-all', 'unstage-all', 'branch-select', 'push', 'pull']) {
+      const tags = both.match(new RegExp('<[^>]+data-diff-' + key + '="[^"]+"[^>]*>', 'g'));
+      assert.ok(tags?.length, key);
+      for (const tag of tags) assert.equal(tag.includes(' disabled'), loading, key);
+    }
+    assert.equal(both.match(/<button type="submit"[^>]*>/)[0].includes(' disabled'), loading);
+  }
+});
+
+test('Git inspector refusals replace stale results and keep the owner in the repository picker', () => {
+  const repos = [{ id: 'main', name: 'main' }, { id: 'api', name: 'api' }];
+  for (const isGit of [false, true]) {
+    const html = renderDiffDrawer({ status: { ok: false, isGit, error: 'Check <settings>' }, repos, diffData: { diff: 'stale' } });
+    assert.match(html, /id="diffRepoSelect"/);
+    assert.match(html, /role="alert">Check &lt;settings&gt;/);
+    assert.doesNotMatch(html, /Not a Git repository|stale|data-diff-commit/);
+  }
+});
+
 test('v3.9.0 renderRepoSwitcherHtml omits single repo and renders multi-repo select with dirty badges, XSS escaping & strict CSP', () => {
   assert.equal(renderRepoSwitcherHtml([]), '');
   assert.equal(

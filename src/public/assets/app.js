@@ -4568,7 +4568,7 @@ async function handleProjectScriptClick(e) {
 
 function renderWorkspaceGitBar() {
   const st = state.gitStatus;
-  const isGit = Boolean(st?.isGit) || state.workspaceRepos.length > 1;
+  const isGit = Boolean(st?.isGit || st?.error) || state.workspaceRepos.length > 1;
   const isSimple = state.uiMode === 'simple';
   const dirty = Number(st?.totals?.files ?? (st?.files || []).length ?? 0);
   const bar = $('workspaceGitBar');
@@ -4576,9 +4576,11 @@ function renderWorkspaceGitBar() {
     if (!isGit || isSimple) { bar.classList.add('hidden'); patchHtml(bar, ''); }
     else {
       const branch = st?.branch || (state.workspaceRepos.length > 1 ? plural(state.workspaceRepos.length, 'repo') : 'HEAD');
-      const dirtyHtml = dirty > 0
-        ? `<span class="ws-git-dirty" title="${plural(dirty, 'changed file')}"><span class="ws-git-dot" aria-hidden="true"></span>${dirty}</span>`
-        : `<span class="ws-git-clean mono-meta">${t('clean')}</span>`;
+      const dirtyHtml = st?.ok === false
+        ? `<span class="mono-meta">${t('Unavailable')}</span>`
+        : dirty > 0
+          ? `<span class="ws-git-dirty" title="${plural(dirty, 'changed file')}"><span class="ws-git-dot" aria-hidden="true"></span>${dirty}</span>`
+          : `<span class="ws-git-clean mono-meta">${t('clean')}</span>`;
       patchHtml(bar, `<button type="button" class="ws-git-pill" data-open-diff-drawer="1" title="${t('Open Git Diff & PR drawer (Ctrl+Shift+D)')}">${iconSvg('gitBranch')}<span class="ws-git-branch">${escHtml(branch)}</span>${dirtyHtml}</button>`);
       bar.classList.remove('hidden');
     }
@@ -4663,7 +4665,8 @@ function renderDiffDrawerUI() {
     container.dataset.diffFolder = folder;
     keepTyping(container, () => { container.innerHTML = html; });
   }
-  if ($('diffSub') && state.gitStatus?.isGit) {
+  if (state.gitStatus?.ok === false) setText('diffSub', t('Unavailable'));
+  else if ($('diffSub') && state.gitStatus?.isGit) {
     if (state.diffScope === 'pull') setText('diffSub', `${state.diffPull.ref} · ${state.diffPull.route}`);
     else if (state.diffScope === 'github') {
       const iCount = Array.isArray(state.githubIssues?.issues) ? state.githubIssues.issues.length : 0;
@@ -4677,14 +4680,15 @@ function renderDiffDrawerUI() {
 }
 
 let diffRevision = 0;
-async function refreshDiffDrawer({ loadAux = false } = {}) {
+async function refreshDiffDrawer({ loadAux = false, actionError = '' } = {}) {
   if (state.diffScope === 'pull' && state.diffPull.where.workspace !== state.workspaceId) state.diffScope = 'unstaged';
   const revision = ++diffRevision;
   const scope = state.diffScope, github = scope === 'github', workspace = state.workspaceId, channel = composerChannel();
   const current = () => revision === diffRevision && scope === state.diffScope && workspace === state.workspaceId && channel === composerChannel();
   state.diffLoading = true;
   state.githubLoading = github;
-  state.diffError = state.githubError = '';
+  state.diffError = actionError;
+  state.githubError = '';
   renderDiffDrawerUI();
   try {
     if (!isTeammateSession() && (loadAux || !state.workspaceRepos.length)) await loadWorkspaceRepos();
@@ -4733,7 +4737,7 @@ async function refreshDiffDrawer({ loadAux = false } = {}) {
     }
     await Promise.all(jobs);
   } catch (err) {
-    if (current()) state.diffError = err.message || t('Could not load git diff');
+    if (current()) state.diffError = [actionError, err.message || t('Could not load git diff')].filter(Boolean).join(' ');
   } finally {
     if (revision === diffRevision) { state.diffLoading = state.githubLoading = false; renderDiffDrawerUI(); }
   }
@@ -4788,13 +4792,17 @@ async function withDiffBusy(tag, fn) {
 
 function bindDiffContainerEvents(container) {
   if (!container) return;
-  const gitAction = (endpoint, extra, { busy = '', okMsg = '', aux = false } = {}) => {
-    const run = () => withToast(async () => {
-      await postJson(`/api/git/${endpoint}`, gitScopeBody(extra));
-      await refreshDiffDrawer(aux ? { loadAux: true } : undefined);
+  const gitAction = (endpoint, extra, { okMsg = '', aux = false } = {}) => withDiffBusy(endpoint, async () => {
+    const scope = activeGitQueryParams().toString();
+    const result = await withToast(async () => {
+      const res = await postJson(`/api/git/${endpoint}`, gitScopeBody(extra));
+      if (!res?.ok) throw new Error(res?.error || t('Action failed'));
     }, { okMsg });
-    return busy ? withDiffBusy(busy, run) : run();
-  };
+    if (scope !== activeGitQueryParams().toString()) return;
+    if (result.ok && endpoint === 'commit') state.diffCommitMsg = '';
+    // A failed commit can leave changes staged. Show the actual index alongside the refusal.
+    await refreshDiffDrawer({ loadAux: aux, actionError: result.error?.message });
+  });
   on(container, 'input', (e) => {
     const prForm = e.target.closest('[data-diff-pr-form]');
     if (prForm) {
@@ -4816,24 +4824,20 @@ function bindDiffContainerEvents(container) {
       await refreshDiffDrawer({ loadAux: true });
     }],
     ['[data-diff-branch-select]', async (sel) => {
-      await withToast(() => postJson('/api/git/checkout', gitScopeBody({ branch: sel.value })), { okMsg: t('Switched branch to {branch}', { branch: sel.value }) });
-      await refreshDiffDrawer({ loadAux: true });
+      await gitAction('checkout', { branch: sel.value }, { okMsg: t('Switched branch to {branch}', { branch: sel.value }), aux: true });
     }],
-    ['[data-diff-checkpoint-select]', (sel) => { state.diffSelectedCheckpoint = sel.value; state.diffTurnEnd = ''; return refreshDiffDrawer(); }],
+    ['[data-diff-checkpoint-select]', (sel) => { state.gitDiff = null; state.diffSelectedCheckpoint = sel.value; state.diffTurnEnd = ''; return refreshDiffDrawer(); }],
     ['[data-gh-agent-select]', (sel) => { state.githubSelectedAgent = sel.value; renderDiffDrawerUI(); }],
     ['[data-gh-compare-agent-select]', (sel) => { state.githubCompareAgent = sel.value; renderDiffDrawerUI(); }],
   ]);
   delegate(container, 'submit', [
     ['[data-diff-commit-form]', async (form, e) => {
       e.preventDefault();
+      if (state.diffBusy || state.diffLoading) return;
       const message = form.querySelector('input[name="message"]')?.value?.trim() || '';
       if (!message) return showToast(t('Enter a commit message first.'), 'info');
       const hasStaged = (state.gitStatus?.files || []).some((f) => f.staged);
-      await withDiffBusy('commit', () => withToast(async () => {
-        await postJson('/api/git/commit', gitScopeBody({ message, stageAll: !hasStaged }));
-        state.diffCommitMsg = '';
-        await refreshDiffDrawer({ loadAux: true });
-      }, { okMsg: t('Committed changes') }));
+      await gitAction('commit', { message, stageAll: !hasStaged }, { okMsg: t('Committed changes'), aux: true });
     }],
     ['[data-diff-pr-form]', async (form, e) => {
       e.preventDefault();
@@ -4860,9 +4864,20 @@ function bindDiffContainerEvents(container) {
   on(container, 'click', async (e) => {
     if ((container !== $('splitPaneBody') || state.splitMode === 'diff') && (await handleProjectScriptClick(e))) return;
     const routes = [
-      ['[data-diff-scope]', (b) => { state.diffScope = b.dataset.diffScope; state.diffSelectedFile = state.diffTurnEnd = ''; return refreshDiffDrawer({ loadAux: state.diffScope === 'checkpoint' }); }],
+      ['[data-diff-scope]', (b) => {
+        if (state.diffScope !== b.dataset.diffScope) state.gitDiff = null;
+        state.diffScope = b.dataset.diffScope;
+        state.diffSelectedFile = state.diffTurnEnd = '';
+        return refreshDiffDrawer({ loadAux: state.diffScope === 'checkpoint' });
+      }],
       ['[data-diff-view]', (b) => { state.diffViewMode = b.dataset.diffView; renderDiffDrawerUI(); }],
-      ['[data-diff-select-file]', (b) => { state.diffSelectedFile = b.dataset.diffSelectFile; return refreshDiffDrawer(); }],
+      ['[data-diff-select-file]', (b) => {
+        const file = b.dataset.diffSelectFile;
+        // A file-specific read must not expose the previous patch under the new name while Git checks it.
+        if (file !== state.diffSelectedFile && ['unstaged', 'staged', 'all'].includes(state.diffScope)) state.gitDiff = null;
+        state.diffSelectedFile = file;
+        return refreshDiffDrawer();
+      }],
       ['[data-diff-refresh]', () => refreshDiffDrawer({ loadAux: true })],
       ['[data-open-file]', (b, e) => openFile(b.dataset.openFile, e, { repo: state.diffSelectedRepo })],
       ['[data-diff-stage]', (b) => gitAction('stage', { files: [b.dataset.diffStage] })],
@@ -4874,8 +4889,8 @@ function bindDiffContainerEvents(container) {
         if (!window.confirm(t('Discard local changes to {file}? This cannot be undone.', { file: fp }))) return;
         return gitAction('discard', { files: [fp], includeUntracked: b.dataset.untracked === '1' }, { okMsg: t('Discarded {file}', { file: fp }) });
       }],
-      ['[data-diff-push]', () => gitAction('push', { setUpstream: true }, { busy: 'push', okMsg: t('Pushed branch to remote'), aux: true })],
-      ['[data-diff-pull]', () => gitAction('pull', {}, { busy: 'pull', okMsg: t('Pulled latest changes'), aux: true })],
+      ['[data-diff-push]', () => gitAction('push', { setUpstream: true }, { okMsg: t('Pushed branch to remote'), aux: true })],
+      ['[data-diff-pull]', () => gitAction('pull', {}, { okMsg: t('Pulled latest changes'), aux: true })],
       ['[data-pr-commits]', async () => {
         const key = prDraftKey(), draft = state.diffPrDrafts.get(key);
         if (!draft || state.diffBusy || state.diffLoading) return;

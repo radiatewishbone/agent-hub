@@ -887,7 +887,7 @@ async function reviewAndCommit({ page, db, url }) {
   await page.setViewportSize({ width: 1440, height: 860 });
   await page.goto(url);
   await page.locator('#connIndicator.conn-live').waitFor();
-  await page.keyboard.press('Control+Shift+D');
+  await page.keyboard.press('ControlOrMeta+Shift+D');
   const drawer = page.locator('#diffBody');
   const tab = (name) => drawer.getByRole('button', { name, exact: true });
   await drawer.locator('.diff-drawer-code', { hasText: '// cart.js' }).waitFor();
@@ -910,6 +910,19 @@ async function reviewAndCommit({ page, db, url }) {
   await drawer.getByText('Nothing is staged.').waitFor();
   assert.equal(git('log', '-1', '--format=%s').trim(), 'Raise the total');
   assert.equal(git('status', '--porcelain').trim(), 'M cart.js');
+
+  // A refused commit can still have staged files. Keep the draft and show the updated index.
+  await page.route('**/api/git/commit', route => {
+    git('add', 'cart.js');
+    return route.fulfill({ json: { ok: false, error: 'Commit refused' } });
+  }, { times: 1 });
+  const draft = drawer.getByLabel('Git commit message');
+  await draft.fill('Keep the draft');
+  await tab('Commit all').click();
+  await drawer.getByRole('alert').filter({ hasText: 'Commit refused' }).waitFor();
+  await tab('Commit (1)').waitFor();
+  assert.equal(await draft.inputValue(), 'Keep the draft');
+  assert.equal(git('log', '-1', '--format=%s').trim(), 'Raise the total');
 }
 
 /** An agent can commit while its diff is on screen. Both places with a Merge button then show the new diff instead of merging. */
@@ -934,7 +947,7 @@ async function mergeWhatWasShown({ page, post, db, url }) {
   await page.setViewportSize({ width: 1280, height: 850 });
   await page.goto(url);
   await page.locator('#connIndicator.conn-live').waitFor();
-  await page.keyboard.press('Control+3');
+  await page.keyboard.press('ControlOrMeta+3');
   await page.locator('#claimViewWorktreesBtn').click();
   const card = page.locator('[data-wt-id="codex-refund"]');
   await card.getByRole('button', { name: 'View Diff' }).click();
@@ -1014,7 +1027,16 @@ async function turnDiff({ page, db, url }) {
   await drawer.locator('[data-diff-scope="unstaged"]').click();
   await lists('cart.js', 'price.js', 'tax.js', 'new.js');
 
+  // A new selection must not offer comment lines from an earlier diff while Git is still checking the file.
+  const pending = Promise.withResolvers();
+  await page.route(u => u.pathname === '/api/git/diff' && u.searchParams.get('file') === 'price.js',
+    route => pending.resolve(route), { times: 1 });
   await drawer.locator('[data-diff-select-file="price.js"]').click();
+  const request = await pending.promise;
+  try {
+    assert.equal(await code.locator('.is-commentable').count(), 0);
+    assert.ok(await drawer.locator('[data-diff-stage="cart.js"]').isDisabled());
+  } finally { await request.continue(); }
   await code.getByText('+line 61 turn 2').click();
   const box = drawer.getByLabel('Comment on price.js line 61');
   await box.fill('should use the price');
