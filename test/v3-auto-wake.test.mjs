@@ -2203,6 +2203,10 @@ for (const change of ['edit', 'delete', 'parent', 'unchanged']) {
     await until(() => events().some(e => ['done', 'cancelled', 'blocked', 'failed'].includes(e.data.phase)), 'wake outcome');
     assert.ok(events().some(e => e.data.phase === 'grace'));
     if (change === 'unchanged') {
+      // The wake finishes at enqueue. The runner sends the turn asynchronously.
+      assert.equal(events().at(-1).data.phase, 'done');
+      await until(() => ctx.createdSessions[0]?.turns.length, 'unchanged request dispatched');
+      assert.equal(ctx.createdSessions.length, 1);
       assert.equal(ctx.createdSessions[0].turns.length, 1);
       assert.match(JSON.stringify(ctx.createdSessions[0].turns[0]), /check the version/);
     } else {
