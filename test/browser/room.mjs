@@ -1,7 +1,8 @@
 // Browser-only tests run separately so npm test and the shipped app stay dependency-free.
 import assert from 'node:assert/strict';
 import { randomBytes } from 'node:crypto';
-import { execFileSync } from 'node:child_process';
+import { syncBuiltinESMExports } from 'node:module';
+import cp, { execFileSync } from 'node:child_process';
 import { EventEmitter } from 'node:events';
 import { mkdirSync, mkdtempSync, readFileSync, writeFileSync } from 'node:fs';
 import { rm } from 'node:fs/promises';
@@ -55,7 +56,7 @@ async function withRoom(t, engine, check, mode = 'simple', opts = {}) {
     if (!firstRun) window.__ahubChangeRoom = () => {};
     localStorage.setItem('ahub_workspace_mode_v1', mode);
   }, { mode, firstRun: Boolean(opts.firstRun) });
-  await check({ page, post, db: hub.db, url, root, broadcast: hub.runtime.broadcastEvent });
+  await check({ page, post, db: hub.db, runner: hub.runtime.runner, url, root, broadcast: hub.runtime.broadcastEvent });
   assert.deepEqual(errors, []);
 }
 
@@ -2214,7 +2215,136 @@ async function signedOut({ page, url, root, db }) {
 }
 
 // ROOM_BROWSER=chromium or webkit runs one of them, so that GitHub can run both at the same time.
+async function jobRecovery({ page, url, runner }) {
+  const { store } = runner;
+  const other = store.createJob({ name: 'Other job', command: 'inert-fixture' });
+  const { id } = store.createJob({ name: 'Lost watcher', command: 'inert-fixture', restart_policy: 'never' });
+  store.updateJob(id, { status: 'running', last_exit_code: 7,
+    logs_json: JSON.stringify([{ at: new Date().toISOString(), stream: 'stderr', text: 'prior failure' }]) });
+  store.migrate();
+  await page.goto(url);
+  await page.locator('#connIndicator.conn-live').waitFor();
+  await page.locator('.view-tab[data-view="board"]:visible').last().click();
+  const row = page.locator(`article[data-job-id="${id}"]`);
+  const confirm = row.locator('[data-job-action=confirm-exit]');
+  await confirm.waitFor();
+  assert.match(await row.textContent(), /exit unconfirmed/);
+  assert.doesNotMatch(await row.textContent(), /exit 7|Delete|Restart|Start/);
+  assert.ok(await row.evaluate(el => el.scrollWidth <= el.clientWidth));
+  page.once('dialog', d => d.dismiss());
+  await confirm.click();
+  assert.equal(store.getJob(id).status, 'unconfirmed');
+  page.once('dialog', d => d.accept());
+  await confirm.press('Enter');
+  await row.locator('[data-job-action=start]').waitFor();
+  assert.equal(store.getJob(id).status, 'stopped');
+  assert.equal(await row.locator('[data-job-logs]:focus').count(), 1);
+
+  const child = Object.assign(new EventEmitter(), { stdout: new EventEmitter(), stderr: new EventEmitter() });
+  const spawn = cp.spawn;
+  try {
+    cp.spawn = () => child;
+    syncBuiltinESMExports();
+    runner.jobs.startJob(id);
+  } finally {
+    cp.spawn = spawn;
+    syncBuiltinESMExports();
+  }
+  await row.locator('[data-job-action=stop]').waitFor();
+  const toggle = row.locator('[data-job-logs]');
+  const box = row.locator('.job-logs-box');
+  const path = `/api/runner/jobs/${id}`;
+  const { attempt } = runner.jobs.getJobLogs(id, true);
+  const remote = await page.request.get(url + path + `/watch?attempt=${attempt}&version=0&wait=10`, {
+    headers: { 'X-Forwarded-For': '192.0.2.1' },
+  });
+  assert.equal(remote.status(), 403);
+  child.stdout.emit('data', 'first line\n'.repeat(40));
+  await toggle.press('Enter');
+  await row.getByText('Watching output', { exact: false }).waitFor();
+  await box.focus();
+  await box.evaluate(el => { el.scrollTop = 30; });
+  child.stdout.emit('data', 'mid-run');
+  await box.getByText(/mid-run/).waitFor();
+  assert.ok(await box.evaluate(el => el.scrollTop === 30 && el === document.activeElement));
+  // Losing the jobs list refresh must not hide the final state of the watched attempt.
+  await page.route('**/api/runner/jobs', route => route.fulfill({ status: 503, json: {} }));
+  child.stderr.emit('data', 'last error');
+  child.emit('close', 7);
+  await box.getByText(/last error/).waitFor();
+  await row.getByText(/Snapshot/).waitFor();
+  assert.match(await row.textContent(), /exit 7/);
+  assert.equal(await row.locator('[data-job-action=stop]').count(), 0);
+  assert.match(await box.innerText(), /Earlier attempts[\s\S]*prior failure[\s\S]*Current attempt[\s\S]*first line/);
+  await page.unroute('**/api/runner/jobs');
+  assert.ok(await box.evaluate(el => el.scrollTop === 30 && el === document.activeElement));
+  await toggle.press('Enter');
+  await box.waitFor({ state: 'detached' });
+
+  // A delayed read cannot reopen hidden logs or overwrite a different selection.
+  for (const next of [toggle, page.locator(`[data-job-logs="${other.id}"]`)]) {
+    const held = Promise.withResolvers();
+    await page.route('**' + path + '/logs', async route => {
+      await held.promise;
+      await route.fulfill({ json: { attempt, logs: [{ text: 'obsolete' }] } }).catch(() => {});
+    });
+    try {
+      const requested = page.waitForRequest(r => r.url().endsWith(path + '/logs'));
+      await toggle.press('Enter');
+      await requested;
+      await next.press('Enter');
+    } finally {
+      held.resolve();
+      await page.unrouteAll({ behavior: 'wait' });
+    }
+    await settleLayout(page);
+    assert.equal(await box.count(), 0);
+  }
+  await page.locator(`article[data-job-id="${other.id}"] .job-logs-box`).waitFor();
+}
+
+async function heavyJob({ page, url, runner }) {
+  const current = runner.jobs.createJob({
+    name: 'Compile', heavy: true, restart_policy: 'never',
+    command: process.execPath, args: ['-e', 'setTimeout(() => {}, 30000)'],
+  }, { start: true });
+  assert.ok(current.pid > 0);
+  await page.goto(url);
+  await page.locator('#connIndicator.conn-live').waitFor();
+  await page.locator('.view-tab[data-view="board"]:visible').last().click();
+  await page.locator('[data-board-toggle-job-form="1"]').press('Enter');
+  const form = page.locator('#boardJobForm');
+  const heavy = form.getByRole('checkbox', { name: 'Heavy job', exact: true });
+  assert.equal(await heavy.count(), 1);
+  assert.equal(await heavy.isChecked(), false);
+  await form.locator('[name=name]').fill('Package');
+  await form.locator('[name=command]').fill(process.execPath);
+  await form.locator('[name=args]').fill('-v');
+  await form.locator('[name=restart_policy]').selectOption('never');
+  await form.locator('[name=auto_start]').check();
+  await heavy.press('Space');
+  assert.ok(await heavy.isChecked());
+  assert.ok(await form.evaluate(el => el.scrollWidth <= el.clientWidth + 1));
+  await form.getByRole('button', { name: 'Create Job' }).press('Enter');
+  const row = page.locator('article[data-job-id]').filter({ hasText: 'Package' });
+  await row.getByText(/held the slot/).waitFor();
+  const job = runner.jobs.listJobs().find(j => j.name === 'Package');
+  assert.deepEqual([job.heavy, job.status, job.auto_start, job.pid], [true, 'blocked', true, null]);
+  assert.ok(await row.evaluate(el => el.scrollWidth <= el.clientWidth + 1));
+  await page.locator(`article[data-job-id="${current.id}"] [data-job-action=stop]`).press('Enter');
+  await page.locator(`article[data-job-id="${current.id}"] [data-job-action=start]`).waitFor();
+  await row.locator('[data-job-action=start]').press('Enter');
+  await row.getByText(/exit 0/).waitFor();
+  assert.equal(await row.getByText(/held the slot/).count(), 0);
+}
+
 for (const engine of [chromium, webkit].filter((e) => !process.env.ROOM_BROWSER || e.name() === process.env.ROOM_BROWSER)) {
+  test(`${engine.name()} • keep a heavy job for manual start after the other job exits`,
+    t => withRoom(t, engine, heavyJob, 'full', { runnersEnabled: true }));
+
+  test(`${engine.name()} • confirm a recovered job exit on a narrow screen and watch output`,
+    t => withRoom(t, engine, jobRecovery, 'full', { runnersEnabled: true }));
+
   test(`${engine.name()} • tell a new user which app is ready and which needs a sign-in, once`, { timeout: 35_000 },
     t => withRoom(t, engine, signedOut, 'simple', { runnersEnabled: true, firstRun: true, hub: signedOutCli }));
 

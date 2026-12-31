@@ -3,6 +3,11 @@ import { spawn } from 'node:child_process';
 import fs from 'node:fs';
 import path from 'node:path';
 
+/** False when nothing is left of a process we started: on Linux and macOS of its whole group, on Windows of the process itself. */
+export function stillRuns(pid) {
+  try { process.kill(process.platform === 'win32' ? pid : -pid, 0); return true; } catch (err) { return err.code === 'EPERM'; }
+}
+
 /** Kill a child and its process tree (`taskkill /T /F` on Windows; process-group SIGTERM→SIGKILL on Unix). */
 export function killTree(child, { graceMs = 1500 } = {}) {
   if (!child || child.exitCode !== null || child.signalCode !== null) return;
