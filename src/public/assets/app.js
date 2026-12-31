@@ -2242,7 +2242,9 @@ function applyVersionBadge(version) {
   state.serverVersion = clean;
   const label = `v${clean}`;
   setText('versionBadge', label);
-  $('versionBadge')?.setAttribute('title', t('About Utazora {version}', { version: label }));
+  const about = t('About Utazora {version}', { version: label });
+  $('versionBadge')?.setAttribute('title', about);
+  $('versionBadge')?.setAttribute('aria-label', about);
   setText('settingsAboutVersion', label);
   if (isNewVersion(window.localStorage, clean) && !isTeammateSession()) showUpdateRow(t('Updated to {version}. See what’s new', { version: clean }));
 }
@@ -3996,16 +3998,21 @@ async function loadNeedsYou({ refresh = false } = {}) {
   } catch { /* keep previous snapshot */ }
 }
 
+function refreshNeedsYouDrawer() {
+  if (!state.needsYouBusy.has('worktree-refresh')) {
+    return withNeedsYouBusy('worktree-refresh', () => loadNeedsYou({ refresh: true }));
+  }
+}
+
 function openNeedsYouDrawer() {
   const dlg = $('needsYouDrawer');
   if (!dlg) return;
   const first = !dlg.open;
   if (first) dlg.showModal();
   renderNeedsYouPill();
-  renderNeedsYouDrawerUI();
+  refreshNeedsYouDrawer();
   const row = first && $('needsYouBody').querySelector('article');
   if (row) { row.tabIndex = -1; row.focus({ preventScroll: true }); }
-  loadNeedsYou({ refresh: true }).catch(() => {});
 }
 
 async function openInboxMessage({ seq, channel, workspace }) {
@@ -4122,7 +4129,7 @@ function bindNeedsYouAndRelayEvents() {
     for (const seq of loadSeenMentions(window.localStorage)) seenMentions.add(seq);
     clearSeenMentions();
   });
-  onClick('refreshNeedsYouBtn', () => loadNeedsYou({ refresh: true }));
+  onClick('refreshNeedsYouBtn', refreshNeedsYouDrawer);
   onClick('relayModeBtn', toggleActiveChannelRelayMode);
   const handleRelayInput = (e) => {
     const ta = e.target.closest?.('[data-relay-edit-input]');
@@ -4568,7 +4575,7 @@ async function handleProjectScriptClick(e) {
 
 function renderWorkspaceGitBar() {
   const st = state.gitStatus;
-  const isGit = Boolean(st?.isGit) || state.workspaceRepos.length > 1;
+  const isGit = Boolean(st?.isGit || st?.error) || state.workspaceRepos.length > 1;
   const isSimple = state.uiMode === 'simple';
   const dirty = Number(st?.totals?.files ?? (st?.files || []).length ?? 0);
   const bar = $('workspaceGitBar');
@@ -4576,9 +4583,11 @@ function renderWorkspaceGitBar() {
     if (!isGit || isSimple) { bar.classList.add('hidden'); patchHtml(bar, ''); }
     else {
       const branch = st?.branch || (state.workspaceRepos.length > 1 ? plural(state.workspaceRepos.length, 'repo') : 'HEAD');
-      const dirtyHtml = dirty > 0
-        ? `<span class="ws-git-dirty" title="${plural(dirty, 'changed file')}"><span class="ws-git-dot" aria-hidden="true"></span>${dirty}</span>`
-        : `<span class="ws-git-clean mono-meta">${t('clean')}</span>`;
+      const dirtyHtml = st?.ok === false
+        ? `<span class="mono-meta">${t('Unavailable')}</span>`
+        : dirty > 0
+          ? `<span class="ws-git-dirty" title="${plural(dirty, 'changed file')}"><span class="ws-git-dot" aria-hidden="true"></span>${dirty}</span>`
+          : `<span class="ws-git-clean mono-meta">${t('clean')}</span>`;
       patchHtml(bar, `<button type="button" class="ws-git-pill" data-open-diff-drawer="1" title="${t('Open Git Diff & PR drawer (Ctrl+Shift+D)')}">${iconSvg('gitBranch')}<span class="ws-git-branch">${escHtml(branch)}</span>${dirtyHtml}</button>`);
       bar.classList.remove('hidden');
     }
@@ -4591,20 +4600,23 @@ function renderWorkspaceGitBar() {
   setHidden('diffCountPill', !isGit || dirty === 0);
 }
 
+let gitStatusRevision = 0, appliedGitStatus = 0;
 async function loadGitStatus() {
-  if (state.uiMode === 'simple' || isTeammateSession()) { state.gitStatus = null; renderWorkspaceGitBar(); return null; }
+  const revision = ++gitStatusRevision;
+  if (state.uiMode === 'simple' || isTeammateSession()) { appliedGitStatus = revision; state.gitStatus = null; renderWorkspaceGitBar(); return null; }
   const scope = activeGitQueryParams().toString();
   try {
     const ch = composerChannel();
     const res = await getGitStatus({ channel: ch && ch !== 'all' ? ch : undefined, workspace: state.workspaceId || undefined, repo: activeGitRepo() || undefined });
-    if (scope !== activeGitQueryParams().toString()) return null;
+    if (revision < appliedGitStatus || scope !== activeGitQueryParams().toString()) return null;
     state.gitStatus = res;
     const wt = res?.channel_worktree || res?.worktree || null;
     if (ch) { if (wt) state.channelWorktrees[ch] = wt; else delete state.channelWorktrees[ch]; }
   } catch {
-    if (scope !== activeGitQueryParams().toString()) return null;
+    if (revision < appliedGitStatus || scope !== activeGitQueryParams().toString()) return null;
     state.gitStatus = { isGit: false };
   }
+  appliedGitStatus = revision;
   renderWorkspaceGitBar();
   resetHtmlCache('kitchenBar');
   renderKitchenBarUI();
@@ -4661,9 +4673,16 @@ function renderDiffDrawerUI() {
     const folder = JSON.stringify([state.workspaceId, composerChannel(), activeGitRepo()]);
     if (container.dataset.diffFolder !== folder) container.querySelector('[data-diff-popover]')?.remove();
     container.dataset.diffFolder = folder;
+    const hadFocus = container.contains(document.activeElement);
     keepTyping(container, () => { container.innerHTML = html; });
+    // Staging can disable the action or remove its entire row.
+    if (hadFocus && document.activeElement === document.body) {
+      (container.querySelector('[data-diff-select-file][aria-pressed="true"]') ||
+        container.querySelector('[data-diff-scope][aria-pressed="true"]') || container.querySelector('[data-diff-refresh]'))?.focus();
+    }
   }
-  if ($('diffSub') && state.gitStatus?.isGit) {
+  if (state.gitStatus?.ok === false) setText('diffSub', t('Unavailable'));
+  else if ($('diffSub') && state.gitStatus?.isGit) {
     if (state.diffScope === 'pull') setText('diffSub', `${state.diffPull.ref} · ${state.diffPull.route}`);
     else if (state.diffScope === 'github') {
       const iCount = Array.isArray(state.githubIssues?.issues) ? state.githubIssues.issues.length : 0;
@@ -4677,14 +4696,15 @@ function renderDiffDrawerUI() {
 }
 
 let diffRevision = 0;
-async function refreshDiffDrawer({ loadAux = false } = {}) {
+async function refreshDiffDrawer({ loadAux = false, actionError = '' } = {}) {
   if (state.diffScope === 'pull' && state.diffPull.where.workspace !== state.workspaceId) state.diffScope = 'unstaged';
   const revision = ++diffRevision;
   const scope = state.diffScope, github = scope === 'github', workspace = state.workspaceId, channel = composerChannel();
   const current = () => revision === diffRevision && scope === state.diffScope && workspace === state.workspaceId && channel === composerChannel();
   state.diffLoading = true;
   state.githubLoading = github;
-  state.diffError = state.githubError = '';
+  state.diffError = actionError;
+  state.githubError = '';
   renderDiffDrawerUI();
   try {
     if (!isTeammateSession() && (loadAux || !state.workspaceRepos.length)) await loadWorkspaceRepos();
@@ -4731,9 +4751,11 @@ async function refreshDiffDrawer({ loadAux = false } = {}) {
         }));
       }
     }
-    await Promise.all(jobs);
+    // A failed diff must not re-enable Commit before the index has refreshed.
+    const failed = (await Promise.allSettled(jobs)).find(job => job.status === 'rejected');
+    if (failed) throw failed.reason;
   } catch (err) {
-    if (current()) state.diffError = err.message || t('Could not load git diff');
+    if (current()) state.diffError = [actionError, err.message || t('Could not load git diff')].filter(Boolean).join(' ');
   } finally {
     if (revision === diffRevision) { state.diffLoading = state.githubLoading = false; renderDiffDrawerUI(); }
   }
@@ -4762,12 +4784,13 @@ async function openDiffDrawer({ scope = null, file = '', fromRef = '', toRef = '
   applyRightPanelWidth({ expand: true });
   renderWorkspaceGitBar();
   if (window.innerWidth <= 1120) openRightDrawer();
-  focusPanel($('closeDiffBtn'));
+  $('closeDiffBtn').focus({ preventScroll: true });
   await refreshDiffDrawer({ loadAux: true });
 }
 
 function closeDiffDrawer() {
   state.diffOpen = false;
+  if ($('rightPanel').classList.contains('open')) closeMobileDrawers();
   setHidden('diffMode', true);
   if (!state.threadData && !state.inspectedAgentId) setHidden('rosterMode', false);
   applyRightPanelWidth();
@@ -4788,13 +4811,17 @@ async function withDiffBusy(tag, fn) {
 
 function bindDiffContainerEvents(container) {
   if (!container) return;
-  const gitAction = (endpoint, extra, { busy = '', okMsg = '', aux = false } = {}) => {
-    const run = () => withToast(async () => {
-      await postJson(`/api/git/${endpoint}`, gitScopeBody(extra));
-      await refreshDiffDrawer(aux ? { loadAux: true } : undefined);
+  const gitAction = (endpoint, extra, { okMsg = '', aux = false } = {}) => withDiffBusy(endpoint, async () => {
+    const scope = activeGitQueryParams().toString();
+    const result = await withToast(async () => {
+      const res = await postJson(`/api/git/${endpoint}`, gitScopeBody(extra));
+      if (!res?.ok) throw new Error(res?.error || t('Action failed'));
     }, { okMsg });
-    return busy ? withDiffBusy(busy, run) : run();
-  };
+    if (scope !== activeGitQueryParams().toString()) return;
+    if (result.ok && endpoint === 'commit') state.diffCommitMsg = '';
+    // A failed commit can leave changes staged. Show the actual index alongside the refusal.
+    await refreshDiffDrawer({ loadAux: aux, actionError: result.error?.message });
+  });
   on(container, 'input', (e) => {
     const prForm = e.target.closest('[data-diff-pr-form]');
     if (prForm) {
@@ -4816,24 +4843,20 @@ function bindDiffContainerEvents(container) {
       await refreshDiffDrawer({ loadAux: true });
     }],
     ['[data-diff-branch-select]', async (sel) => {
-      await withToast(() => postJson('/api/git/checkout', gitScopeBody({ branch: sel.value })), { okMsg: t('Switched branch to {branch}', { branch: sel.value }) });
-      await refreshDiffDrawer({ loadAux: true });
+      await gitAction('checkout', { branch: sel.value }, { okMsg: t('Switched branch to {branch}', { branch: sel.value }), aux: true });
     }],
-    ['[data-diff-checkpoint-select]', (sel) => { state.diffSelectedCheckpoint = sel.value; state.diffTurnEnd = ''; return refreshDiffDrawer(); }],
+    ['[data-diff-checkpoint-select]', (sel) => { state.gitDiff = null; state.diffSelectedCheckpoint = sel.value; state.diffTurnEnd = ''; return refreshDiffDrawer(); }],
     ['[data-gh-agent-select]', (sel) => { state.githubSelectedAgent = sel.value; renderDiffDrawerUI(); }],
     ['[data-gh-compare-agent-select]', (sel) => { state.githubCompareAgent = sel.value; renderDiffDrawerUI(); }],
   ]);
   delegate(container, 'submit', [
     ['[data-diff-commit-form]', async (form, e) => {
       e.preventDefault();
+      if (state.diffBusy || state.diffLoading) return;
       const message = form.querySelector('input[name="message"]')?.value?.trim() || '';
       if (!message) return showToast(t('Enter a commit message first.'), 'info');
       const hasStaged = (state.gitStatus?.files || []).some((f) => f.staged);
-      await withDiffBusy('commit', () => withToast(async () => {
-        await postJson('/api/git/commit', gitScopeBody({ message, stageAll: !hasStaged }));
-        state.diffCommitMsg = '';
-        await refreshDiffDrawer({ loadAux: true });
-      }, { okMsg: t('Committed changes') }));
+      await gitAction('commit', { message, stageAll: !hasStaged }, { okMsg: t('Committed changes'), aux: true });
     }],
     ['[data-diff-pr-form]', async (form, e) => {
       e.preventDefault();
@@ -4860,9 +4883,20 @@ function bindDiffContainerEvents(container) {
   on(container, 'click', async (e) => {
     if ((container !== $('splitPaneBody') || state.splitMode === 'diff') && (await handleProjectScriptClick(e))) return;
     const routes = [
-      ['[data-diff-scope]', (b) => { state.diffScope = b.dataset.diffScope; state.diffSelectedFile = state.diffTurnEnd = ''; return refreshDiffDrawer({ loadAux: state.diffScope === 'checkpoint' }); }],
+      ['[data-diff-scope]', (b) => {
+        if (state.diffScope !== b.dataset.diffScope) state.gitDiff = null;
+        state.diffScope = b.dataset.diffScope;
+        state.diffSelectedFile = state.diffTurnEnd = '';
+        return refreshDiffDrawer({ loadAux: state.diffScope === 'checkpoint' });
+      }],
       ['[data-diff-view]', (b) => { state.diffViewMode = b.dataset.diffView; renderDiffDrawerUI(); }],
-      ['[data-diff-select-file]', (b) => { state.diffSelectedFile = b.dataset.diffSelectFile; return refreshDiffDrawer(); }],
+      ['[data-diff-select-file]', (b) => {
+        const file = b.dataset.diffSelectFile;
+        // A file-specific read must not expose the previous patch under the new name while Git checks it.
+        if (file !== state.diffSelectedFile && ['unstaged', 'staged', 'all'].includes(state.diffScope)) state.gitDiff = null;
+        state.diffSelectedFile = file;
+        return refreshDiffDrawer();
+      }],
       ['[data-diff-refresh]', () => refreshDiffDrawer({ loadAux: true })],
       ['[data-open-file]', (b, e) => openFile(b.dataset.openFile, e, { repo: state.diffSelectedRepo })],
       ['[data-diff-stage]', (b) => gitAction('stage', { files: [b.dataset.diffStage] })],
@@ -4874,8 +4908,8 @@ function bindDiffContainerEvents(container) {
         if (!window.confirm(t('Discard local changes to {file}? This cannot be undone.', { file: fp }))) return;
         return gitAction('discard', { files: [fp], includeUntracked: b.dataset.untracked === '1' }, { okMsg: t('Discarded {file}', { file: fp }) });
       }],
-      ['[data-diff-push]', () => gitAction('push', { setUpstream: true }, { busy: 'push', okMsg: t('Pushed branch to remote'), aux: true })],
-      ['[data-diff-pull]', () => gitAction('pull', {}, { busy: 'pull', okMsg: t('Pulled latest changes'), aux: true })],
+      ['[data-diff-push]', () => gitAction('push', { setUpstream: true }, { okMsg: t('Pushed branch to remote'), aux: true })],
+      ['[data-diff-pull]', () => gitAction('pull', {}, { okMsg: t('Pulled latest changes'), aux: true })],
       ['[data-pr-commits]', async () => {
         const key = prDraftKey(), draft = state.diffPrDrafts.get(key);
         if (!draft || state.diffBusy || state.diffLoading) return;
@@ -10968,6 +11002,7 @@ function bindEvents() {
     }
     // A search in use stays on screen.
     if (search.classList.contains('is-folded') !== wasFolded) setSearchOpen(!wasFolded && Boolean(box.value || document.activeElement === box));
+    syncOverflowMenu();
     topbarChanges.takeRecords();
   }
   topbarChanges.observe(topbar, { subtree: true, childList: true, characterData: true, attributeFilter: ['class'] });
@@ -10988,12 +11023,20 @@ function bindEvents() {
     const willOpen = menu.classList.contains('hidden');
     menu.classList.toggle('hidden', !willOpen);
     $('mobileMoreBtn')?.setAttribute('aria-expanded', String(willOpen));
+    if (willOpen) syncOverflowMenu(true);
+  });
+  function syncOverflowMenu(opening = false) {
+    const menu = $('mobileOverflowMenu');
+    if (!menu || menu.classList.contains('hidden')) return;
+    const focused = document.activeElement;
     for (const proxy of menu.querySelectorAll('[data-mobile-proxy]')) {
       const src = $(proxy.dataset.mobileProxy);
       proxy.classList.toggle('hidden', !src || src.classList.contains('hidden') || src.offsetWidth > 0 || (proxy.classList.contains('chat-only') && state.view !== 'chat'));
     }
-    if (willOpen) [...menu.querySelectorAll('button')].find((b) => b.offsetWidth && !b.disabled)?.focus();
-  });
+    if (opening || (menu.contains(focused) && !focused.offsetWidth)) {
+      [...menu.querySelectorAll('button')].find((b) => b.offsetWidth && !b.disabled)?.focus();
+    }
+  }
   on('mobileOverflowMenu', 'keydown', (e) => {
     if (e.key === 'Escape') { e.stopPropagation(); closeMobileOverflowMenu(); $('mobileMoreBtn').focus(); return; }
     if (!['ArrowUp', 'ArrowDown', 'Home', 'End'].includes(e.key)) return;
@@ -12410,10 +12453,10 @@ function bindEvents() {
         if ($('leftSidebar').classList.contains('open')) { closeMobileDrawers(); return $('mobileMenuBtn').focus(); }
         if (state.browser.open && !drawer) return closeBrowserDrawer();
         if (state.threadSeq != null) return dismissThread();
-        if (state.inspectedAgentId != null || state.diffOpen) {
-          const backToPeople = !state.diffOpen && panelOpeners.detailsFromPeople;
-          if (state.diffOpen) closeDiffDrawer(); else closeKitchenInspector();
-          if (drawer && !backToPeople) closeMobileDrawers();
+        if (state.diffOpen) return closeDiffDrawer();
+        if (state.inspectedAgentId != null) {
+          closeKitchenInspector();
+          if (drawer && !panelOpeners.detailsFromPeople) closeMobileDrawers();
           return returnFocus();
         }
         if (drawer) { closeMobileDrawers(); return returnFocus($('rosterToggleBtn')); }

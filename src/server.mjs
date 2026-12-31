@@ -5129,15 +5129,15 @@ function createOwnedHubServer(options, config, roomLock) {
           refresh: c.sp.get('refresh') === 'true', onChange: () => { if (!hubClosed) broadcastAttention(); },
         });
       } catch { unmerged_worktrees = []; }
-      unmerged_worktrees = markWorktreesInUse(unmerged_worktrees, activeClaims);
-
       // Yield once on fast cache/non-git paths so an already-destroyed response is observed before sending.
       await Promise.resolve();
       if (hubClosed || c.res.destroyed || c.res.writableEnded) return;
+      unmerged_worktrees = markWorktreesInUse(unmerged_worktrees, activeClaims);
       const computer_approvals = computerUse ? computerUse.listPendingApprovals() : [];
       const outside_answers = outside.pendingAnswers();
       // What a window on this computer says is for the owner at this computer. A question sent here on purpose follows them anywhere.
       const elsewhere = c.actor === 'human' && isDirectLoopbackRequest(c.req) ? await openSessions.waiting() : [];
+      if (hubClosed || c.res.destroyed || c.res.writableEnded) return;
       const open_sessions = [...openSessions.held(), ...elsewhere];
       // What nobody can answer here does not press.
       const said = open_sessions.filter((s) => s.kind === 'said' || s.kind === 'window').length;
@@ -5672,6 +5672,7 @@ function createOwnedHubServer(options, config, roomLock) {
           { base_branch: c.sp.get('base_branch') || '' },
           worktreeOpts(),
         );
+        if (hubClosed || c.res.destroyed || c.res.writableEnded) return;
         return { ...diff, worktree: markWorktreesInUse([diff.worktree])[0] };
       },
     )],

@@ -43,7 +43,8 @@ function createMenu() {
   document.body.append(el);
   let invoker = null;
   let closedAt = 0;
-  const close = () => { el.hidePopover(); invoker?.focus?.(); };
+  // Choosing an action or pressing Escape is distinct from dismissing via the same button.
+  const close = () => { el.hidePopover(); invoker?.focus?.(); invoker = null; };
   el.addEventListener('beforetoggle', (e) => { if (e.newState === 'closed') closedAt = performance.now(); });
   el.addEventListener('keydown', (e) => {
     const items = [...el.querySelectorAll('[role^="menuitem"]')].filter((b) => b.offsetWidth);

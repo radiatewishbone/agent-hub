@@ -283,11 +283,13 @@ export function renderDiffDrawer({
   githubIssues = null, githubPrs = null, githubLoading = false, githubError = '', githubAgents = [], githubSelectedAgent = '', githubCompareAgent = '', pull = null,
 } = {}) {
   const isGithubTab = scope === 'github';
+  const refresh = btn('ghost-icon-btn', iconSvg('refresh'), `data-diff-refresh="1" title="${escHtml(t('Refresh git status, diff & GitHub'))}" aria-label="${t('Refresh diff')}"`);
   const repoSwitcherHtml = renderRepoSwitcherHtml(repos, selectedRepo);
-  if (status && status.isGit === false && !isGithubTab) {
+  if (status && (status.isGit === false || status.ok === false) && !isGithubTab) {
     const projectScriptsHtml = projectConfig?.found ? renderProjectScriptsBar(projectConfig) : '';
     const topBar = repoSwitcherHtml || projectScriptsHtml
       ? `<div class="diff-drawer-top">${repoSwitcherHtml ? `<div class="diff-branch-row">${repoSwitcherHtml}</div>` : ''}${projectScriptsHtml}</div>` : '';
+    if (status.ok === false) return `${topBar}<div class="form-error" role="alert">${escHtml([error, status.error || t('Unavailable')].filter(Boolean).join(' '))} ${refresh}</div>`;
     return `${topBar}<div class="empty-state compact"><h3>${t('Not a Git repository')}</h3><p>${t('Choose a Git project folder in Session Settings to see changes, comment on them and commit.')}</p></div>`;
   }
 
@@ -300,9 +302,10 @@ export function renderDiffDrawer({
   const visibleFiles = q ? mergedFiles.filter((f) => String(f.path || '').toLowerCase().includes(q)) : mergedFiles;
   const activeFilePath = selectedFile && visibleFiles.some((f) => f.path === selectedFile) ? selectedFile : visibleFiles[0]?.path || '';
 
+  const busyOrLoad = busyAction || loading ? ' disabled' : '';
   const branchList = Array.isArray(branches?.local) && branches.local.length ? branches.local : Array.isArray(branches?.branches) ? branches.branches : Array.isArray(branches) ? branches : [];
   const branchSelectHtml = branchList.length
-    ? `<select class="field-select compact diff-branch-select" data-diff-branch-select="1" aria-label="${t('Switch git branch')}">${branchList.slice(0, 40).map((b) => {
+    ? `<select class="field-select compact diff-branch-select" data-diff-branch-select="1"${busyOrLoad} aria-label="${t('Switch git branch')}">${branchList.slice(0, 40).map((b) => {
         const name = typeof b === 'string' ? b : b.name || b.branch || '';
         return name ? `<option value="${escHtml(name)}"${name === branchName ? ' selected' : ''}>${escHtml(name)}</option>` : '';
       }).join('')}</select>`
@@ -324,6 +327,7 @@ export function renderDiffDrawer({
     : '';
 
   const shown = escHtml([scope, turnEnd || selectedCheckpoint].join(' '));
+  const actionLabel = label => `aria-label="${label}" title="${label}"`;
   const filesTreeHtml = visibleFiles.length
     ? visibleFiles.map((f) => {
         const st = statusInfo(f.untracked ? '??' : f.status);
@@ -331,14 +335,14 @@ export function renderDiffDrawer({
         const del = Number(f.deletions ?? f.deleted ?? 0);
         const fp = escHtml(f.path);
         const showUnstage = scope === 'staged' || ((scope === 'unstaged' || scope === 'all') && f.staged && !f.unstaged);
-        const stageBtn = showUnstage ? btn('diff-file-act', '−', `data-diff-unstage="${fp}" title="${t('Unstage {file}', { file: fp })}"`)
-          : scope === 'unstaged' || scope === 'all' ? btn('diff-file-act', '+', `data-diff-stage="${fp}" title="${t('Stage {file}', { file: fp })}"`) : '';
-        const discardBtn = scope === 'unstaged' || scope === 'all' ? btn('diff-file-act diff-file-act-danger', '×', `data-diff-discard="${fp}" data-untracked="${f.untracked ? '1' : '0'}" title="${t('Discard changes in {file}', { file: fp })}"`) : '';
+        const stageBtn = showUnstage ? btn('diff-file-act', '−', `data-diff-unstage="${fp}"${busyOrLoad} ${actionLabel(t('Unstage {file}', { file: fp }))}`)
+          : scope === 'unstaged' || scope === 'all' ? btn('diff-file-act', '+', `data-diff-stage="${fp}"${busyOrLoad} ${actionLabel(t('Stage {file}', { file: fp }))}`) : '';
+        const discardBtn = scope === 'unstaged' || scope === 'all' ? btn('diff-file-act diff-file-act-danger', '×', `data-diff-discard="${fp}"${busyOrLoad} data-untracked="${f.untracked ? '1' : '0'}" ${actionLabel(t('Discard changes in {file}', { file: fp }))}`) : '';
         const fileStat = add || del ? `+${add} -${del}` : f.binary ? t('bin') : '';
         const fileBtnLabel = `<span class="diff-st-badge ${st.cls}" title="${escHtml(st.title)}">${escHtml(st.label)}</span>` +
           `<span class="diff-file-name">${fp}</span><span class="diff-file-stat mono-meta">${fileStat}</span>`;
         return `<div class="diff-file-item${f.path === activeFilePath ? ' active' : ''}">` +
-          `${btn('diff-file-btn', fileBtnLabel, `data-diff-select-file="${fp}" title="${fp}"`)}${stageBtn}${discardBtn}</div>`;
+          `${btn('diff-file-btn', fileBtnLabel, `data-diff-select-file="${fp}" aria-pressed="${f.path === activeFilePath}" title="${fp}"`)}${stageBtn}${discardBtn}</div>`;
       }).join('')
     : emptyNote(t('No files match.'));
 
@@ -355,7 +359,6 @@ export function renderDiffDrawer({
 
   const hasOpenPr = prStatus?.pr && !['CLOSED', 'MERGED'].includes(prStatus.pr.state);
   const canCompose = status?.branch && !hasOpenPr && !prStatus?.ghMissing;
-  const busyOrLoad = busyAction || loading ? ' disabled' : '';
   const prBtnHtml = canCompose && !prFormOpen ? btn('btn-secondary btn-xs', t('Create PR'), `data-diff-toggle-pr="1"${busyOrLoad}`) : '';
   const prFormHtml = prFormOpen
     ? `<form class="diff-pr-form" data-diff-pr-form="1"${busyAction === 'pr' ? ' inert aria-busy="true"' : ''}>
@@ -403,10 +406,10 @@ export function renderDiffDrawer({
         <div class="diff-file-pane">
           <div class="diff-file-toolbar">
             <input type="search" class="field-input compact diff-file-filter" data-diff-filter="1" value="${escHtml(fileFilter)}" placeholder="${t('Filter {n} files…', { n: mergedFiles.length })}" aria-label="${t('Filter changed files')}" />
-            ${unstagedCount > 0 && !READ_ONLY.includes(scope) ? btn('btn-secondary btn-xs', t('Stage all'), `data-diff-stage-all="1" title="${t('Stage all changes')}"${busyAction ? ' disabled' : ''}`) : ''}
-            ${stagedCount > 0 && scope === 'staged' ? btn('btn-secondary btn-xs', t('Unstage all'), `data-diff-unstage-all="1" title="${t('Unstage all changes')}"${busyAction ? ' disabled' : ''}`) : ''}
+            ${unstagedCount > 0 && !READ_ONLY.includes(scope) ? btn('btn-secondary btn-xs', t('Stage all'), `data-diff-stage-all="1" title="${t('Stage all changes')}"${busyOrLoad}`) : ''}
+            ${stagedCount > 0 && scope === 'staged' ? btn('btn-secondary btn-xs', t('Unstage all'), `data-diff-unstage-all="1" title="${t('Unstage all changes')}"${busyOrLoad}`) : ''}
           </div>
-          <div class="diff-file-list" data-shown="${shown}" role="listbox" aria-label="${t('Changed files')}">${filesTreeHtml}</div>
+          <div class="diff-file-list" data-shown="${shown}" role="group" aria-label="${t('Changed files')}">${filesTreeHtml}</div>
         </div>
         <div class="diff-viewer-pane">
           <div class="diff-viewer-head">
@@ -420,9 +423,9 @@ export function renderDiffDrawer({
   const footerHtml = !isGithubTab && scope !== 'pull'
     ? `<div class="diff-drawer-footer">${prFormHtml}<form class="diff-commit-row" data-diff-commit-form="1">
         ${statusFiles.length ? `<input type="text" name="message" class="field-input compact flex-1" value="${escHtml(commitMessage)}" maxlength="200" placeholder="${t('Commit message…')}" aria-label="${t('Git commit message')}" />
-        <button type="submit" class="btn-primary btn-xs"${busyAction === 'commit' ? ' disabled' : ''}>${busyAction === 'commit' ? t('Committing…') : stagedCount > 0 ? t('Commit ({n})', { n: stagedCount }) : t('Commit all')}</button>` : '<span class="flex-1"></span>'}
-        ${btn('btn-secondary btn-xs', busyAction === 'push' ? t('Pushing…') : t('Push'), `data-diff-push="1"${busyAction === 'push' ? ' disabled' : ''} title="${t('Push current branch')}"`)}
-        ${btn('btn-secondary btn-xs', t('Pull'), `data-diff-pull="1"${busyAction === 'pull' ? ' disabled' : ''} title="${t('Pull latest from upstream')}"`)}
+        <button type="submit" class="btn-primary btn-xs"${busyOrLoad}>${busyAction === 'commit' ? t('Committing…') : stagedCount > 0 ? t('Commit ({n})', { n: stagedCount }) : t('Commit all')}</button>` : '<span class="flex-1"></span>'}
+        ${btn('btn-secondary btn-xs', busyAction === 'push' ? t('Pushing…') : t('Push'), `data-diff-push="1"${busyOrLoad} title="${t('Push current branch')}"`)}
+        ${btn('btn-secondary btn-xs', t('Pull'), `data-diff-pull="1"${busyOrLoad} title="${t('Pull latest from upstream')}"`)}
         ${prBtnHtml}
       </form></div>`
     : '';
@@ -431,11 +434,11 @@ export function renderDiffDrawer({
     <div class="diff-drawer-top">
       <div class="diff-branch-row">
         ${repoSwitcherHtml}${branchSelectHtml}${syncMeta ? `<span class="tag-pill mono-meta">${escHtml(syncMeta)}</span>` : ''}${formatCiPill(prStatus)}<span class="flex-1"></span>
-        ${isGithubTab ? prBtnHtml : ''}${btn('ghost-icon-btn', iconSvg('refresh'), `data-diff-refresh="1" title="${escHtml(t('Refresh git status, diff & GitHub'))}" aria-label="${t('Refresh diff')}"`)}
+        ${isGithubTab ? prBtnHtml : ''}${refresh}
         ${scope === 'pull' && pull ? btn('btn-secondary btn-xs', `${iconSvg('pullRequest')}<span>${t('Open {ref}', { ref: escHtml(pull.ref) })}</span>`, `data-open-pull="${Number(pull.number)}" data-channel="${escHtml(pull.channel)}"`)
           : !isGithubTab && activeFilePath ? btn('btn-secondary btn-xs', `${iconSvg('file')}<span>${t('Open file')}</span>`, `data-open-file="${escHtml(activeFilePath)}" title="${t('Open {file}', { file: escHtml(activeFilePath) })}"`) : ''}
       </div>
-      <div class="diff-scope-row"><div class="diff-scope-tabs" role="tablist" aria-label="${t('Diff scope')}">${scopeTabsHtml}</div>${modeToggleHtml}</div>
+      <div class="diff-scope-row"><div class="diff-scope-tabs" role="group" aria-label="${t('Diff scope')}">${scopeTabsHtml}</div>${modeToggleHtml}</div>
       ${projectScriptsHtml}${checkpointPickerHtml}${isGithubTab ? prFormHtml : ''}${error ? `<div class="form-error" role="alert">${escHtml(error)}</div>` : ''}
     </div>
     ${bodyHtml}${footerHtml}

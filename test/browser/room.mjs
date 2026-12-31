@@ -869,8 +869,7 @@ async function teammateView({ page, post, db, url }) {
   assert.deepEqual(problems, []);
 }
 
-/** The clicked control has focus while the drawer renders again, so every step here goes through a click. */
-async function reviewAndCommit({ page, db, url }) {
+async function prepareReview({ page, db, url }) {
   const repo = path.join(db.getWorkspace('default').cwd, 'shop');
   const git = (...args) => execFileSync('git', args, { cwd: repo, encoding: 'utf8' });
   mkdirSync(repo);
@@ -887,7 +886,92 @@ async function reviewAndCommit({ page, db, url }) {
   await page.setViewportSize({ width: 1440, height: 860 });
   await page.goto(url);
   await page.locator('#connIndicator.conn-live').waitFor();
-  await page.keyboard.press('Control+Shift+D');
+  return git;
+}
+
+async function toolbarNames(room) {
+  const { page } = room;
+  await prepareReview(room);
+  await page.getByRole('status', { name: 'Connection status' }).waitFor();
+  const button = name => page.getByRole('button', { name, exact: true }).waitFor();
+  await button(await page.locator('#versionBadge').getAttribute('title'));
+  await button(`Open command palette ${await page.locator('#cmdPaletteKey').innerText()}`);
+  await button('Git Diff 2');
+  await button(`Show or hide the people in this room ${await page.locator('#onlineCountPill').innerText()}`);
+}
+
+async function keyboardReview(room) {
+  const { page } = room;
+  await prepareReview(room);
+  const composer = page.locator('#msgInput');
+  await composer.focus();
+  await page.keyboard.press('ControlOrMeta+Shift+D');
+  const drawer = page.locator('#diffBody');
+  await drawer.locator('.diff-drawer-code', { hasText: '// cart.js' }).waitFor();
+  const focused = el => el.evaluate(node => node === document.activeElement);
+  assert.ok(await focused(page.locator('#closeDiffBtn')));
+  // On macOS WebKit, Option-Tab includes buttons in keyboard navigation.
+  const tabKey = process.platform === 'darwin' && page.context().browser().browserType() === webkit ? 'Alt+Tab' : 'Tab';
+  const tabTo = async target => {
+    for (let n = 0; n < 24; n++) {
+      await page.keyboard.press(tabKey);
+      if (await focused(target)) return;
+    }
+    assert.fail(`Could not tab to ${target}`);
+  };
+  const all = drawer.getByRole('group', { name: 'Diff scope' }).getByRole('button', { name: 'All', exact: true });
+  await tabTo(all);
+  await page.keyboard.press('Enter');
+  await drawer.locator('[data-diff-stage-all]:enabled').waitFor();
+  assert.equal(await all.getAttribute('aria-pressed'), 'true');
+  assert.ok(await focused(all));
+
+  const files = drawer.getByRole('group', { name: 'Changed files' });
+  const price = files.locator('[data-diff-select-file="price.js"]');
+  await tabTo(price);
+  await page.keyboard.press('Space');
+  await drawer.locator('.diff-drawer-code', { hasText: '// price.js' }).waitFor();
+  assert.equal(await price.getAttribute('aria-pressed'), 'true');
+  assert.ok(await focused(price));
+  await page.keyboard.press(tabKey);
+  assert.ok(await focused(files.getByRole('button', { name: 'Stage price.js', exact: true })));
+  await page.keyboard.press('Enter');
+  await files.getByRole('button', { name: 'Unstage price.js' }).waitFor();
+  assert.ok(await focused(price));
+  await page.keyboard.press('Escape');
+  await drawer.waitFor({ state: 'hidden' });
+  assert.ok(await focused(composer));
+
+  await resize(page, 640);
+  await composer.focus();
+  await page.keyboard.press('ControlOrMeta+Shift+D');
+  assert.ok(await focused(page.locator('#closeDiffBtn')));
+  await page.keyboard.press('Enter');
+  await drawer.waitFor({ state: 'hidden' });
+  assert.equal(await page.locator('#drawerBackdrop').isVisible(), false);
+  assert.ok(await focused(composer));
+}
+
+/** The clicked control has focus while the drawer renders again, so every step here goes through a click. */
+async function reviewAndCommit(context) {
+  const { page } = context;
+  await page.addInitScript(() => {
+    const fetch = window.fetch;
+    // Keep the startup snapshot in flight through the commit and its retry.
+    let first = true;
+    window.fetch = async (...args) => {
+      if (window.failDiff && String(args[0]).includes('/api/git/diff?')) throw new Error('Diff unavailable');
+      const response = await fetch(...args);
+      if (first && String(args[0]).includes('/api/git/status?')) {
+        first = false;
+        await new Promise(resolve => { window.releaseStatus = resolve; });
+      }
+      return response;
+    };
+  });
+  const git = await prepareReview(context);
+  await page.waitForFunction(() => !!window.releaseStatus);
+  await page.keyboard.press('ControlOrMeta+Shift+D');
   const drawer = page.locator('#diffBody');
   const tab = (name) => drawer.getByRole('button', { name, exact: true });
   await drawer.locator('.diff-drawer-code', { hasText: '// cart.js' }).waitFor();
@@ -910,6 +994,25 @@ async function reviewAndCommit({ page, db, url }) {
   await drawer.getByText('Nothing is staged.').waitFor();
   assert.equal(git('log', '-1', '--format=%s').trim(), 'Raise the total');
   assert.equal(git('status', '--porcelain').trim(), 'M cart.js');
+
+  // A refused commit can still have staged files. Keep the draft and show the updated index.
+  await page.route('**/api/git/commit', route => {
+    git('add', 'cart.js');
+    return route.fulfill({ json: { ok: false, error: 'Commit refused' } });
+  }, { times: 1 });
+  const draft = drawer.getByLabel('Git commit message');
+  await draft.fill('Keep the draft');
+  // The diff fails before the new status arrives. The index must still refresh.
+  await page.evaluate(() => { window.failDiff = true; });
+  await tab('Commit all').click();
+  await drawer.getByRole('alert').filter({ hasText: 'Commit refused' }).waitFor();
+  await tab('Commit (1)').waitFor();
+  await drawer.getByRole('alert').filter({ hasText: 'Diff unavailable' }).waitFor();
+  await page.evaluate(() => window.releaseStatus());
+  await tab('Unified').click();
+  await tab('Commit (1)').waitFor();
+  assert.equal(await draft.inputValue(), 'Keep the draft');
+  assert.equal(git('log', '-1', '--format=%s').trim(), 'Raise the total');
 }
 
 /** An agent can commit while its diff is on screen. Both places with a Merge button then show the new diff instead of merging. */
@@ -934,7 +1037,7 @@ async function mergeWhatWasShown({ page, post, db, url }) {
   await page.setViewportSize({ width: 1280, height: 850 });
   await page.goto(url);
   await page.locator('#connIndicator.conn-live').waitFor();
-  await page.keyboard.press('Control+3');
+  await page.keyboard.press('ControlOrMeta+3');
   await page.locator('#claimViewWorktreesBtn').click();
   const card = page.locator('[data-wt-id="codex-refund"]');
   await card.getByRole('button', { name: 'View Diff' }).click();
@@ -944,8 +1047,23 @@ async function mergeWhatWasShown({ page, post, db, url }) {
   await card.getByText('2 files ·').waitFor();
   await card.getByText(refused).waitFor();
 
+  const review = page.locator('#needsYouBody [data-open-wt-diff="codex-refund"]');
   await page.locator('#needsYouBtn').click();
-  await page.locator('[data-open-wt-diff="codex-refund"]').click();
+  await review.and(page.locator(':enabled')).waitFor();
+  await page.locator('#closeNeedsYouBtn').click();
+
+  const refresh = '**/api/needs-you?*refresh=true*';
+  const gate = Promise.withResolvers();
+  await page.route(refresh, (route) => gate.promise.then(() => route.continue()), { times: 1 });
+  const request = page.waitForRequest(refresh);
+  try {
+    await page.locator('#needsYouBtn').click();
+    await request;
+    assert.ok(await review.isDisabled(), 'a cached review waits for refreshed Git state');
+  } finally {
+    gate.resolve();
+  }
+  await review.click();
   const status = page.locator('#changesStatus'), merge = page.locator('#changesMerge');
   await status.getByText('2 files').waitFor();
   commit('three.js');
@@ -1014,7 +1132,16 @@ async function turnDiff({ page, db, url }) {
   await drawer.locator('[data-diff-scope="unstaged"]').click();
   await lists('cart.js', 'price.js', 'tax.js', 'new.js');
 
+  // A new selection must not offer comment lines from an earlier diff while Git is still checking the file.
+  const pending = Promise.withResolvers();
+  await page.route(u => u.pathname === '/api/git/diff' && u.searchParams.get('file') === 'price.js',
+    route => pending.resolve(route), { times: 1 });
   await drawer.locator('[data-diff-select-file="price.js"]').click();
+  const request = await pending.promise;
+  try {
+    assert.equal(await code.locator('.is-commentable').count(), 0);
+    assert.ok(await drawer.locator('[data-diff-stage="cart.js"]').isDisabled());
+  } finally { await request.continue(); }
   await code.getByText('+line 61 turn 2').click();
   const box = drawer.getByLabel('Comment on price.js line 61');
   await box.fill('should use the price');
@@ -1350,8 +1477,8 @@ async function browserBesideChat({ page, post, db, url }) {
 
   // The page hides the split pane, so asking for what is in it closes the page
   const split = page.locator('#splitPane');
-  for (const [tab, keys] of [['diff', 'Control+Shift+D'], ['terminal', 'Control+J']]) {
-    if (!(await split.isVisible())) await page.keyboard.press('Control+\\');
+  for (const [tab, keys] of [['diff', 'ControlOrMeta+Shift+D'], ['terminal', 'ControlOrMeta+J']]) {
+    if (!(await split.isVisible())) await page.keyboard.press('ControlOrMeta+\\');
     await page.locator(`[data-split-tab="${tab}"]`).click();
     await openBrowser();
     assert.equal(await split.isVisible(), false, tab);
@@ -1373,6 +1500,28 @@ async function topBar({ page, post, db, url }) {
   const people = page.locator('#rosterMode');
   if (!(await people.isVisible())) await page.locator('#rosterToggleBtn').click();
   await people.waitFor();
+
+  // Keep Browser reachable while More stays open across a resize.
+  const more = page.locator('#mobileMoreBtn');
+  const browser = page.locator('#browserDrawerBtn');
+  const proxy = page.locator('#mobileBrowserBtn');
+  await page.setViewportSize({ width: 1920, height: 800 });
+  await browser.waitFor();
+  await more.press('Enter');
+  assert.equal(await proxy.isVisible(), false);
+  await page.setViewportSize({ width: 390, height: 800 });
+  await settleLayout(page);
+  assert.equal(await browser.isVisible(), false);
+  assert.equal(await page.locator('#mobileOverflowMenu').isVisible(), true);
+  assert.equal(await proxy.isVisible(), true);
+  await proxy.focus();
+  await page.setViewportSize({ width: 1920, height: 800 });
+  await browser.waitFor();
+  await settleLayout(page);
+  assert.equal(await proxy.isVisible(), false);
+  assert.equal(await page.locator('#mobileOverflowMenu button:focus').isVisible(), true);
+  await page.keyboard.press('Escape');
+  assert.equal(await more.evaluate(el => el === document.activeElement), true);
 
   const pills = { stopAllText: 'Stop all · 2', spendPillText: '$0.00 / $20.0', ramPillText: 'RAM 95%', updateAvailableText: 'Update ready · Reload' };
   for (const shown of [{}, pills]) {
@@ -1817,7 +1966,7 @@ async function sideRoomWork({ page, post, db, url, broadcast }) {
 
   // Diff and Terminal use the same place: one of the two is on screen.
   assert.deepEqual(await besideRooms(page), ['launch']);
-  await page.keyboard.press('Control+\\');
+  await page.keyboard.press('ControlOrMeta+\\');
   await page.locator('#splitPane').waitFor();
   assert.deepEqual(await besideRooms(page), []);
   await page.locator('#closeSplitBtn').click();
@@ -2081,6 +2230,8 @@ for (const engine of [chromium, webkit].filter((e) => !process.env.ROOM_BROWSER 
   test(`${engine.name()} • keep unsent text in the room it was typed in`, { timeout: 35_000 },
     t => withRoom(t, engine, unsentText, 'full', { runnersEnabled: true }));
   test(`${engine.name()} • write to the room next to the browser panel`, t => withRoom(t, engine, browserBesideChat, 'full'));
+  test(`${engine.name()} • include visible values in toolbar names`, t => withRoom(t, engine, toolbarNames, 'full'));
+  test(`${engine.name()} • review changes by keyboard`, t => withRoom(t, engine, keyboardReview, 'full'));
   test(`${engine.name()} • review changes file by file, stage one and commit it`, t => withRoom(t, engine, reviewAndCommit, 'full'));
   test(`${engine.name()} • merge only the commits that were on screen`, { timeout: 45_000 }, t => withRoom(t, engine, mergeWhatWasShown, 'full'));
 
