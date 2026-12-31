@@ -24,6 +24,8 @@ With usage enabled, a transcript includes each linked reply’s `executor` (JSON
 
 ## Access and recovery
 
+Queued work stays tied to the source message and its thread. Auto-Wake also checks both after its grace period. Editing or deleting either can cancel a pending wake. Send a fresh request if you still need a reply. If a source or participant changes while a relay is pending, drop the stale relay and request a fresh message. Older pending relays lack participant records and require an unchanged source and thread. A queue or relay edit applies to that dispatch only. To repeat an edited request, send the intended text and settings explicitly.
+
 A scoped agent can request `hub_overview` with `execution_channel` and optionally a positive `execution_seq` for a visible message in that channel. Existing calls retain the same default output. Room owners can include usage and tool coverage when [exporting a transcript](CHANNEL-TRANSCRIPTS.md).
 
 New rooms and upgraded rooms use the same additive schema. Each execution settles once against the daily budget. After an interrupted write the next startup recovers unsettled observations. Run pruning removes associated events. Budget receipts, compact identity hashes and the last accepted cost counter per session survive to avoid charging a replay.

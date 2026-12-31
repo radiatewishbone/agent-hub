@@ -1069,7 +1069,7 @@ export class AutoWakeEngine {
     }
   }
 
-  onMessage(msg, { wokenByWaiter = new Set(), onlyTarget = null } = {}) {
+  onMessage(msg, { wokenByWaiter = new Set(), onlyTarget = null, offeredSource } = {}) {
     const outcomes = [];
     if (this.closed || !msg || msg.deleted_at || msg.sender === 'system' || msg.meta?.managed_notice) return outcomes;
     if (msg.sender && !onlyTarget) this.markClaimed(msg.sender, msg.seq, { channel: msg.channel, reason: 'sender_active' });
@@ -1179,8 +1179,9 @@ export class AutoWakeEngine {
       }
 
       const pendingKey = this.#wakeKey(targetId, msg);
+      const source = onlyTarget ? offeredSource : this.runnerManager?.wakeSource?.(msg, targetId);
       if (this.inFlight.has(targetId)) {
-        this.queuedAfterInFlight.set(pendingKey, { targetId, msg, isHuman, viaBroadcastAll });
+        this.queuedAfterInFlight.set(pendingKey, { targetId, msg, isHuman, viaBroadcastAll, source });
         outcomes.push({ agent: targetId, status: 'queued', via: 'auto_wake' });
         continue;
       }
@@ -1234,6 +1235,7 @@ export class AutoWakeEngine {
         ...(pushActive ? { push_active: true } : {}),
       });
       outcomes.push({ agent: targetId, status: 'grace', via: 'auto_wake' });
+      entry.source = source;
       entry.timer = setTimeout(() => {
         this.pendingTimers.delete(pendingKey);
         void this.#onGraceElapsed(targetId, entry).catch(() => {});
@@ -1268,6 +1270,9 @@ export class AutoWakeEngine {
     if (this.inFlight.has(targetId)) {
       this.queuedAfterInFlight.set(this.#wakeKey(targetId, msg), entry);
       return;
+    }
+    if (entry.source !== undefined && (!entry.source || entry.source !== this.runnerManager.wakeSource(msg, targetId))) {
+      return cancel('source_changed');
     }
     await this.#executeWake(targetId, msg, { manual: false, isHuman, called: entry.called });
   }
@@ -1479,7 +1484,7 @@ export class AutoWakeEngine {
       for (const [key, queued] of this.queuedAfterInFlight) {
         if (queued.targetId !== targetId || this.closed) continue;
         this.queuedAfterInFlight.delete(key);
-        this.onMessage(queued.msg, { onlyTarget: targetId });
+        this.onMessage(queued.msg, { onlyTarget: targetId, offeredSource: queued.source });
       }
     }
   }

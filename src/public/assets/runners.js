@@ -408,7 +408,9 @@ function renderRecovery() {
     const where = r.trigger_seq ? btnHtml('tag-pill clickable', `data-recovery-jump="${r.trigger_seq}"`, `#${r.trigger_seq}`) : '';
     const fresh = r.status === 'not_started';
     const what = fresh ? `<span>${r.error ? t('never started: {reason}', { reason: esc(r.error) }) : t('never started')}</span>` : `<span class="recovery-warn">${t('stopped mid-run, so it may already have changed files')}</span>`;
-    const retry = btnHtml(`${fresh ? 'btn-primary' : 'btn-secondary'} btn-xs`, `data-recovery-retry="${id}"${fresh ? '' : ' data-confirm="1"'}`, fresh ? t('Retry now') : t('Retry anyway'));
+    const retry = r.block_code === 'queue_edited' ? t('Edited in the queue. Send a fresh request with the intended text and settings.')
+      : ['source_changed', 'budget_handoff'].includes(r.block_code) || (fresh && r.error_kind === 'cancelled')
+      ? '' : btnHtml(`${fresh ? 'btn-primary' : 'btn-secondary'} btn-xs`, `data-recovery-retry="${id}"${fresh ? '' : ' data-confirm="1"'}`, fresh ? t('Retry now') : t('Retry anyway'));
     const who = t('{agent} in #{room}', { agent: `<strong>@${esc(r.agent_id)}</strong>`, room: esc(r.channel) });
     return `<li>${who} ${where} ${what} ${retry} ${btnHtml('ghost-icon-btn', `data-recovery-dismiss="${id}" aria-label="${t('Dismiss')}"`, iconSvg('close'))}</li>`;
   }).join('');

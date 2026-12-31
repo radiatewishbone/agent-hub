@@ -615,3 +615,273 @@ test('REAL claude CLI: a message sent while a command runs is read in the same t
   await r.ended(second);
   assert.equal(r.replies().length, 1);
 });
+
+suite('the source of a queued request', () => {
+  async function setup(t, config = {}) {
+    const sessions = { cc: new HandSession(), peer: new HandSession() };
+    const r = await room(t, { runnerSessionFactory: (_, { config }) => sessions[config.id] });
+    await r.agent({ id: 'cc', ...config });
+    await r.agent({ id: 'peer' });
+    return { ...r, ...sessions, db: r.hub.db };
+  }
+
+  async function pendingRelay(r) {
+    r.db.setChannelRelayMode('general', 'review');
+    await r.say('@peer pass it on');
+    await until(() => r.peer.sent.length, 'the sender');
+    r.peer.end({ resultText: '@cc original instructions' });
+    await r.idle('peer');
+    return r.db.listPendingRelays({ status: 'pending' })[0];
+  }
+
+  for (const change of ['edit', 'delete', 'replace', 'edit after restart']) {
+    test('a pending relay cannot authorize different work after ' + change, async t => {
+      let r = await setup(t);
+      const relay = await pendingRelay(r);
+      assert.ok(!('source_stamp' in relay));
+      if (change === 'edit after restart') {
+        await r.close();
+        r = await room(t, { dataDir: r.dataDir, runnerSessionFactory: () => new HandSession() });
+      }
+      const { db } = r.hub;
+      if (change.startsWith('edit')) db.editMessage(relay.source_seq, { body: '@cc revised instructions' });
+      else if (change === 'delete') db.deleteMessage(relay.source_seq);
+      else {
+        r.runner.deleteAgent('cc');
+        r.runner.createAgent({ id: 'cc', provider: 'codex', reclaim: true });
+      }
+      assert.throws(() => r.runner.approveRelay(relay.id, { edited_body: relay.original_body }), /source or participant changed/i);
+      assert.equal(db.getPendingRelay(relay.id).status, 'pending');
+      assert.equal(r.runner.store.history({ trigger: relay.source_seq }).length, 0);
+      assert.equal(r.runner.dropRelay(relay.id).relay.status, 'dropped');
+    });
+  }
+
+  test('an older pending relay needs an unedited source and thread', async t => {
+    const r = await setup(t);
+    const relay = await pendingRelay(r);
+    r.db.db.prepare('UPDATE pending_relays SET source_stamp=NULL WHERE id=?').run(relay.id);
+    const { reply_to } = r.db.getMessage(relay.source_seq);
+    assert.ok(reply_to);
+    r.db.editMessage(reply_to, { body: '@peer changed the meaning' });
+    assert.throws(() => r.runner.approveRelay(relay.id), /source or participant changed/i);
+    assert.equal(r.db.getPendingRelay(relay.id).status, 'pending');
+  });
+
+  test('an unedited relay from an older room remains approvable', async t => {
+    const r = await setup(t);
+    const relay = await pendingRelay(r);
+    r.db.db.prepare('UPDATE pending_relays SET source_stamp=NULL WHERE id=?').run(relay.id);
+    r.runner.approveRelay(relay.id);
+    await until(() => r.cc.sent.length, 'legacy approval');
+    assert.match(r.cc.sent[0], /original instructions/);
+    r.cc.end();
+    await r.idle();
+  });
+
+  test('a changed relay runs once and cannot retry the original after restart', async t => {
+    const r = await setup(t, { model: 'opus', fallbackModels: ['sonnet'] });
+    const relay = await pendingRelay(r);
+    const { run_id } = r.runner.approveRelay(relay.id, { edited_body: 'replacement instructions' });
+    await until(() => r.cc.sent.length, 'approved relay');
+    assert.match(r.cc.sent[0], /replacement instructions/);
+    assert.doesNotMatch(r.cc.sent[0], /original instructions/);
+    r.cc.end({ ok: false, resultText: '', error: 'HTTP 429 rate limit exceeded' });
+    await until(() => r.runner.store.getRun(run_id).status === 'error', 'failed approval');
+    assert.equal(r.cc.sent.length, 1);
+    assert.throws(() => r.runner.retryRun(run_id), /fresh request/);
+    await r.close();
+    const after = await room(t, { dataDir: r.dataDir, runnerSessionFactory: () => new HandSession() });
+    assert.doesNotMatch(JSON.stringify(after.runner.store.runSources(run_id)), /instructions/);
+    assert.throws(() => after.runner.retryRun(run_id), /fresh request/);
+  });
+
+  test('approving unchanged relay text still allows a retry', async t => {
+    const r = await setup(t);
+    const relay = await pendingRelay(r);
+    const { run_id } = r.runner.approveRelay(relay.id, { edited_body: relay.original_body });
+    await until(() => r.cc.sent.length, 'approved relay');
+    r.cc.end({ ok: false, resultText: '', error: 'Temporarily unavailable' });
+    await r.idle();
+    r.runner.retryRun(run_id);
+    await until(() => r.cc.sent.length === 2, 'retry');
+    assert.match(r.cc.sent[1], /original instructions/);
+    r.cc.end();
+    await r.idle();
+  });
+
+  test('sign-in recovery does not retain a changed relay', async t => {
+    const r = await setup(t);
+    r.runner.checkSignIn = async () => 'signed_out';
+    const relay = await pendingRelay(r);
+    r.runner.approveRelay(relay.id, { edited_body: 'replacement instructions' });
+    await until(() => r.cc.sent.length, 'approved relay');
+    r.cc.end({ ok: false, resultText: '', error: 'Not logged in · Please run /login' });
+    await r.idle();
+    assert.equal(r.runner.agents.get('cc').signIn.question, null);
+  });
+
+  test('budget refusal cannot publish an edited relay as a handoff', async t => {
+    const r = await setup(t, { fallbackAgents: ['peer'] });
+    const relay = await pendingRelay(r);
+    r.runner.pause();
+    r.runner.approveRelay(relay.id, { edited_body: 'replacement instructions' });
+    r.runner.agents.get('cc').budgetPaused = true;
+    r.runner.resume();
+    await r.ended(relay.source_seq, 'not_started');
+    assert.equal(r.row(relay.source_seq).block_code, 'budget_paused');
+    assert.equal(r.peer.sent.length, 1);
+  });
+
+  test('retry cannot reconstruct a queue-only edit from the original follow-up', async t => {
+    const r = await setup(t);
+    const first = await r.say('@cc draft an outline');
+    await until(() => r.cc.sent.length, 'first turn');
+    const second = await r.say('@cc wrong heading', {delivery_mode:'queue'});
+    r.runner.updateQueuedTurn('cc', r.row(second).id, {text:'corrected heading',mode:'steer'});
+    const steer = await until(() => r.cc.steers.shift(), 'follow-up');
+    assert.match(steer.text,/corrected heading/);
+    steer.take(true);
+    await r.state(second, 'handed');
+    r.cc.emit('steered', { id: steer.id });
+    await r.state(second,'read');
+    r.cc.end({ok:false,resultText:'',error:'Temporarily unavailable'});
+    await r.idle();
+    assert.throws(()=>r.runner.retryRun(r.row(first).id), /fresh request/);
+    assert.doesNotMatch(JSON.stringify(r.runner.store.runSources(r.row(first).id)),/wrong heading|corrected heading/);
+  });
+
+  test('an invalid combined edit leaves the request intact and valid folder edits cannot replay with defaults', async t => {
+    const r = await setup(t);
+    r.runner.pause();
+    const seq = await r.say('@cc first request');
+    const id = r.row(seq).id;
+    assert.throws(()=>r.runner.updateQueuedTurn('cc', id, {text:'other request',mode:'unknown'}), /mode/);
+    assert.match(r.runner.listQueue('cc')[0].text,/first request/);
+    r.runner.updateQueuedTurn('cc',id,{overrides:{worktreeCwd:r.dataDir}});
+    r.runner.resume();
+    await until(()=>r.cc.sent.length,'attempt');
+    r.cc.end({ok:false,resultText:'',error:'Temporarily unavailable'});
+    await r.idle();
+    assert.throws(()=>r.runner.retryRun(id), /fresh request/);
+  });
+
+  test('a cancelled request and a withdrawn one stay out of the next turn, including its recent context', async t => {
+    const r = await setup(t, { contextMessages: 12 });
+    r.runner.pause();
+    const cancel = await r.say('@cc cancelled request');
+    assert.ok(await r.runner.cancelRun(r.row(cancel).id));
+    const gone = await r.say('@cc withdrawn request');
+    r.db.deleteMessage(gone);
+    const keep = await r.say('@cc original request');
+    r.runner.updateQueuedTurn('cc', r.row(keep).id, { text: 'edited in queue' });
+    r.runner.resume();
+    await until(() => r.cc.sent.length, 'next turn');
+    assert.equal(r.row(gone).block_code, 'source_changed');
+    assert.throws(() => r.runner.retryRun(r.row(gone).id), /fresh request/);
+    assert.match(r.cc.sent[0], /edited in queue/);
+    assert.doesNotMatch(r.cc.sent[0], /cancelled request|withdrawn request|original request/);
+    r.cc.end();
+    await r.idle();
+  });
+
+  test('an ordinary request stays queued through an unrelated edit and a comparison reveal', async t => {
+    const r = await setup(t);
+    const note = await r.say('Earlier note');
+    const round = await r.say('@cc @peer compare options', { to: ['cc', 'peer'], require_blind_round: true });
+    await until(() => r.cc.sent.length && r.peer.sent.length, 'both comparison turns');
+    const next = await r.say('@cc independent request');
+    const queued = r.row(next);
+    assert.equal(queued.status, 'queued');
+    const edit = await r.owner('PATCH', `/api/messages/${note}`, { body: 'Revised note' });
+    assert.equal(edit.json.message.body, 'Revised note');
+    r.peer.end({ resultText: 'First option' });
+    await r.idle('peer');
+    r.cc.end({ resultText: 'Second option' });
+    await until(() => r.cc.sent.length === 2, 'ordinary request');
+    assert.equal(r.db.getMessage(round).meta.blind_round.status, 'revealed');
+    assert.match(r.cc.sent[1], /independent request/);
+    r.cc.end();
+    await r.idle();
+    assert.equal(r.row(next).id, queued.id);
+    assert.equal(r.row(next).status, 'done');
+  });
+
+  test('a thread edit during folder preparation stops that turn and lets the next one proceed', async t => {
+    const r = await setup(t);
+    const root = await r.say('Earlier context');
+    const gate = Promise.withResolvers();
+    r.runner.resolveWorktreeCwd = () => gate.promise;
+    const stale = await r.say('@cc use earlier context', { reply_to: root });
+    await until(() => r.runner.agents.get('cc').current, 'preparation');
+    r.db.editMessage(root, { body: 'New plan' });
+    const next = await r.say('@cc independent');
+    gate.resolve('');
+    await until(() => r.cc.sent.length, 'independent request');
+    assert.equal(r.row(stale).status, 'not_started');
+    assert.equal(r.row(stale).block_code, 'source_changed');
+    assert.equal(r.row(next).status, 'running');
+    assert.match(r.cc.sent[0], /independent/);
+    r.cc.end();
+    await r.idle();
+  });
+
+  test('a changed follow-up blocks both fallback and later retry of a failed joined turn', async t => {
+    const r = await setup(t, { model: 'opus', fallbackModels: ['sonnet'], fallbackAgents: ['peer'] });
+    const first = await r.say('@cc build the page');
+    await until(() => r.cc.sent.length, 'first turn');
+    const second = await r.say('@cc use red');
+    const steer = await until(() => r.cc.steers.shift(), 'follow-up');
+    steer.take(true);
+    await r.state(second, 'handed');
+    r.cc.emit('steered', { id: steer.id });
+    r.db.editMessage(second, { body: 'Use blue' });
+    r.cc.end({ ok: false, resultText: '', error: 'HTTP 429 rate limit exceeded' });
+    await r.idle();
+    assert.equal(r.row(first).status, 'error');
+    assert.equal(r.cc.sent.length, 1);
+    assert.equal(r.peer.sent.length, 0);
+    assert.throws(() => r.runner.retryRun(r.row(first).id), /fresh request/);
+  });
+
+  test('a refused retry preserves the failed run, and a new agent with the same name cannot retry it', async t => {
+    const r = await setup(t);
+    const seq = await r.say('@cc first question');
+    await until(() => r.cc.sent.length, 'first turn');
+    r.cc.end({ ok: false, resultText: '', error: 'Temporarily unavailable' });
+    await r.idle();
+    const run = r.row(seq);
+    const state = r.runner.agents.get('cc');
+    state.recentRuns = Array(100).fill(Date.now());
+    assert.throws(() => r.runner.retryRun(run.id), /not queued/);
+    assert.equal(r.row(seq).status, 'error');
+    r.runner.deleteAgent('cc');
+    r.runner.createAgent({ id: 'cc', provider: 'claude', reclaim: true });
+    assert.throws(() => r.runner.retryRun(run.id), /no longer exists/);
+  });
+
+  for (const mode of ['handed off', 'changed', 'paused']) {
+    test('budget refusal when the queued request is ' + mode, async t => {
+      const r = await setup(t, { fallbackAgents: mode === 'paused' ? [] : ['peer'] });
+      r.runner.pause();
+      const seq = await r.say('@cc check the report');
+      if (mode === 'changed') r.db.editMessage(seq, { body: 'Revised request' });
+      Object.assign(r.runner.agents.get('cc'), { budgetPaused: true, budgetPausedReason: 'Budget cap reached' });
+      r.runner.resume();
+      await r.ended(seq, 'not_started');
+      const row = r.row(seq);
+      assert.equal(row.error_kind, 'budget');
+      assert.match(row.error, /Budget cap/);
+      if (mode === 'handed off') {
+        await until(() => r.peer.sent.length, 'the other agent');
+        assert.equal(row.block_code, 'budget_handoff');
+        assert.throws(() => r.runner.retryRun(row.id), /Already handed off/);
+        r.peer.end();
+        await r.idle('peer');
+      } else {
+        assert.equal(row.block_code, mode === 'changed' ? 'source_changed' : 'budget_paused');
+        assert.equal(r.peer.sent.length, 0);
+      }
+    });
+  }
+});

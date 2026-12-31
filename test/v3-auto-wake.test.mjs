@@ -2179,3 +2179,36 @@ test('an installed AI that nobody signed in to is never called ready', async () 
     await ctx.cleanup();
   }
 });
+
+for (const change of ['edit', 'delete', 'parent', 'unchanged']) {
+  test(`Auto-Wake rechecks the offered request and thread after grace: ${change}`, async (t) => {
+    const ctx = await startWakeTestHub({ detectedClis: ['codex'], autoWakeGraceMs: 250 });
+    t.after(ctx.cleanup);
+    const sse = openSseStream(`${ctx.url}/events`, { Cookie: ctx.cookie });
+    t.after(() => sse.close());
+    await sse.ready;
+    const post = async (body, reply_to) => {
+      const r = await ctx.req('POST', '/api/messages', { channel: 'general', body, reply_to });
+      assert.equal(r.status, 201);
+      return r.json.message.seq;
+    };
+    const parent = await post('First version');
+    const seq = await post('@codex check the version', parent);
+    const events = () => sse.events.filter(e => e.event === 'auto_wake_status' && e.data.agent === 'codex' && e.data.seq === seq);
+    if (change !== 'unchanged') {
+      const target = change === 'parent' ? parent : seq;
+      const response = await ctx.req(change === 'delete' ? 'DELETE' : 'PATCH', '/api/messages/' + target, { body: 'Revised version' });
+      assert.equal(response.status, 200);
+    }
+    await until(() => events().some(e => ['done', 'cancelled', 'blocked', 'failed'].includes(e.data.phase)), 'wake outcome');
+    assert.ok(events().some(e => e.data.phase === 'grace'));
+    if (change === 'unchanged') {
+      assert.equal(ctx.createdSessions[0].turns.length, 1);
+      assert.match(JSON.stringify(ctx.createdSessions[0].turns[0]), /check the version/);
+    } else {
+      assert.equal(ctx.createdSessions.length, 0);
+      assert.equal(ctx.hub.runtime.runner.listAgents().length, 0);
+      assert.equal(events().at(-1).data.reason, 'source_changed');
+    }
+  });
+}

@@ -1042,6 +1042,7 @@ export class HubDB {
       ${idxSql(V3_INDEX_DDLS)}
     `);
     this.addColumnIfMissing('automations', 'schedule_confirmed', T_INT0);
+    this.addColumnIfMissing('pending_relays', 'source_stamp', 'TEXT');
   }
 
   migrateClaimsWorkspaceScope() {
@@ -2424,7 +2425,7 @@ export class HubDB {
     };
   }
 
-  createPendingRelay({ channel, source_seq, from_agent, target_agent, original_body, hop = 0 } = {}) {
+  createPendingRelay({ channel, source_seq, from_agent, target_agent, original_body, hop = 0, source_stamp = null } = {}) {
     const ch = normalizeChannel(channel || 'general');
     const seqNum = Number(source_seq);
     if (!Number.isInteger(seqNum) || seqNum <= 0) throw statusError(400, 'source_seq must be a positive integer');
@@ -2434,9 +2435,9 @@ export class HubDB {
     const hopNum = Number.isFinite(Number(hop)) && Number(hop) >= 0 ? Math.floor(Number(hop)) : 0;
     const id = `rly_${crypto.randomUUID().slice(0, 12)}`;
     this._stmt(
-      `INSERT INTO pending_relays (id, channel, source_seq, from_agent, target_agent, original_body, edited_body, status, hop, created_at, resolved_at)
-       VALUES (?, ?, ?, ?, ?, ?, '', 'pending', ?, ?, NULL)`,
-    ).run(id, ch, seqNum, fromClean, targetClean, String(original_body ?? ''), hopNum, Date.now());
+      `INSERT INTO pending_relays (id, channel, source_seq, from_agent, target_agent, original_body, edited_body, status, hop, created_at, resolved_at, source_stamp)
+       VALUES (?, ?, ?, ?, ?, ?, '', 'pending', ?, ?, NULL, ?)`,
+    ).run(id, ch, seqNum, fromClean, targetClean, String(original_body ?? ''), hopNum, Date.now(), source_stamp);
     return this.getPendingRelay(id);
   }
 
@@ -2450,9 +2451,12 @@ export class HubDB {
       .all(...w.params, safeLimit).map((r) => this.hydratePendingRelay(r));
   }
 
-  getPendingRelay(id) {
+  getPendingRelay(id, { includeSource = false } = {}) {
     const cleanId = String(id || '').trim();
-    return cleanId ? this.hydratePendingRelay(this._stmt('SELECT * FROM pending_relays WHERE id = ?').get(cleanId)) : null;
+    const row = cleanId ? this._stmt('SELECT * FROM pending_relays WHERE id = ?').get(cleanId) : null;
+    const relay = this.hydratePendingRelay(row);
+    if (relay && includeSource) relay.source_stamp = row.source_stamp;
+    return relay;
   }
 
   resolvePendingRelay(id, { status, edited_body = '' } = {}) {

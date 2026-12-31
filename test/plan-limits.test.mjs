@@ -600,3 +600,22 @@ test('A teammate does not see how much of the owner’s plan is left', async () 
   const view = { closed: new Set(), closedRooms: () => [], roomExists: () => true, roomOfRun: () => null };
   assert.equal(teammateView({ agents: [{ state: { status: 'idle', plan_limits: { windows: [{ used: 62 }] } } }] }, view).agents[0].state.plan_limits, null);
 });
+
+test('An edited request stays unsent when the plan limit resets after restart', async (t) => {
+  const room = await startRoom(t);
+  room.limits(usedUp());
+  await room.hit('ann');
+  await room.idle('ann');
+  const [request] = await room.runs('ann');
+  await room.hub.close();
+  await room.open();
+  room.hub.db.editMessage(request.trigger_seq, { body: 'Different work' });
+  room.limits(open);
+  room.clock.shift = HOUR + MIN;
+  await until(async () => !(await room.plan('ann')).waits.length, 'the wait to end');
+  await room.idle('ann');
+  const runs = await room.runs('ann');
+  assert.equal(runs.length, 2);
+  assert.equal(runs[0].block_code, 'source_changed');
+  assert.equal(runs[0].status, 'not_started');
+});

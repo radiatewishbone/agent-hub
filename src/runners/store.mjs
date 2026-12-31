@@ -18,7 +18,7 @@ const RUN_COLS = [
 const JOB_COLS =
   'id, name, command, args_json, cwd, restart_policy, interval_sec, auto_start, status, pid, last_exit_code, restart_count, last_started_at, last_stopped_at, created_by, created_at, updated_at';
 const RUN_PATCH_COLS = [
-  'completed_at', 'block_code', 'accounting_json', 'eligible_at', 'execution_at', 'first_response_at', 'published_at', 'adapter_version', 'executor',
+  'completed_at', 'block_code', 'source_json', 'accounting_json', 'eligible_at', 'execution_at', 'first_response_at', 'published_at', 'adapter_version', 'executor',
   'reply_seq', 'status', 'session_id', 'cost_usd', 'error', 'ended_at', 'diff_json', 'output_json',
   'input_tokens', 'output_tokens', 'cached_tokens', 'context_used', 'context_window', 'timeline_json',
   'checkpoint_before', 'checkpoint_after', 'model', 'error_kind', 'cwd', 'followup', 'joined_run',
@@ -32,7 +32,7 @@ const USAGE_AGG =
   'COALESCE(SUM(cost_usd), 0) AS spent_usd, SUM(runs) AS runs, COALESCE(SUM(input_tokens), 0) AS input_tokens, COALESCE(SUM(output_tokens), 0) AS output_tokens';
 
 const EXTRA_COLUMNS = [
-  ['runner_runs', ['completed_at', 'block_code', 'received_at', 'queued_at', 'eligible_at', 'execution_at', 'first_response_at', 'published_at', 'accounting_json', 'provider', 'adapter_version', 'executor'], 'TEXT'],
+  ['runner_runs', ['completed_at', 'block_code', 'received_at', 'queued_at', 'eligible_at', 'execution_at', 'first_response_at', 'published_at', 'source_json', 'accounting_json', 'provider', 'adapter_version', 'executor'], 'TEXT'],
   ['runner_sessions', ['reported_context_json', 'context_reading_json', 'context_revision'], "TEXT NOT NULL DEFAULT ''"],
   ['runner_runs', ['instance_uid', 'diff_json', 'output_json', 'timeline_json', 'checkpoint_before', 'checkpoint_after', 'model', 'error_kind', 'cwd'], "TEXT NOT NULL DEFAULT ''"],
   // A message that came while its agent was busy: what became of it (waiting, handed, read, late), and the run that took it in.
@@ -367,10 +367,10 @@ export class RunnerStore {
       workspace_id: this.hub.getChannel(channel)?.workspace_id || 'default' });
   }
 
-  createRun({ agent_id, instance_uid = '', channel, trigger_seq, hop, provider = null, received_at = null, rejected = false, followup = '', outside = false }) {
+  createRun({ sources = [], agent_id, instance_uid = '', channel, trigger_seq, hop, provider = null, received_at = null, rejected = false, followup = '', outside = false }) {
     const id = `run_${crypto.randomUUID().slice(0, 12)}`;
     this.#insert('runner_runs', {
-      id, agent_id, instance_uid, channel, provider, received_at, queued_at: rejected ? null : new Date().toISOString(), trigger_seq: trigger_seq ?? null, status: 'queued', hop: hop || 0, started_at: nowIso(), followup, outside: outside ? 1 : 0,
+      id, agent_id, instance_uid, channel, source_json: sources.length ? JSON.stringify(sources) : null, provider, received_at, queued_at: rejected ? null : new Date().toISOString(), trigger_seq: trigger_seq ?? null, status: 'queued', hop: hop || 0, started_at: nowIso(), followup, outside: outside ? 1 : 0,
     });
     return this.getRun(id);
   }
@@ -406,12 +406,21 @@ export class RunnerStore {
       GROUP BY agent_id,provider ${bySession ? ',session_id' : ''} ORDER BY agent_id`);
   }
 
+  // Keep message identities internal to the queue, including follow-ups read by the turn.
+  runSources(id) {
+    return this.#all("SELECT source_json, trigger_seq FROM runner_runs WHERE id = ? OR (joined_run = ? AND followup = 'read') ORDER BY rowid", id, id)
+      .flatMap(r => parse(r.source_json, null) || [{ seq: r.trigger_seq }]);
+  }
+
+  recentEvidence(uid, messages) {
+    if (!messages.length) return messages;
+    const withheld = new Set(this.#all(`SELECT trigger_seq FROM runner_runs WHERE instance_uid=? AND status<>'done'
+      AND trigger_seq IN (SELECT value FROM json_each(?))`, uid, JSON.stringify(messages.map(m => m.seq))).map(r => r.trigger_seq));
+    return messages.filter(m => !withheld.has(m.seq));
+  }
+
   getRun(id) { return this.#get(`SELECT ${RUN_COLS} FROM runner_runs WHERE id = ?`, id) || null; }
   listFollowups(limit = 60) { return this.#all(`SELECT ${RUN_COLS} FROM runner_runs WHERE followup != '' ORDER BY rowid DESC LIMIT ?`, limit); }
-  /** The messages that a run read after it had started, oldest first. */
-  joinedSeqs(runId) {
-    return this.#all("SELECT trigger_seq FROM runner_runs WHERE joined_run = ? AND followup = 'read' ORDER BY rowid", runId).map((r) => r.trigger_seq).filter(Boolean);
-  }
 
   isUnanswered(uid, seq) {
     return Boolean(this.#get("SELECT 1 FROM runner_runs WHERE instance_uid = ? AND trigger_seq = ? AND status IN ('queued', 'running', 'awaiting_approval')", uid, seq)

@@ -125,14 +125,14 @@ export class LimitWaits {
   }
 
   /** Keeps the turn a limit cut off. `carry` is what the message itself does not say, such as the context of a hand-over. */
-  hold(config, { msg, hop, waitId = '', noticeSeq, worked, carry = {} }, hit) {
+  hold(config, { sources, msg, hop, waitId = '', noticeSeq, worked, carry = {} }, hit) {
     const account = accountKey(config, this.baseEnv);
     const now = this.now();
     const prev = this.store.getLimitWait(waitId) || this.store.limitWaits(OPEN, config.uid).find((r) => r.trigger_seq === msg.seq);
     const soon = Boolean(hit.opensAt) && hit.opensAt - now <= LONGEST_WAIT_MS;
     const when = { account, label: hit.label, opens_at: iso(hit.opensAt), start_at: soon ? iso(hit.opensAt + GRACE_MS) : null };
     const status = soon && (prev?.attempts || 0) < MAX_STARTS ? 'waiting' : 'off';
-    const carry_json = JSON.stringify({ ...carry, worked: Boolean(worked || (prev && parse(prev.carry_json).worked)) });
+    const carry_json = JSON.stringify({ ...carry, sources, worked: Boolean(worked || (prev && parse(prev.carry_json).worked)) });
     if (prev) this.store.updateLimitWait(prev.id, { ...when, status, notice_seq: noticeSeq, carry_json, run_id: '' });
     else this.store.addLimitWait({ agent_id: config.id, instance_uid: config.uid, channel: msg.channel, trigger_seq: msg.seq, notice_seq: noticeSeq, hop: hop || 0, ...when, status, carry_json });
     if (hit.wholePlan && hit.opensAt) this.#postpone(account, hit.opensAt);
@@ -228,7 +228,7 @@ export class LimitWaits {
     const blocked = () => this.host.blocked(st, saved);
     if (blocked()) return blocked() === 'gone' ? patch({ status: 'gone' }) : undefined;
 
-    const { worked, body, byHand, ...carried } = parse(row.carry_json);
+    const { worked, body, byHand, sources, ...carried } = parse(row.carry_json);
     const said = await this.host.ask(st);
     if (this.closed || this.store.getLimitWait(row.id)?.status !== 'waiting' || blocked()) return;
     const reading = this.reading(st.config);
@@ -236,7 +236,7 @@ export class LimitWaits {
     // Only a limit that ends later than the one it waited for. With the clock set back, that one still seems to lie ahead.
     if (said?.reached || opens > (Date.parse(row.opens_at) || 0)) {
       const again = opens && opens - this.now() <= LONGEST_WAIT_MS && row.attempts < MAX_STARTS;
-      return patch({ status: again ? 'waiting' : 'off', opens_at: iso(opens), start_at: again ? iso(opens + GRACE_MS) : null, attempts: row.attempts + 1, carry_json: JSON.stringify({ ...carried, worked, body }) });
+      return patch({ status: again ? 'waiting' : 'off', opens_at: iso(opens), start_at: again ? iso(opens + GRACE_MS) : null, attempts: row.attempts + 1, carry_json: JSON.stringify({ ...carried, sources, worked, body }) });
     }
     // Bought credits would pay for this turn. Only the person decides that.
     if (said?.credits && said.ordinary !== true && !byHand) return patch({ status: 'off' });
@@ -244,7 +244,7 @@ export class LimitWaits {
     if (!this.store.claimLimitWait(row.id)) return;
     this.armed.delete(row.id);
     const msg = { ...saved, ...(body ? { body } : {}), meta: { ...(saved.meta || {}), ...carried, _limit_wait: row.id, _limit_by_hand: Boolean(byHand), _limit_worked: Boolean(worked) } };
-    const res = this.host.start(st, msg, row.hop);
+    const res = this.host.start(st, msg, row.hop, sources);
     patch(res?.queued ? { run_id: res.run_id, attempts: row.attempts + 1 } : { status: 'waiting' });
   }
 }

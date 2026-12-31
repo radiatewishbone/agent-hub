@@ -435,7 +435,7 @@ export class RunnerManager {
         message: (seq) => this.db.getMessage(seq),
         blocked: (st, msg) => this.#limitWaitBlocked(st, msg),
         ask: (st) => this.#askPlanLimits(st),
-        start: (st, msg, hop) => this.#enqueue(st, msg, hop),
+        start: (st, msg, hop, sources) => this.#enqueue(st, msg, hop, { sources }),
         changed: () => { if (!this.closed) { this.#broadcastAgents(); this.runtime.onWaitsChanged?.(); } },
       },
     });
@@ -559,10 +559,10 @@ export class RunnerManager {
   /** Holds the agent and keeps the newest question of a person, so it can still be answered after the sign-in. */
   #pauseForSignIn(st, reason, trigger) {
     const asked = [trigger, ...st.queue].filter((q) => q?.msg?.seq);
-    const { msg, hop } = asked.findLast((q) => this.#isHumanSender(q.msg)) || asked[0] || {};
+    const { msg, hop, sources } = asked.findLast((q) => this.#isHumanSender(q.msg)) || asked[0] || {};
     st.authPaused = true;
     st.authPausedReason = reason;
-    st.signIn = { at: Date.now(), watched: true, question: msg ? { msg, hop } : null };
+    st.signIn = { at: Date.now(), watched: true, question: msg && !sources.some(s => s.queueEdit) ? { msg, hop, sources } : null };
     this.signInAnswers.delete(this.#loginKey(st.config));
     this.#cancelQueue(st, { error: reason });
     this.#syncAgentRow(st.config, 'offline', st);
@@ -592,7 +592,7 @@ export class RunnerManager {
     this.#clearAuthPause(st, { resetBreaker: true, broadcast: true });
     const { question } = held;
     if (!question || this.db.getMessage(question.msg.seq)?.deleted_at || this.#blockReasonFor(st, question.msg)) return;
-    this.#enqueue(st, question.msg, question.hop);
+    this.#enqueue(st, question.msg, question.hop, { sources: question.sources });
   }
 
   /** A person asks an agent that is not signed in. True when it may try again now; false when it answers as soon as it is signed in. */
@@ -600,7 +600,7 @@ export class RunnerManager {
     const st = this.agents.get(id);
     if (!st?.signIn) return false;
     if (!st.signIn.watched) return this.#clearAuthPause(st, { resetBreaker: true, broadcast: true });
-    Object.assign(st.signIn, { at: Date.now(), question: { msg, hop: 0 } });
+    Object.assign(st.signIn, { at: Date.now(), question: { msg, hop: 0, sources: this.#requestSources(msg, id) } });
     this.#recheckSignIn(st).finally(() => this.#watchSignIns());
     return false;
   }
@@ -1540,24 +1540,34 @@ export class RunnerManager {
 
   updateQueuedTurn(agentId, itemId, { text, mode, overrides } = {}) {
     const { st, idx, item } = this.#findQueueItem(agentId, itemId);
+    const nextMode = mode === undefined ? item.mode : String(mode).trim().toLowerCase();
+    if (!['queue', 'steer'].includes(nextMode)) throw new RunnerHttpError(400, "queue mode must be 'queue' or 'steer'");
+    const clean = String(text ?? '').trim();
     if (text !== undefined) {
-      const clean = String(text ?? '').trim();
       if (!clean) throw new RunnerHttpError(400, 'queued turn text cannot be empty');
       if (clean.length > 20000) throw new RunnerHttpError(400, 'queued turn text exceeds 20000 characters');
-      item.overrideText = clean;
-      item.msg = { ...item.msg, body: clean };
+    }
+    // Keep only a marker. A later retry from the room would silently restore
+    // the original text or folder, even if this item joined another run.
+    if ((text !== undefined && clean !== item.msg.body) || overrides !== undefined) {
+      const sources = item.sources.map(s => ({ ...s, queueEdit: true }));
+      this.store.updateRun(item.run.id, { source_json: JSON.stringify(sources), block_code: 'queue_edited' });
+      item.sources = sources;
+      if (text !== undefined) {
+        item.overrideText = clean;
+        item.msg = { ...item.msg, body: clean };
+      }
+      if (overrides !== undefined) {
+        item.overrides = overrides && typeof overrides === 'object' ? { ...overrides } : null;
+        item.msg = { ...item.msg, meta: { ...item.msg.meta, overrides: item.overrides, turn_overrides: null } };
+      }
       this.#endCarried(st, [item]);
     }
-    if (mode !== undefined) {
-      const m = String(mode).trim().toLowerCase();
-      if (m !== 'queue' && m !== 'steer') throw new RunnerHttpError(400, "queue mode must be 'queue' or 'steer'");
-      item.mode = m;
-      if (m === 'steer' && idx > 0) {
-        st.queue.splice(idx, 1);
-        st.queue.unshift(item);
-      }
+    item.mode = nextMode;
+    if (mode !== undefined && nextMode === 'steer' && idx > 0) {
+      st.queue.splice(idx, 1);
+      st.queue.unshift(item);
     }
-    if (overrides !== undefined) item.overrides = overrides && typeof overrides === 'object' ? { ...overrides } : null;
     if (item.mode === 'steer') {
       item.refusedBy = null;
       this.#steerWaiting(st);
@@ -2100,7 +2110,7 @@ export class RunnerManager {
   #requirePendingRelay(id) {
     const cleanId = String(id || '').trim();
     if (!cleanId) throw new RunnerHttpError(400, 'relay id is required');
-    const existing = typeof this.db.getPendingRelay === 'function' ? this.db.getPendingRelay(cleanId) : null;
+    const existing = typeof this.db.getPendingRelay === 'function' ? this.db.getPendingRelay(cleanId, { includeSource: true }) : null;
     if (!existing) throw new RunnerHttpError(404, `Pending relay '${cleanId}' not found`);
     if (existing.status !== 'pending') throw new RunnerHttpError(409, `Relay '${cleanId}' is already '${existing.status}'`);
     return { cleanId, existing };
@@ -2117,14 +2127,25 @@ export class RunnerManager {
     const { cleanId, existing } = this.#requirePendingRelay(id);
     const st = this.#requireAgent(existing.target_agent);
     if (!st.config.enabled) throw new RunnerHttpError(409, `managed agent '${existing.target_agent}' is disabled`);
+    const sourceMsg = this.db.getMessage(existing.source_seq);
+    const stamp = this.#source(existing.source_seq, existing.channel, st.config.id, existing.source_stamp == null);
+    if (!stamp || sourceMsg.sender !== existing.from_agent || sourceMsg.body !== existing.original_body ||
+        !this.#isAllowedByChannelRoster(st, existing.channel) || !this.db.isAgentAllowedInChannel(existing.channel, existing.from_agent) ||
+        (existing.source_stamp != null && existing.source_stamp !== this.#relayStamp(st, sourceMsg, stamp))) {
+      throw new RunnerHttpError(409, 'Relay source or participant changed. Drop it and request a fresh message.');
+    }
     const relay = this.#resolveRelay(cleanId, { status: 'approved', edited_body: typeof edited_body === 'string' ? edited_body.trim() : '' });
-    const sourceMsg = relay.source_seq && typeof this.db.getMessage === 'function' ? this.db.getMessage(relay.source_seq) : null;
     const dispatchMsg = {
       ...(sourceMsg ? { reply_to: sourceMsg.reply_to ?? null, kind: sourceMsg.kind || 'chat', subject: sourceMsg.subject || '', files: sourceMsg.files || [] } : {}),
       seq: relay.source_seq, channel: relay.channel, sender: relay.from_agent, body: relay.edited_body || relay.original_body,
       meta: { ...(sourceMsg?.meta && typeof sourceMsg.meta === 'object' ? sourceMsg.meta : {}), hop: relay.hop, relay_approved: true, relay_id: relay.id },
     };
-    const enq = this.#enqueue(st, dispatchMsg, relay.hop);
+    const sources = this.#requestSources(dispatchMsg, st.config.id);
+    // An edited approval is valid for this dispatch only, like a queue edit.
+    if (dispatchMsg.body !== relay.original_body) {
+      for (const source of sources) source.queueEdit = true;
+    }
+    const enq = this.#enqueue(st, dispatchMsg, relay.hop, { sources });
     return { ok: true, relay, run_id: enq?.run_id || null };
   }
 
@@ -2215,11 +2236,15 @@ export class RunnerManager {
     return null;
   }
 
+  #relayStamp(st, msg, stamp = this.#source(msg.seq, msg.channel, st.config.id)) {
+    return hash([stamp, this.db.currentInstanceUid(msg.sender), st.config.uid]);
+  }
+
   #maybeQueueRelay(st, msg, hop) {
     if (typeof this.db.createPendingRelay !== 'function') return null;
     const relay = this.db.createPendingRelay({
       channel: msg.channel, source_seq: msg.seq, from_agent: msg.sender,
-      target_agent: st.config.id, original_body: msg.body || '', hop,
+      target_agent: st.config.id, original_body: msg.body || '', hop, source_stamp: this.#relayStamp(st, msg),
     });
     this.#broadcast('relay_pending', { relay, channel: relay.channel }, true);
     return relay;
@@ -2366,8 +2391,39 @@ export class RunnerManager {
     return st.recentRuns.length >= LIMITS.rateMaxRuns ? 'rate_limited' : st.queue.length >= LIMITS.queue ? 'queue_full' : '';
   }
 
+  // Queue edits change what we send, never the identity of the room request.
+  // A reply depends on its thread starter too. Channel names can change in place.
+  #source(seq, channel, agent, legacy = false) {
+    const part = m => {
+      if (!m || m.deleted_at || m.channel !== channel || (legacy && m.edited_at) || this.db.isMessageHiddenForViewer(m, agent)) return null;
+      return [m.id, m.seq, m.sender, m.edited_at, m.kind, m.subject, m.body, m.files, m.reply_to,
+        m.meta?.intent, m.meta?.revision, m.meta?.attachments, m.meta?.screenshot_count, m.proposal_status, m.proposal_decision_note];
+    };
+    const msg = this.db.getMessage(seq);
+    const request = part(msg);
+    const root = msg?.reply_to && part(this.db.getMessage(msg.reply_to));
+    return request && (!msg.reply_to || root) ? hash([request, root]) : null;
+  }
+
+  // Capture the request before Auto-Wake waits for another client to answer.
+  wakeSource(msg, agent) {
+    const stamp = this.#source(msg.seq, msg.channel, agent);
+    return stamp && hash([stamp, this.db.currentInstanceUid(msg.sender)]);
+  }
+
+  #requestSources(msg, agent) {
+    return msg.seq ? [{ seq: msg.seq, stamp: this.#source(msg.seq, msg.channel, agent) }] : [];
+  }
+
+  #currentSources(sources, channel, agent) {
+    return sources.every(({ seq, stamp }) => {
+      const current = this.#source(seq, channel, agent, stamp === undefined);
+      return current && (stamp === undefined || current === stamp);
+    });
+  }
+
   /** `overheard`: this AI hears everything in the room, and the message is for somebody else. */
-  #enqueue(st, msg, hop, { overheard = false } = {}) {
+  #enqueue(st, msg, hop, { overheard = false, sources = null, dependencies = [] } = {}) {
     const reason = this.#queueFull(st);
     if (reason) {
       this.#notice(msg, reason === 'rate_limited'
@@ -2378,10 +2434,11 @@ export class RunnerManager {
     st.recentRuns.push(Date.now());
     this.hopPauses.delete(`${msg.channel}:${st.config.id}`);
     const followup = (st.current || st.ending) && msg.seq && this.#isHumanSender(msg) ? 'waiting' : '';
-    const run = this.store.createRun({ agent_id: st.config.id, instance_uid: st.config.uid, provider: st.config.provider, received_at: msg.created_at, channel: msg.channel, trigger_seq: msg.seq, hop, followup, outside: Boolean(this.#outside(msg)) });
+    sources ??= [...this.#requestSources(msg, st.config.id), ...dependencies];
+    const run = this.store.createRun({ sources, agent_id: st.config.id, instance_uid: st.config.uid, provider: st.config.provider, received_at: msg.created_at, channel: msg.channel, trigger_seq: msg.seq, hop, followup, outside: Boolean(this.#outside(msg)) });
     const rawOv = msg.meta?.overrides || msg.meta?.turn_overrides || null;
     const item = {
-      id: `q_${crypto.randomUUID().slice(0, 10)}`, msg, hop, run,
+      id: `q_${crypto.randomUUID().slice(0, 10)}`, msg, hop, run, sources,
       mode: String(msg.meta?.delivery_mode || msg.delivery_mode || '').toLowerCase() === 'steer' ? 'steer' : 'queue',
       overrides: rawOv && typeof rawOv === 'object' ? { ...rawOv } : null,
       overrideText: null, created_at: nowIso(),
@@ -2462,7 +2519,8 @@ export class RunnerManager {
     if (!ctx?.turnSent || ctx.session?.canSteer !== true || item.refusedBy === ctx) return false;
     if (ctx.interrupted || ctx.cancelRequested || ctx.requestingCancel || ctx.discardContext) return false;
     if (this.closed || this.paused || this.memoryPaused || st.deleted || this.db.getChannel(ctx.channel)?.archived) return false;
-    return this.#fits(st, ctx, item);
+    return this.#fits(st, ctx, item) && this.#currentSources(ctx.item.sources, ctx.channel, st.config.id) &&
+      this.#currentSources(item.sources, item.msg.channel, st.config.id);
   }
 
   /** Hands the running turn every waiting message that may join it, in order. */
@@ -2516,6 +2574,7 @@ export class RunnerManager {
     const steer = ctx?.steers.find((s) => s.item.run.id === id && !s.read);
     if (!steer) return;
     steer.read = true;
+    if (steer.item.sources.some(s => s.queueEdit)) this.store.updateRun(ctx.run_id, { block_code: 'queue_edited' });
     this.#followup(steer.item, { followup: 'read', joined_run: ctx.run_id, status: 'running' });
   }
 
@@ -3108,7 +3167,8 @@ export class RunnerManager {
       const history = this.db.readMessages({ channel: msg.channel, before_seq: msg.seq, limit: Math.min(200, c.contextMessages * 3) });
       // What people outside ask is not part of the room's talk, unless this message is about it.
       const apart = (m) => this.#outside(m) && (m.reply_to ?? m.seq) !== msg.reply_to;
-      const recent = this.db.filterMessagesForViewer(history, c.id).filter((m) => m.seq > since && m.sender !== c.id && !m.meta?.managed_notice && !(origin && m.meta?.imported) && !apart(m)).slice(-c.contextMessages);
+      const visible = this.db.filterMessagesForViewer(history, c.id).filter((m) => m.seq > since && m.sender !== c.id && !m.meta?.managed_notice && !(origin && m.meta?.imported) && !apart(m) && !m.deleted_at);
+      const recent = this.store.recentEvidence(c.uid, visible).slice(-c.contextMessages);
       if (recent.length) parts.push(`Recent messages in #${msg.channel} since your last reply:\n${recent.map((m) => fmt(m, 1200)).join('\n')}`);
     }
     if (msg.reply_to && !portableHandoff) {
@@ -3197,20 +3257,21 @@ export class RunnerManager {
   #notReopened(c, origin) {
     return `\`${c.id}\` could not reopen the ${origin.app} session, so it continues from the text above.`;
   }
-  #tryQuotaFailover(st, msg, hop, limit = null) {
-    if (msg?.meta?._agent_failover_used || msg?.meta?._agentFailoverUsed) return null;
+  #tryQuotaFailover(st, msg, hop, sources, limit = null) {
+    if (sources.some(s => s.queueEdit) || msg?.meta?._agent_failover_used || msg?.meta?._agentFailoverUsed) return null;
     const nextAgent = this.#pickFallbackAgent(st, msg.channel);
     if (!nextAgent) return null;
     const res = this.handoffRun({
       fromAgent: st.config.id, toAgent: nextAgent, channel: msg.channel, prompt: msg.body || '',
       triggerReason: 'quota_failover', replyTo: msg.reply_to ?? msg.seq ?? null, _agentFailoverUsed: true, hop,
       ...(limit ? { headline: `${limit.name} has used up its ${limit.label || 'plan'} limit, so @${nextAgent} takes over from @${st.config.id}.` } : {}),
-    });
+    }, sources);
     return res?.queued ? { nextAgent, res } : null;
   }
 
   async #runNext(st) {
-    if (st.queue.some((q) => q.carriedBy) && (this.paused || this.memoryPaused || !st.queue[0].carriedBy)) await this.#endCarried(st, st.queue);
+    if (st.queue.some(q => q.carriedBy && (this.paused || this.memoryPaused || !st.queue[0].carriedBy ||
+        !this.#currentSources(q.sources, q.msg.channel, st.config.id)))) await this.#endCarried(st, st.queue);
     if (this.closed || this.paused || this.memoryPaused || st.deleted || st.current || st.finalizing || st.precompacting || !st.queue.length) return;
     if (this.memoryConcurrencyCap != null && this.#activeRunCount() >= this.memoryConcurrencyCap && !st.queue[0].carriedBy) return;
     if (this.#codexBusy(st)) return;
@@ -3220,15 +3281,23 @@ export class RunnerManager {
     this.#broadcastQueue(st);
     const skipRun = (error, extra = {}) => {
       this.store.updateRun(run.id, { status: 'not_started', error, ...extra, ended_at: nowIso() });
+      if (extra.block_code === 'source_changed') this.limits.done(msg.meta?._limit_wait);
+      if (['source_changed', 'budget_paused'].includes(extra.block_code)) {
+        this.#broadcast('run_finished', { run_id: run.id, agent: st.config.id, channel: msg.channel, status: 'not_started', error }, true);
+      }
       this.#tellFollowup(item);
       this.#endCarried(st, [item]);
       this.#broadcastAgents();
       setImmediate(() => this.#runNext(st));
     };
+    const current = () => this.#currentSources(item.sources, msg.channel, st.config.id);
+    const changed = 'Source changed while waiting. Send a fresh request if still needed.';
     const failBudget = (errText, noticeBody, noticeKey) => {
+      if (!current()) return skipRun(errText + '. ' + changed, { error_kind: 'budget', block_code: 'source_changed' });
       let handedOff = false;
-      try { handedOff = Boolean(this.#tryQuotaFailover(st, msg, hop)); } catch { /* fall through */ }
-      if (!handedOff) this.#notice(msg, noticeBody, noticeKey);
+      try { handedOff = Boolean(this.#tryQuotaFailover(st, msg, hop, item.sources)); } catch { /* fall through */ }
+      if (handedOff) return skipRun(errText + '. Handed off to another agent.', { error_kind: 'budget', block_code: 'budget_handoff' });
+      this.#notice(msg, noticeBody, noticeKey);
       return skipRun(errText, { error_kind: 'budget', block_code: 'budget_paused' });
     };
 
@@ -3257,6 +3326,7 @@ export class RunnerManager {
         return failBudget(errText, `\`${st.config.id}\` did not start: ${errText}. Raise or clear its daily spending cap in Agents to continue.`, `${st.config.id}:budget`);
       }
     }
+    if (!current()) return skipRun(changed, { block_code: 'source_changed' });
     if (st.config.approvalMode === 'yolo' && st.config.yoloExpiresAt && Date.parse(st.config.yoloExpiresAt) <= Date.now()) {
       st.config = normalizeAgentConfig({ approvalMode: 'ask', id: st.config.id }, st.config);
       this.store.saveAgentConfig(st.config);
@@ -3384,6 +3454,12 @@ export class RunnerManager {
       }
       if (ctx.interrupted) {
         return this.#onTurnEnd(st, { ok: false, resultText: '', costUsd: 0, usage: null, sessionId: null, error: 'Interrupted by the human.', denials: [] });
+      }
+      if (!current()) {
+        if (item.carriedBy) await this.#endCarried(st, [item]);
+        if (st.current !== ctx) return;
+        ctx.sourceChanged = true;
+        return this.#onTurnEnd(st, { ok: false, error: changed });
       }
       if (item.carriedBy === session && session.adoptTurn(run.id)) {
         // Others that Claude Code took along are read in this turn, or carried on again.
@@ -3888,6 +3964,16 @@ export class RunnerManager {
       }
       if (ctx.telling) await ctx.telling;
       this.#expireRunApprovals(ctx, 'run ended', { keepQuestions: r.ok && !ctx.interrupted });
+      if (ctx.sourceChanged && !ctx.turnSent) {
+        const error = r.error;
+        this.limits.done(ctx.msg.meta?._limit_wait);
+        this.store.updateRun(ctx.run_id, { status: 'not_started', error, block_code: 'source_changed', ended_at: nowIso() });
+        this.live.delete(ctx.run_id);
+        this.db.touchAgent(c.id, 'online');
+        this.#broadcast('run_finished', { run_id: ctx.run_id, agent: c.id, channel: ctx.channel, status: 'not_started', error }, true);
+        this.#broadcastAgents();
+        return;
+      }
       const finalDiff = (r.diff ? summarizeUnifiedDiff(r.diff, { source: c.provider }) : null) || ctx.diff || null;
       const recordedDiff = !finalDiff && (r.ok || ctx.activity.length > 0) ? this.#recordFolder(ctx) : null;
 
@@ -3907,6 +3993,8 @@ export class RunnerManager {
       const limit = this.limits.hitBy(c, looksLikeLimit);
       if (limit) errInfo = classifyTurnError('usage limit reached');
       const wrote = limit ? withoutError(rawBody, errStr, r.resultText) : ctx.text.trim();
+      const sources = [ctx.item, ...ctx.steers.filter(s => s.read).map(s => s.item)].flatMap(item => item.sources);
+      const current = () => !sources.some(s => s.queueEdit) && this.#currentSources(sources, ctx.channel, c.id);
       const waitId = ctx.msg.meta?._limit_wait || '';
       const fatalAuth = !r.ok && !ctx.interrupted && errInfo?.kind === 'auth' && !ctx.startedAs; // else it says nothing about the sign-in it has now
       const turnModel = r.model || ctx.usageLive?.model || ctx.turnModel || c.model || '';
@@ -3925,7 +4013,7 @@ export class RunnerManager {
       };
 
       if (
-        !r.ok && ctx.reopening && !ctx.interrupted && !ctx.cancelRequested && !ctx.text.trim() &&
+        !r.ok && ctx.reopening && current() && !ctx.interrupted && !ctx.cancelRequested && !ctx.text.trim() &&
         !['auth', 'quota', 'rate_limit'].includes(errInfo?.kind) && REOPEN_FAILED.test(errStr)
       ) {
         this.db.setChannelOrigin(ctx.channel, { state: 'text', claimed_by: c.uid });
@@ -3934,15 +4022,17 @@ export class RunnerManager {
         this.store.clearSession(c.uid, ctx.channel);
         this.#notice(ctx.msg, this.#notReopened(c, ctx.origin), `${c.id}:origin`);
         this.#broadcast('run_finished', { run_id: ctx.run_id, agent: c.id, status: 'error', error: errStr, error_kind: errInfo.kind, fallback_retrying: turnModel || 'default', message_seq: null });
-        this.#enqueue(st, { ...ctx.msg, meta: { ...(ctx.msg.meta || {}), priority: 'front' } }, ctx.hop);
+        if (current()) this.#enqueue(st, { ...asked, meta: { ...(asked.meta || {}), priority: 'front' } }, ctx.hop, { sources });
         this.#broadcastAgents();
         return;
       }
       if (r.ok && ctx.reopening) this.db.setChannelOrigin(ctx.channel, { state: 'used', claimed_by: c.uid });
 
+      const canFallback = !r.ok && !ctx.interrupted && !ctx.cancelRequested && !wrote &&
+        !withoutError(rawBody, errStr, r.resultText) && current();
       // 1. Auto-fallback across configured fallbackModels before emitting failure
       if (
-        !r.ok && !ctx.interrupted && !ctx.cancelRequested && c.provider !== 'openai-compat' && !wrote && !limit?.wholePlan &&
+        canFallback && c.provider !== 'openai-compat' && !limit?.wholePlan &&
         errInfo && ['quota', 'rate_limit', 'model_unavailable'].includes(errInfo.kind) &&
         Array.isArray(c.fallbackModels) && c.fallbackModels.length
       ) {
@@ -3959,7 +4049,7 @@ export class RunnerManager {
               _fallback_from: ctx.fallbackFrom || turnModel || c.model || 'default',
               _fallback_reason: `${turnModel || 'default'} failed (${errInfo.kind}): ${errStr.slice(0, 120)}`,
             },
-          }, ctx.hop);
+          }, ctx.hop, { sources });
           this.#broadcastAgents();
           return;
         }
@@ -3967,7 +4057,7 @@ export class RunnerManager {
 
       // 2. Auto-failover across fallbackAgents once per turn
       if (
-        !r.ok && !ctx.interrupted && !ctx.cancelRequested && !wrote && errInfo && ['quota', 'rate_limit', 'budget'].includes(errInfo.kind) &&
+        canFallback && errInfo && ['quota', 'rate_limit', 'budget'].includes(errInfo.kind) &&
         Array.isArray(c.fallbackAgents) && c.fallbackAgents.length && !ctx.agentFailoverUsed
       ) {
         const nextAgent = this.#pickFallbackAgent(st, ctx.channel);
@@ -3975,7 +4065,7 @@ export class RunnerManager {
           Object.assign(st, { lastError: errStr, lastErrorKind: errInfo.kind, lastErrorAt: nowIso(), lastFailedRunId: ctx.run_id });
           failRecord(`@${c.id} failed (${errInfo.kind}); auto-failing over to @${nextAgent}`);
           try {
-            const fo = this.#tryQuotaFailover(st, asked, ctx.hop, limit);
+            const fo = this.#tryQuotaFailover(st, asked, ctx.hop, sources, limit);
             if (fo) {
               this.limits.done(waitId);
               if (!st.budgetPaused && !st.authPaused && c.enabled) this.db.touchAgent(c.id, 'online');
@@ -4022,7 +4112,7 @@ export class RunnerManager {
       }
 
       // What was written before the limit still goes to the room. The limit itself is said once.
-      const heir = limit && wrote && !ctx.agentFailoverUsed ? this.#pickFallbackAgent(st, ctx.channel) : null;
+      const heir = limit && wrote && current() && !ctx.agentFailoverUsed ? this.#pickFallbackAgent(st, ctx.channel) : null;
       const toldAt = limit ? this.limits.toldAt(c.uid, ctx.channel, waitId) : null;
       const told = toldAt && !this.db.getMessage(toldAt)?.deleted_at ? toldAt : null;
       if (limit) {
@@ -4035,7 +4125,7 @@ export class RunnerManager {
 
       if (fatalAuth) {
         const reason = errStr.slice(0, 200);
-        this.#pauseForSignIn(st, reason, { msg: asked, hop: ctx.hop });
+        this.#pauseForSignIn(st, reason, { msg: asked, hop: ctx.hop, sources });
         await this.#stopAllSessions(st).catch(() => {});
         this.store.clearSession(c.uid, ctx.channel);
         if (ctx.reopening) this.db.setChannelOrigin(ctx.channel, { state: 'linked', claimed_by: c.uid });
@@ -4201,14 +4291,14 @@ export class RunnerManager {
       }
 
       let heirStarted = false;
-      if (heir && !this.closed) {
-        try { heirStarted = Boolean(this.#tryQuotaFailover(st, asked, ctx.hop, limit)); } catch (err) { this.#pushLog(st, 'warning', `quota failover to @${heir} failed: ${err?.message || err}`); }
+      if (heir && !this.closed && current()) {
+        try { heirStarted = Boolean(this.#tryQuotaFailover(st, asked, ctx.hop, sources, limit)); } catch (err) { this.#pushLog(st, 'warning', `quota failover to @${heir} failed: ${err?.message || err}`); }
       }
-      if (limit && !heirStarted && ctx.msg.seq) {
+      if (limit && !heirStarted && ctx.msg.seq && current()) {
         const own = ctx.msg.meta || {};
         const carry = Object.fromEntries(['_handoff_context', '_handoff_from', '_handoff_reason', '_agent_failover_used'].filter((k) => own[k]).map((k) => [k, own[k]]));
         if (own._handoff_context || asked !== ctx.msg) carry.body = asked.body;
-        this.limits.hold(c, { msg: ctx.msg, hop: ctx.hop, waitId, noticeSeq: told ?? replySeq, worked: Boolean(wrote || ctx.activity.length), carry }, limit);
+        this.limits.hold(c, { sources, msg: ctx.msg, hop: ctx.hop, waitId, noticeSeq: told ?? replySeq, worked: Boolean(wrote || ctx.activity.length), carry }, limit);
       } else this.limits.done(waitId);
       if (r.ok) this.#askLimitsAfterTurn(st, false).catch(() => {});
 
@@ -4593,11 +4683,19 @@ export class RunnerManager {
     }
     if (run.joined_run) throw new RunnerHttpError(409, 'another run read this message; retry that one');
     if (!['not_started', 'interrupted', 'error'].includes(run.status)) throw new RunnerHttpError(409, `run is '${run.status}', not retryable`);
+    if (run.block_code === 'budget_handoff') throw new RunnerHttpError(409, 'Already handed off. Check the other agent’s run.');
     const st = this.#findAgentForRun(run);
-    if (!st) throw new RunnerHttpError(409, 'the agent that owned this run no longer exists');
-    const trigger = run.trigger_seq ? this.db.getMessage(run.trigger_seq) : null;
-    if (!trigger) throw new RunnerHttpError(409, 'the triggering message is gone');
-    const msg = withJoined(trigger, this.store.joinedSeqs(run.id).map((seq) => this.db.getMessage(seq)).filter((m) => m && !m.deleted_at));
+    if (!st || (run.instance_uid && run.instance_uid !== st.config.uid)) throw new RunnerHttpError(409, 'the agent that owned this run no longer exists');
+    const sources = this.store.runSources(run.id);
+    if (sources.some(s => s.queueEdit) || run.block_code === 'queue_edited') {
+      throw new RunnerHttpError(409, 'This request was edited in the queue. Send a fresh request with the intended text and settings.');
+    }
+    if (!run.trigger_seq || run.block_code === 'source_changed' || (run.status === 'not_started' && run.error_kind === 'cancelled') ||
+        !this.#currentSources(sources, run.channel, st.config.id)) {
+      throw new RunnerHttpError(409, 'The triggering message changed or is unavailable. Send a fresh request.');
+    }
+    const trigger = this.db.getMessage(run.trigger_seq);
+    const msg = withJoined(trigger, sources.filter(s => !s.dependency && s.seq !== trigger.seq).map(s => this.db.getMessage(s.seq)));
 
     const cleanModel = String(model || '').trim();
     const cleanEffort = String(effort || '').trim();
@@ -4614,9 +4712,10 @@ export class RunnerManager {
     const retryMsg = cleanModel || cleanEffort
       ? { ...msg, meta: { ...(msg.meta || {}), priority: 'front', overrides: { ...(msg.meta?.overrides || {}), ...overridePatch } } }
       : msg;
+    const enq = this.#enqueue(st, retryMsg, run.hop || 0, { sources });
+    if (!enq.ok) throw new RunnerHttpError(409, 'Retry was not queued: ' + enq.reason);
     this.store.updateRun(run.id, { status: 'retried' });
     this.limits.drop(st.config.uid, { seq: run.trigger_seq });
-    const enq = this.#enqueue(st, retryMsg, run.hop || 0);
     return {
       ok: true, run_id: enq?.run_id || null, agent: st.config.id,
       model: cleanModel || st.config.model || '', persisted: Boolean(persistModel && (cleanModel || cleanEffort)),
@@ -4967,7 +5066,7 @@ export class RunnerManager {
   handoffRun({
     fromAgent = '', toAgent = '', channel = 'general', prompt = '', maxChars = 16000, triggerReason = 'manual',
     replyTo = null, preview = false, expectedContext, compact = false, includeWork = true, _agentFailoverUsed = false, hop = 0, headline = '',
-  } = {}) {
+  } = {}, sources = []) {
     if (this.closed) throw new RunnerHttpError(409, 'RunnerManager is closed');
     const cleanTo = cleanHandle(toAgent);
     if (!cleanTo) throw new RunnerHttpError(400, 'to_agent is required');
@@ -5019,7 +5118,9 @@ export class RunnerManager {
         _handoff_from: cleanFrom || '', _handoff_reason: cleanReason, _agent_failover_used: Boolean(_agentFailoverUsed),
       },
     };
-    const enq = this.#enqueue(targetSt, dispatchMsg, isAutoFailover ? Number(hop || 0) : 0);
+    const enq = this.#enqueue(targetSt, dispatchMsg, isAutoFailover ? Number(hop || 0) : 0, {
+      dependencies: sources.map(s => ({ ...s, dependency: true })),
+    });
     const givesUp = enq?.queued && cleanFrom !== cleanTo && this.agents.get(cleanFrom);
     if (givesUp) {
       this.limits.drop(givesUp.config.uid, { channel: ch.name, thread: threadSeq });
