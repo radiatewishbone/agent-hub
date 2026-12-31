@@ -17,6 +17,9 @@ All notable changes to Utazora are documented here. It was called Agent Hub up t
 - **Plan and Build have a shortcut**: Alt+P, or your own keys. Tab in an empty message box moves on again, as everywhere else.
 
 ### Fixed
+- **What Claude costs**: Each answer was booked with everything that the conversation had cost so far, so a spending limit could stop an AI far too early. Now each answer counts once.
+- **Who is in the room**: An AI was also told about others that you had removed from the room.
+- **Handing off to a busy AI**: When its queue is full, the room no longer says that it took over.
 - **Background jobs after a crash**: When Utazora ended suddenly and a job is still running, it no longer starts a second copy. The Board asks you to look first. When nothing is left of the job, it comes back by itself as before.
 - **Rewind in two windows**: When you take messages back, they are gone from every open window at once.
 - **A room with an underscore in its name**, as Docker Compose makes them, can be reached from the command line too.

@@ -343,6 +343,40 @@ suite('a message to an agent that is working', { concurrency: 5 }, () => {
     assert.match(ends[1].error, /did not start on this message/);
   });
 
+  test('A turn costs what it added to the running total of Claude Code, also after a restart', async (t) => {
+    const costs = async (opts) => {
+      const session = new ClaudeSession({ config: { approvalMode: 'ask' }, command: { file: process.execPath, prefixArgs: [FAKE_CLAUDE] }, env: process.env, ...opts });
+      t.after(() => session.stop());
+      const ends = [];
+      session.on('turn_end', (end) => ends.push(end.costUsd));
+      for (let i = 1; i < 4; i++) {
+        session.sendTurn(`turn ${i}`);
+        await until(() => ends.length === i, `turn ${i}`);
+      }
+      return ends.map((usd) => Number(usd.toFixed(4)));
+    };
+    assert.deepEqual(await costs(), [0.0012, 0.0012, 0.0012]);
+    // The first total of a resumed conversation has all that it cost before. That turn is estimated from its tokens.
+    const [first, ...later] = await costs({ resumeSessionId: 'earlier' });
+    assert.ok(first < 0.01, `${first}`);
+    assert.deepEqual(later, [0.0012, 0.0012]);
+  });
+
+  test('An AI hears only of those who may enter the room, and a full queue takes no handoff', async (t) => {
+    const r = await room(t, { env: NEW_CLAUDE });
+    for (const id of ['cc', 'dd', 'gone']) await r.agent({ id });
+    r.hub.db.setChannelMember('general', 'gone', 'kick');
+    await r.ended(await r.say('@cc hello'));
+    const [{ text }] = r.prompts();
+    assert.match(text, /Others in the room: [^\n]*@dd/);
+    assert.doesNotMatch(text, /@gone/);
+    r.runner.agents.get('dd').recentRuns = Array(8).fill(Date.now());
+    const before = r.hub.db.getLatestSeq();
+    const res = await r.owner('POST', '/api/runner/handoff', { channel: 'general', from_agent: 'cc', to_agent: 'dd', prompt: 'go on' });
+    assert.equal(res.status, 409);
+    assert.equal(r.hub.db.getLatestSeq(), before, 'the room does not say that dd took over');
+  });
+
   test('A message joins only a turn with the same thread, folder, model and rights', async (t) => {
     const r = await room(t, { env: NEW_CLAUDE });
     await r.agent({ id: 'cc' });

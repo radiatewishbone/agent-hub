@@ -97,8 +97,10 @@ async function streamText(text, delayMs = 0) {
   return true;
 }
 
+// Like the real one: a running total, which a resumed conversation starts with what it cost before.
+let spent = flag('--resume') ? 0.5 : 0;
 function result(text, isError = false) {
-  out({ type: 'result', subtype: isError ? 'error_during_execution' : 'success', is_error: isError, result: text, session_id: sessionId, total_cost_usd: 0.0012, usage: { input_tokens: 12, output_tokens: 7 }, permission_denials: [], ...named() });
+  out({ type: 'result', subtype: isError ? 'error_during_execution' : 'success', is_error: isError, result: text, session_id: sessionId, total_cost_usd: (spent += 0.0012), usage: { input_tokens: 12, output_tokens: 7 }, permission_denials: [], ...named() });
 }
 
 async function handleTurn(fullText) {
