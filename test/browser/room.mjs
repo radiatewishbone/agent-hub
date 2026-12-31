@@ -889,6 +889,17 @@ async function prepareReview({ page, db, url }) {
   return git;
 }
 
+async function toolbarNames(room) {
+  const { page } = room;
+  await prepareReview(room);
+  await page.getByRole('status', { name: 'Connection status' }).waitFor();
+  const button = name => page.getByRole('button', { name, exact: true }).waitFor();
+  await button(await page.locator('#versionBadge').getAttribute('title'));
+  await button(`Open command palette ${await page.locator('#cmdPaletteKey').innerText()}`);
+  await button('Git Diff 2');
+  await button(`Show or hide the people in this room ${await page.locator('#onlineCountPill').innerText()}`);
+}
+
 async function keyboardReview(room) {
   const { page } = room;
   await prepareReview(room);
@@ -2198,6 +2209,7 @@ for (const engine of [chromium, webkit].filter((e) => !process.env.ROOM_BROWSER 
   test(`${engine.name()} • keep unsent text in the room it was typed in`, { timeout: 35_000 },
     t => withRoom(t, engine, unsentText, 'full', { runnersEnabled: true }));
   test(`${engine.name()} • write to the room next to the browser panel`, t => withRoom(t, engine, browserBesideChat, 'full'));
+  test(`${engine.name()} • include visible values in toolbar names`, t => withRoom(t, engine, toolbarNames, 'full'));
   test(`${engine.name()} • review changes by keyboard`, t => withRoom(t, engine, keyboardReview, 'full'));
   test(`${engine.name()} • review changes file by file, stage one and commit it`, t => withRoom(t, engine, reviewAndCommit, 'full'));
   test(`${engine.name()} • merge only the commits that were on screen`, { timeout: 45_000 }, t => withRoom(t, engine, mergeWhatWasShown, 'full'));

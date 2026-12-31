@@ -2242,7 +2242,9 @@ function applyVersionBadge(version) {
   state.serverVersion = clean;
   const label = `v${clean}`;
   setText('versionBadge', label);
-  $('versionBadge')?.setAttribute('title', t('About Utazora {version}', { version: label }));
+  const about = t('About Utazora {version}', { version: label });
+  $('versionBadge')?.setAttribute('title', about);
+  $('versionBadge')?.setAttribute('aria-label', about);
   setText('settingsAboutVersion', label);
   if (isNewVersion(window.localStorage, clean) && !isTeammateSession()) showUpdateRow(t('Updated to {version}. See what’s new', { version: clean }));
 }

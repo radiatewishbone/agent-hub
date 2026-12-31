@@ -26,7 +26,7 @@
         <div class="brand-mark">
           <img class="brand-mark-svg" src="/favicon.svg" alt="" width="24" height="24" />
           <span id="hubNameEl" class="brand-title is-wordmark">Utazora</span>
-          <span id="connIndicator" class="conn-indicator conn-connecting" title="Connecting…" aria-label="Connection status"><span class="conn-dot" aria-hidden="true"></span><span id="connStatusText" class="conn-label">Syncing</span></span>
+          <span id="connIndicator" role="status" class="conn-indicator conn-connecting" title="Connecting…" aria-label="Connection status"><span class="conn-dot" aria-hidden="true"></span><span id="connStatusText" class="conn-label">Syncing</span></span>
         </div>
         <button type="button" id="versionBadge" class="brand-ver-btn" title="About Utazora" aria-label="About Utazora">v…</button>
       </div>
@@ -142,7 +142,7 @@
           <button type="button" id="sidebarSettingsBtn" data-owner-only="1" class="ghost-icon-btn" title="Settings (Ctrl+,)" aria-label="Open settings">
             <span data-icon="settings"></span>
           </button>
-          <button type="button" id="cmdPaletteBtn" class="ghost-icon-btn" title="Command palette (Ctrl+K)" aria-label="Open command palette">
+          <button type="button" id="cmdPaletteBtn" aria-labelledby="cmdPaletteBtn cmdPaletteKey" class="ghost-icon-btn" title="Command palette (Ctrl+K)" aria-label="Open command palette">
             <span class="kbd-mini" id="cmdPaletteKey" data-keys="mod+k">Ctrl+K</span>
           </button>
         </div>
@@ -208,9 +208,9 @@
             <span id="relayModeLabel">Relay: Auto</span>
           </button>
 
-          <button type="button" id="diffToggleBtn" data-owner-only="1" class="topbar-ghost-btn chat-only desktop-topbar-tool hidden" data-dev-only="1" title="Git diff: review, comment, commit or open a PR (Ctrl+Shift+D)" aria-label="Git diff">
+          <button type="button" id="diffToggleBtn" aria-labelledby="diffToggleBtn diffLabel diffCountPill" data-owner-only="1" class="topbar-ghost-btn chat-only desktop-topbar-tool hidden" data-dev-only="1" title="Git diff: review, comment, commit or open a PR (Ctrl+Shift+D)" aria-label="Git">
             <span data-icon="gitDiff"></span>
-            <span class="hide-narrow">Diff</span>
+            <span id="diffLabel" class="hide-narrow">Diff</span>
             <span id="diffCountPill" class="mini-count hidden"></span>
           </button>
 
@@ -255,7 +255,7 @@
         <div class="topbar-end">
           <button type="button" id="sideRoomsBtn" class="ghost-icon-btn topbar-ghost-btn chat-only" aria-haspopup="menu" aria-pressed="false" title="Rooms side by side" aria-label="Rooms side by side"><span data-icon="columns"></span></button>
           <button type="button" id="filesBtn" data-owner-only="1" class="ghost-icon-btn topbar-ghost-btn" title="Files of this project (Ctrl+P)" aria-label="Files"><span data-icon="folder"></span></button>
-          <button type="button" id="rosterToggleBtn" class="ghost-icon-btn topbar-ghost-btn roster-toggle-all" title="Show or hide the people in this room" aria-label="Show or hide the people in this room">
+          <button type="button" id="rosterToggleBtn" aria-labelledby="rosterToggleBtn onlineCountPill" class="ghost-icon-btn topbar-ghost-btn roster-toggle-all" title="Show or hide the people in this room" aria-label="Show or hide the people in this room">
             <span data-icon="users"></span>
             <span id="onlineCountPill" class="mini-count"></span>
           </button>
