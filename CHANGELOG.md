@@ -29,7 +29,7 @@ All notable changes to Utazora are documented here. It was called Agent Hub up t
 - **The Edit button under Settings, Safety & Approvals** was broken into pieces in Russian, Chinese and other languages.
 - **Git says when it did not work**: A push that Git refuses was shown as "Pushed branch to remote". Now you see the refusal, and the list of changes is read again.
 - **Search on every computer**: On a Node.js without full-text search, a search for several words finds them again, and saving messages works.
-- **Live picture of the browser**: When the first picture does not come, it starts once more by itself. After a scroll or another quick change it no longer stays on the picture before.
+- **Live picture of the browser**: When the first picture does not come, it starts once more by itself. After a scroll or another quick change it no longer stays on the picture before. On a slow computer, what a closed browser leaves behind is cleared for longer.
 
 ## [0.7.2] - 2026-12-31
 

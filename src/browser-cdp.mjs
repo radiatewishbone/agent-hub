@@ -63,7 +63,7 @@ const dropProfile = async (dir) => {
     await drop();
     gone = fs.existsSync(dir) ? 0 : gone + 1;
   }
-  for (const ms of [1000, 3000, 9000]) setTimeout(drop, ms).unref?.();
+  for (const ms of [1000, 3000, 9000, 30_000, 90_000]) setTimeout(drop, ms).unref?.();
 };
 const isAlive = (pid) => { try { return process.kill(pid, 0); } catch (err) { return err.code === 'EPERM'; } };
 /** Profiles hold sign-ins. What a room left behind that was cut off goes with the next one. */

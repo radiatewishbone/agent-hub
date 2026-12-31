@@ -407,7 +407,7 @@ test('a page that asks something waits for the owner, or gets the harmless answe
   await r.hub.browserCdp.close();
   const left = () => fs.readdirSync(os.tmpdir()).filter((name) => name.startsWith(`agent-hub-cdp-${process.pid}-`));
   const files = () => left().map((name) => `${name}: ${fs.readdirSync(path.join(os.tmpdir(), name), { recursive: true }).slice(0, 12).join(' ')}`).join('\n');
-  await until(() => !left().length, () => `the profiles to be gone\n${files()}`, 20_000);
+  await until(() => !left().length, () => `the profiles to be gone\n${files()}`, 60_000); // A slow computer lets go of the files late.
 });
 
 test('an address may be short, and only pages of this computer open beside the chat', async () => {
