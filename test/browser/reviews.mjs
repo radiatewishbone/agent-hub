@@ -328,7 +328,7 @@ for (const engine of [chromium, webkit])
     const detail = page.locator('#tkDetail');
     const reconcile = detail.locator('[data-action=reconcile]');
     await reconcile.waitFor();
-    assert.match(await detail.locator('.tk-gate').textContent(), /Scope retained.*Expired — inspect/);
+    assert.match(await detail.locator('form > .tk-gate').textContent(), /Scope retained.*Expired — inspect/);
     const note = 'Checkout inspected and preserved';
     await detail.locator('textarea').fill(note);
     let warning;
