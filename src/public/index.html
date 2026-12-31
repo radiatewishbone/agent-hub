@@ -756,6 +756,11 @@
               <label class="sr-only" for="postChannelSelect">Post in</label>
               <select id="postChannelSelect" class="field-select compact hidden" title="Post in"></select>
 
+              <select id="intentSelect" aria-label="Attention" class="field-select compact">
+                <option value="">Normal delivery</option>
+                <option value="action">Request action</option>
+                <option value="information">Quiet information</option>
+              </select>
               <label class="sr-only" for="kindSelect" data-dev-only="1">Message category</label>
               <select id="kindSelect" class="field-select compact" data-dev-only="1" title="Message category">
                 <option value="chat">chat</option>
@@ -2188,6 +2193,7 @@
     </header>
     <div class="pf-body">
       <div id="pfWarning"></div>
+      <section aria-label="Message routing" id="pfRouting"></section>
       <section aria-label="Execution capacity" id="pfLive"></section>
       <section>
         <div class="pf-controls">

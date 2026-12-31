@@ -457,7 +457,7 @@ export class OpenAICompatSession extends EventEmitter {
           this.emit('tool', { id: tc.id, name: toolName, input: parsed.args, summary: summarizeToolInput(toolName, parsed.args), update });
           if (!parsed.ok) { failTool(tc.id, parsed.error, t0); continue; }
           try {
-            const result = await this.toolExecutor(toolName, parsed.args, { signal: ac.signal, toolCallId: tc.id });
+            const result = await this.toolExecutor(toolName, parsed.args, { signal: ac.signal, toolCallId: tc.id, origin: turnOpts.origin });
             const serialized = serializeToolResult(leanResult(toolName, result));
             emitToolResult(this, { id: tc.id, ok: true, summary: summarizeToolResult(result), text: redactSecrets(serialized), durationMs: Date.now() - t0 });
             messages.push({ role: 'tool', tool_call_id: tc.id, content: serialized });

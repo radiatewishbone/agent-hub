@@ -1456,7 +1456,11 @@ export function renderMessageHtml(
     const attrs = inThread ? '' : ` data-asks="${escHtml(ids.join(' '))}"${ids.some((id) => state.openAsks?.has(id)) ? ' hidden' : ''}`;
     return `${markdown(m.body.slice(0, -tail.length).trim())}<div${attrs}>${markdown(tail)}</div>`;
   };
-  const renderedBody = isBlindSealedReply ? sealedPlaceholder : `<div class="msg-body">${renderAsked(m, markdown, nameOf) || renderVerdict(m, markdown) || said()}</div>`;
+  const intentBadge = !m.deleted_at && m.meta?.intent
+    ? `<span class="mono-meta">${escHtml(m.meta.intent)}${m.meta.quiet ? ' · ' + escHtml(t('quiet')) : ''}</span>` : '';
+  const progress = !m.deleted_at && typeof m.meta?.progress === 'string'
+    ? `<details class="route-progress"><summary>${escHtml(t('Progress before final answer'))}</summary><pre>${escHtml(m.meta.progress)}</pre></details>` : '';
+  const renderedBody = isBlindSealedReply ? sealedPlaceholder : `${intentBadge}<div class="msg-body">${renderAsked(m, markdown, nameOf) || renderVerdict(m, markdown) || said()}</div>${progress}`;
   const bodyBlock = state.editingSeq === m.seq
     ? `<div class="inline-edit-box">
         <textarea class="field-textarea" data-edit-textarea="${m.seq}" rows="3">${escHtml(m.body)}</textarea>

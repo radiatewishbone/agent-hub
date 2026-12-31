@@ -1,6 +1,7 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
 import { chromium, webkit } from 'playwright';
+import { executeTool } from '../../src/mcp-core.mjs';
 import { runnerRoom, until } from '../helpers/runner-room.mjs';
 
 for (const engine of [chromium, webkit])
@@ -36,6 +37,7 @@ for (const engine of [chromium, webkit])
     assert.equal(waiting, 2, 'Performance is unavailable until the owner session loads');
     const btn = page.locator('#performanceBtn:enabled');
     await btn.waitFor();
+    await page.locator('#messageList [data-seq]').first().waitFor();
     const shutdown = { agent: 'retired', provider: 'claude', run: 'held-run' };
     const effects = { agent: 'departed', provider: 'claude', run: 'surviving-tools', effects: true };
     r.runner.stopping.add(shutdown);
@@ -143,4 +145,136 @@ for (const engine of [chromium, webkit])
     const cells = await table.getByRole('row').last().getByRole('cell').allTextContents();
     assert.deepEqual(cells, ['claude-haiku-4-5', (9999).toLocaleString(), '—', '—', '—']);
     assert.ok(await page.locator('.pf-body').evaluate((el) => el.scrollWidth <= el.clientWidth + 1));
+  });
+
+for (const engine of [chromium, webkit])
+  test(`${engine.name()} • routing controls, quiet composer, disclosure and rollback`, async (t) => {
+    const r = await runnerRoom();
+    t.after(r.close);
+    r.hub.runtime.postAndBroadcast({ sender: 'human', channel: 'general', body: 'Ready', wake: false });
+    const browser = await engine.launch();
+    t.after(() => browser.close());
+    const p = await browser.newPage({ viewport: { width: 1280, height: 960 } });
+    p.setDefaultTimeout(6500);
+    const errors = [];
+    p.on('pageerror', (e) => errors.push(e.message));
+    await p.request.post(r.url + '/api/auth/login', { data: { token: r.token } });
+    await p.addInitScript(() => {
+      localStorage.setItem('ahub_workspace_mode_v1', 'full');
+      localStorage.setItem('ahub_theme', 'dark');
+    });
+    await p.goto(r.url);
+    await p.locator('#messageList [data-seq]').getByText('Ready', { exact: true }).first().waitFor();
+    const click = (id) => p.locator('#' + id).click();
+    await click('performanceBtn');
+    await p.getByRole('dialog', { name: 'Performance', exact: true }).waitFor();
+    await click('pfMode-shadow');
+    await p.getByText('No managed decisions recorded yet.').waitFor();
+    await p.keyboard.press('Escape');
+    await click('composerOptionsBtn');
+    await p.selectOption('#intentSelect', 'information');
+    await p.fill('#msgInput', '@captain Checkpoint saved.');
+    await p.getByText(/Quiet · @captain/).waitFor();
+    await click('sendBtn');
+    await p.getByText('information · quiet', { exact: true }).first().waitFor();
+    assert.equal(r.runner.store.history().length, 0);
+    await p.fill('#msgInput', '@captain PHASE_SAMPLE');
+    if (!(await p.isVisible('#intentSelect'))) await click('composerOptionsBtn');
+    await p.selectOption('#intentSelect', 'action');
+    await click('sendBtn');
+    await p.getByText('Verified conclusion.', { exact: true }).first().waitFor();
+    await p.locator('.route-progress summary').first().click();
+    await p.locator('.route-progress pre').first().waitFor();
+    await p.reload();
+    await click('performanceBtn');
+    await click('pfRouteSummary');
+    await p
+      .getByText(/Actual: quiet/)
+      .first()
+      .waitFor();
+    const panel = p.locator('#pfRouting');
+    const checkWidth = async () => {
+      assert.ok(await p.locator('.pf-body').evaluate((el) => el.scrollWidth <= el.clientWidth + 1));
+    };
+    await checkWidth();
+    await p.setViewportSize({ width: 390, height: 844 });
+    await p.evaluate(() => {
+      document.documentElement.dataset.theme = 'light';
+    });
+    await checkWidth();
+    p.once('dialog', (d) => d.accept());
+    await panel.getByRole('button', { name: 'Request action' }).click();
+    await panel.getByText(/owner request: queued/).waitFor();
+    assert.equal(r.runner.store.history().length, 2);
+    await p.locator('#pfMode-off').press('Enter');
+    await p.getByText(/Recording off/).waitFor();
+    assert.equal(r.hub.runtime.routing.mode, 'off');
+    const modeFocused = await p.locator('#pfMode-shadow:focus').count();
+    await panel.locator('.pf-audit summary').press('Enter');
+    assert.ok((await p.request.post(r.url + '/api/routing', { data: { mode: 'shadow' } })).ok());
+    await p.locator('#pfMode-shadow:disabled').waitFor();
+    const auditFocused = await panel.locator('.pf-audit[open] summary:focus').count();
+    assert.deepEqual({ modeFocused, auditFocused }, { modeFocused: 1, auditFocused: 1 });
+    assert.deepEqual(errors, []);
+  });
+
+for (const engine of [chromium, webkit])
+  test(`${engine.name()} • receipt actions keep keyboard focus on the same message`, async (t) => {
+    const r = await runnerRoom();
+    t.after(r.close);
+    r.hub.runtime.routing.setMode('shadow');
+    const browser = await engine.launch();
+    t.after(() => browser.close());
+    const page = await browser.newPage({ viewport: { width: 390, height: 844 } });
+    page.setDefaultTimeout(5000);
+    await page.request.post(r.url + '/api/auth/login', { data: { token: r.token } });
+    await page.request.post(r.url + '/api/onboarding/dismiss', { data: {} });
+    for (const revision of ['first', 'second']) {
+      const data = { to: ['worker1'], intent: 'review', revision, body: 'Review ' + revision, wake: false };
+      assert.ok((await page.request.post(r.url + '/api/messages', { data })).ok());
+    }
+    r.runner.pause();
+    const tool = (id, name, args) => executeTool(r.hub.runtime, name, { channel: 'general', ...args }, id, null, { boundAgent: id });
+    const commit = 'a'.repeat(40);
+    const root = await tool('worker1', 'hub_post', { to: ['worker2'], intent: 'action', body: 'Review revision', revision: commit });
+    await tool('worker2', 'hub_post', { to: ['worker1'], intent: 'review', body: 'PASS', revision: commit,
+      terminal: true, reply_to: root.message.seq, delivery_mode: 'queue' });
+    await tool('worker1', 'hub_read');
+    await page.addInitScript(() => localStorage.setItem('ahub_workspace_mode_v1', 'full'));
+    await page.goto(r.url);
+    await page.locator('#mobileMenuBtn').press('Enter');
+    await page.locator('#performanceBtn:enabled').press('Enter');
+    await page.locator('#pfRouteSummary').press('Enter');
+    const terminal = page.locator('.pf-routes article').first();
+    const retire = terminal.getByRole('button', { name: 'Apply PASS and remove queued copy' });
+    let promptText;
+    page.once('dialog', prompt => { promptText = prompt.message(); return prompt.dismiss(); });
+    await retire.press('Enter');
+    assert.ok(promptText.includes(commit) && promptText.includes('cancels one unstarted turn'));
+    assert.equal(r.runner.listQueue('worker1').length, 1);
+    page.once('dialog', prompt => prompt.accept());
+    await retire.press('Enter');
+    await terminal.getByText(/queued copy removed/).waitFor();
+    assert.equal(r.runner.listQueue('worker1').length, 0);
+    assert.equal(await terminal.locator('[data-operation=view]:focus').count(), 1);
+    const row = page.locator('.pf-routes article').last();
+    const apply = row.locator('[data-operation=apply]');
+    await apply.focus();
+    page.on('dialog', (prompt) => prompt.accept());
+    await page.keyboard.press('Enter');
+    await row.locator('[data-operation=close]').waitFor();
+    assert.equal(await row.locator('[data-operation=close]:focus').count(), 1);
+    await page.keyboard.press('Enter');
+    await row.locator('[data-operation=close]').waitFor({ state: 'detached' });
+    assert.equal(await row.locator('[data-operation=view]:focus').count(), 1);
+
+    await page.evaluate(() => localStorage.setItem('ahub_language_v1', 'ja'));
+    await page.reload();
+    await page.locator('#mobileMenuBtn').press('Enter');
+    await page.locator('#performanceBtn:enabled').press('Enter');
+    await page.locator('#pfRouteSummary').press('Enter');
+    const view = row.getByRole('button', { name: 'メッセージを表示', exact: true });
+    assert.equal(await view.count(), 1);
+    await view.press('Enter');
+    await page.locator('#messageList [data-seq].highlight-flash').getByText('Review first', { exact: true }).waitFor();
   });

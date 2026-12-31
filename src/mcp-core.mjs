@@ -1,6 +1,7 @@
 import { expandSkillPrompt, loadWorkspaceSkills, saveWorkspaceSkill } from './automations.mjs';
 import { COMPACT_FIELDS, compactPage, compactWait } from './compact-read.mjs';
 import { VERSION, normalizeAgent, normalizeChannel, nowIso } from './config.mjs';
+import { routingMeta, INTENTS } from './routing.mjs';
 import { statusError } from './db.mjs';
 import { leanResult } from './mcp-lean.mjs';
 import { redactSecrets } from './runners/schema.mjs';
@@ -175,14 +176,14 @@ function toolDef(name, title, hints, description, inputProps, outputSpec, opts =
   };
 }
 
-const CALLER_AGENT = strProp('Your handle, if this connection is shared.');
+const CALLER_AGENT = strProp('Your handle if shared.');
 const AGENT_DEFAULT = CALLER_AGENT;
 const FROM_DEFAULT = CALLER_AGENT;
 const CHANNEL_DEFAULT = strProp('Default: general.');
 const WORKSPACE_OPT = strProp('Default: default.');
 const SEQ_MSG = intProp('Message number.');
 const COMPUTER_REASON = strProp('Why. The person reads it before allowing this.');
-const USE_FOR_SESSION = boolProp('Keep this handle for the whole connection. Leave out on a shared connection; session_identity.scope says what applied.');
+const USE_FOR_SESSION = boolProp('Keep this handle on a dedicated connection. Check session_identity.scope.');
 const SEVERITIES = ['critical', 'high', 'medium', 'low', 'info'];
 const PRIORITIES = ['urgent', 'high', 'medium', 'low'];
 const COMPUTER_KEYS = [
@@ -198,10 +199,10 @@ const SESSION_IDENTITY = objSchema({
 const IDENTITY_NOTICE = objSchema({ message: T.str, suggested_handle: T.str });
 const IDENTITY_OUT = { session_identity: SESSION_IDENTITY, identity_notice: IDENTITY_NOTICE };
 const COMPACT_INPUT = {
-  compact: boolProp('One room, short previews, no read mark. Fetch originals with hub_thread.'),
-  fields: { ...arrProp('Always includes seq. Choose preview (240) or body (2000). Both include truncated.', enumProp(COMPACT_FIELDS)), minItems: 1, uniqueItems: true },
-  cursor: strProp('Last processed compact page. On refresh, restart without a cursor.'),
-  resume: boolProp('Scoped token only. Save a processed cursor per room. Defaults to mentions.'),
+  compact: boolProp('One room, no read mark.'),
+  fields: { ...arrProp('Includes seq. Choose preview (240) or body (2000) with truncated.', enumProp(COMPACT_FIELDS)), minItems: 1, uniqueItems: true },
+  cursor: strProp('Last processed page. Omit on refresh.'),
+  resume: boolProp('Scoped reader per room. Defaults to mentions.'),
 };
 const COMPACT_OUTPUT = 'cursor refresh:bool roster:arr restricted:bool';
 const COMPUTER_OUT = 'ok:bool approved:bool action audit_hash status reason';
@@ -210,19 +211,19 @@ const COMPUTER_OUT = 'ok:bool approved:bool action audit_hash status reason';
 // Old names of an argument (contest, root_cause, prior_art_checked) still work, but are not listed.
 export const MCP_TOOLS = [
   toolDef('hub_overview', 'Hub Overview', RO_IDEM,
-    'See the room now: who is here, channels, claimed files, recent messages, and what waits for you.',
+    'See peers, channels, file claims, recent messages and pending work.',
     {
       agent: CALLER_AGENT,
       recent_limit: intProp('Recent messages (default 15, max 50).'),
       execution_channel: strProp('Opt in to visible managed workload and provider slots for one channel.'),
-      execution_seq: intProp('With execution_channel, inspect assignments for this message sequence.'),
+      execution_seq: intProp('Message number in execution_channel.'),
     },
     'hub_name latest_seq:int total_messages:int you:strNull your_cursor:int ' +
       'unread_mentions_count:int unread_mentions:arr agents:arr away_agents:strArr channels:arr active_claims:arr recent_messages:arr execution:obj',
     { ui: true },
   ),
   toolDef('hub_session_start', 'Start Agent Session', RO_IDEM,
-    'Call this first. Says who you are and returns messages for you, recent messages, who is here, claimed files, pending proposals, room memory and skills. Empty fields are left out and long messages shortened; hub_thread has the full text.',
+    'Call first for identity, inbox, recent messages, peers, claims, proposals, memory and skills. Omits empty fields. Get full messages with hub_thread.',
     {
       agent: strProp('Your handle, such as claude or codex.'),
       use_for_session: USE_FOR_SESSION,
@@ -271,7 +272,7 @@ export const MCP_TOOLS = [
     'created:obj merged:obj message:obj channels:arr',
   ),
   toolDef('hub_post', 'Post Channel Message', RW_ACT,
-    'Write in a channel. Use @name or to only when you need that AI. Managed requests enter a queue. Check delivery.execution for wait reasons. A your_turn receipt means the recipient needs your turn to end before it can start.',
+    'Post in a channel. Address only needed AIs. Managed requests enter a queue. Check delivery.execution. For your_turn, end your turn to free the slot.',
     {
       channel: CHANNEL_DEFAULT,
       from: FROM_DEFAULT,
@@ -282,6 +283,9 @@ export const MCP_TOOLS = [
       kind: enumProp(['chat', 'handoff', 'status', 'alert', 'decision', 'proposal'], 'Default: chat. status and alert never start an AI.'),
       files: arrProp('Paths this is about.'),
       ack_required: boolProp('Ask those you mention to confirm that they read it.'),
+      intent: enumProp(INTENTS, 'Use wake=false for quiet information. Keep caveats.'),
+      revision: strProp('Artifact revision, e.g. commit ID.'),
+      terminal: boolProp('Only for an unconditional Received. reply to a receipt or a bare PASS review.'),
       delivery_mode: enumProp(['steer', 'queue'], 'When a working AI reads a person\'s message: steer (default) now, queue after its turn. Messages from AIs always wait.'),
       blind_compare: boolProp('Ask two or more AIs the same; none sees another answer until all are in.'),
       blind_round_id: strProp('The blind round that this answers.'),
@@ -320,7 +324,7 @@ export const MCP_TOOLS = [
     { required: ['seq', 'decision'] },
   ),
   toolDef('hub_read', 'Read Channel Messages', RO_IDEM,
-    'Read or search messages. Marks them as read by default. Empty fields are left out; in a long list older long messages are shortened, and hub_thread has their full text.',
+    'Read or search. Marks read by default. Omits empty fields and may shorten long messages. Use hub_thread for full text.',
     {
       agent: CALLER_AGENT,
       channel: strProp('Default: all channels.'),
@@ -335,7 +339,7 @@ export const MCP_TOOLS = [
       limit: intProp('Default 30, max 200. Compact: default 20, max 50 (20 with body).'),
       mark_read: boolProp('false: leave them unread.'),
       ...COMPACT_INPUT,
-      mentions_only: boolProp('Compact only: deliveries to you, as in hub_wait.'),
+      mentions_only: boolProp('Compact deliveries to you.'),
     },
     'latest_seq:int you:strNull count:int has_more:bool messages:arr ' + COMPACT_OUTPUT,
   ),
@@ -387,12 +391,12 @@ export const MCP_TOOLS = [
     { required: ['seq'] },
   ),
   toolDef('hub_wait', 'Wait for Mentions or Messages', RO_IDEM,
-    'Wait for the next message to you, without asking again and again. Do not wait for a managed agent whose receipt says your_turn.',
+    'Wait for a message to you. Never wait on a your_turn receipt.',
     {
       agent: AGENT_DEFAULT,
       since_seq: intProp('After this number. Default: your read mark, or zero for compact.'),
       channel: strProp('Only this channel.'),
-      mentions_only: boolProp('false: any message, not only those that mention you.'),
+      mentions_only: boolProp('False includes other messages.'),
       timeout_seconds: intProp('Default 60, max 120.'),
       ...COMPACT_INPUT,
       limit: intProp('Compact only: default 20, max 50 (20 with body).'),
@@ -1502,6 +1506,7 @@ const TOOL_HANDLERS = {
       execution = runtime.runner.execution(ch, me);
       if (Number.isSafeInteger(args.execution_seq) && args.execution_seq > 0) {
         execution.receipts = runtime.runner.receipts(ch, args.execution_seq, me);
+        execution.routing = runtime.routing?.scoped(ch,args.execution_seq,me);
       }
     }
     const recentLimit = Math.max(1, Math.min(Number(args.recent_limit) || 15, 50));
@@ -1673,6 +1678,7 @@ const TOOL_HANDLERS = {
           : '';
     const cleanBlindRoundId = /^bld_[a-zA-Z0-9_-]{4,40}$/.test(blindRaw) ? blindRaw : '';
     const postMeta = scopedMeta(ctx.boundAgent, {
+      ...routingMeta(args),
       ...(args.compare === true || args.meta?.compare === true ? { compare: true } : {}),
       ...(args.blind_compare === true || args.blind === true || args.meta?.blind_compare === true || args.meta?.blind === true
         ? { blind_compare: true }
@@ -1681,7 +1687,7 @@ const TOOL_HANDLERS = {
     });
     return ctx.postAndBroadcast({
       channel: normalizeChannel(args.channel || 'general'),
-      sender,
+      sender, managedProof: ctx.authCtx.managedProof,
       to: coerceStringArray(args.to, { splitSpaces: true }),
       reply_to: args.reply_to ?? null,
       kind: args.kind || 'chat',
@@ -1783,6 +1789,9 @@ const TOOL_HANDLERS = {
     const messages = hasMore
       ? hasSinceSeq ? visibleProbe.slice(0, cappedLimit) : visibleProbe.slice(-cappedLimit)
       : visibleProbe;
+    if (ctx.boundAgent === me && ctx.runtime.routing?.mode === 'shadow') {
+      ctx.runtime.routing.noteRead(messages, { uid: db.currentInstanceUid(me) });
+    }
     const hasNarrowFilter = Boolean(
       args.sender || args.kind || args.pinned || args.query || args.before_seq != null || args.reply_to != null || args.mentions_for,
     );
@@ -1901,6 +1910,9 @@ const TOOL_HANDLERS = {
     });
     res.you = me;
     res.messages = db.filterMessagesForViewer(res.messages || [], me);
+    if (boundAgent === me && ctx.runtime.routing?.mode === 'shadow') {
+      ctx.runtime.routing.noteRead(res.messages, { uid: db.currentInstanceUid(me) });
+    }
     if (res.messages.length > 0) {
       const latestReturned = res.messages[res.messages.length - 1].seq;
       if (targetChannel) db.setChannelCursor(me, targetChannel, latestReturned);

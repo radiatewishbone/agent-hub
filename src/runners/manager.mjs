@@ -1949,10 +1949,12 @@ export class RunnerManager {
     return { ok: true, queue: this.#finishQueueEdit(st) };
   }
 
-  removeQueuedTurn(agentId, itemId) {
-    const { st, idx } = this.#findQueueItem(agentId, itemId);
+  removeQueuedTurn(agentId, itemId, applyReceipt) {
+    const { st, idx, item } = this.#findQueueItem(agentId, itemId);
+    // Persist first. A failed write must leave the request in memory too.
+    if (applyReceipt) applyReceipt();
+    else this.store.updateRun(item.run.id, { status: 'cancelled', error: 'removed from queue', ended_at: nowIso() });
     const [removed] = st.queue.splice(idx, 1);
-    this.store.updateRun(removed.run.id, { status: 'cancelled', error: 'removed from queue', ended_at: nowIso() });
     this.#tellFollowup(removed);
     this.#endCarried(st, [removed]);
     return { ok: true, removed: removed.id, queue: this.#finishQueueEdit(st) };
@@ -2485,6 +2487,8 @@ export class RunnerManager {
   approveRelay(id, { edited_body } = {}) {
     const { cleanId, existing } = this.#requirePendingRelay(id);
     const st = this.#requireAgent(existing.target_agent);
+    if (existing.receipt_id != null && !this.runtime.routing?.currentCorrection(existing, st.config.uid))
+      throw new RunnerHttpError(409, 'Routing receipt changed or unavailable');
     if (!st.config.enabled) throw new RunnerHttpError(409, `managed agent '${existing.target_agent}' is disabled`);
     const sourceMsg = this.db.getMessage(existing.source_seq);
     const stamp = this.#source(existing.source_seq, existing.channel, st.config.id, existing.source_stamp == null);
@@ -2494,10 +2498,11 @@ export class RunnerManager {
       throw new RunnerHttpError(409, 'Relay source or participant changed. Drop it and request a fresh message.');
     }
     const relay = this.#resolveRelay(cleanId, { status: 'approved', edited_body: typeof edited_body === 'string' ? edited_body.trim() : '' });
+    const sourceMeta = relay.receipt_id != null ? this.runtime.routing.correctionMeta(sourceMsg) : sourceMsg?.meta;
     const dispatchMsg = {
       ...(sourceMsg ? { reply_to: sourceMsg.reply_to ?? null, kind: sourceMsg.kind || 'chat', subject: sourceMsg.subject || '', files: sourceMsg.files || [] } : {}),
       seq: relay.source_seq, channel: relay.channel, sender: relay.from_agent, body: relay.edited_body || relay.original_body,
-      meta: { ...(sourceMsg?.meta && typeof sourceMsg.meta === 'object' ? sourceMsg.meta : {}), hop: relay.hop, relay_approved: true, relay_id: relay.id },
+      meta: { ...(sourceMeta && typeof sourceMeta === 'object' ? sourceMeta : {}), hop: relay.hop, relay_approved: true, relay_id: relay.id },
     };
     const sources = this.#requestSources(dispatchMsg, st.config.id);
     // An edited approval is valid for this dispatch only, like a queue edit.
@@ -2600,17 +2605,17 @@ export class RunnerManager {
     return hash([stamp, this.db.currentInstanceUid(msg.sender), st.config.uid]);
   }
 
-  #maybeQueueRelay(st, msg, hop) {
+  #maybeQueueRelay(st, msg, hop, receipt_id) {
     if (typeof this.db.createPendingRelay !== 'function') return null;
     const relay = this.db.createPendingRelay({
       channel: msg.channel, source_seq: msg.seq, from_agent: msg.sender,
-      target_agent: st.config.id, original_body: msg.body || '', hop, source_stamp: this.#relayStamp(st, msg),
+      target_agent: st.config.id, original_body: msg.body || '', hop, receipt_id, source_stamp: this.#relayStamp(st, msg),
     });
     this.#broadcast('relay_pending', { relay, channel: relay.channel }, true);
     return relay;
   }
 
-  wakeAgent(id, msg) {
+  wakeAgent(id, msg, receiptId) {
     if (this.closed || !msg || msg.deleted_at) return { ok: false, queued: false, reason: 'closed' };
     const st = this.#requireAgent(id);
     if (this.paused) return { ok: false, queued: false, reason: 'runners_paused' };
@@ -2628,7 +2633,7 @@ export class RunnerManager {
       return { ok: false, queued: false, reason: 'max_hops_reached' };
     }
     if (!isManualWake && msg.meta?.relay_approved !== true && !this.#isHumanSender(msg) && this.db.getChannelRelayMode?.(msg.channel) === 'review') {
-      const relay = this.#maybeQueueRelay(st, msg, hop);
+      const relay = this.#maybeQueueRelay(st, msg, hop, receiptId);
       if (relay) return { ok: true, queued: false, status: 'pending_relay', relay_id: relay.id };
     }
     return this.#enqueue(st, msg, hop);
@@ -2779,6 +2784,13 @@ export class RunnerManager {
 
   #requestSources(msg, agent) {
     return msg.seq ? [{ seq: msg.seq, stamp: this.#source(msg.seq, msg.channel, agent) }] : [];
+  }
+
+  ticketSource(run) {
+    const sources = this.store.runSources(run.id);
+    const [source] = sources;
+    if (sources.length !== 1 || source?.seq !== run.trigger_seq || !source.stamp || source.queueEdit) return null;
+    return this.#currentSources(sources, run.channel, run.agent_id) ? source.stamp : null;
   }
 
   #currentSources(sources, channel, agent) {
@@ -3211,7 +3223,7 @@ export class RunnerManager {
 
   #createInProcessToolExecutor(c) {
     const allowed = new Set(CURATED_HUB_TOOL_NAMES);
-    return async (rawName, args = {}, { signal } = {}) => {
+    return async (rawName, args = {}, { signal, origin } = {}) => {
       const requested = String(rawName || '').trim();
       const resolvedName = allowed.has(requested) ? requested : HUB_TOOL_ALIASES[requested] || '';
       if (!resolvedName || resolvedName === 'hub_wait' || resolvedName === 'hub_decide' || !allowed.has(resolvedName)) {
@@ -3232,7 +3244,14 @@ export class RunnerManager {
         }
       };
       try {
-        const data = await executeTool(this.runtime, resolvedName, args || {}, c.id, signal || null, { boundAgent: c.id });
+        const active = this.agents.get(c.id)?.current;
+        if (!origin || !active || origin.run !== active.run_id || origin.uid !== c.uid ||
+            origin.parent !== active.msg.seq || active.interrupted || signal?.aborted) {
+          throw new Error('Originating turn no longer active');
+        }
+        const data = await executeTool(this.runtime, resolvedName, args || {}, c.id, signal || null, {
+          boundAgent: c.id, managedProof: origin,
+        });
         recordTrace(true, Buffer.byteLength(JSON.stringify(data ?? null)), '');
         return data;
       } catch (err) {
@@ -3343,6 +3362,7 @@ export class RunnerManager {
       ? `Other agents may be running their own copy of this project. Unless told otherwise, start dev servers on port ${port} (also in AGENT_HUB_WORKTREE_PORT) instead of the project's default port.`
       : '';
     // Added here because #systemPrompt is hashed: a changed hash would drop every saved session.
+
     if (portText) systemPrompt += `\n\n${portText}`;
     if (st) {
       // Only Claude Code gets the instructions again when it resumes. The others learn a new port from their next message.
@@ -3638,7 +3658,7 @@ export class RunnerManager {
     if (everyone) parts.push(everyone);
     const roster = this.db
       .listAgents(this.runtime.getActiveWaiters())
-      .filter((a) => a.id !== c.id && a.id !== 'system' && a.status !== 'offline')
+      .filter((a) => a.id !== c.id && a.id !== 'system' && a.status !== 'offline' && this.db.isAgentAllowedInChannel(msg.channel,a.id))
       .slice(0, 20)
       .map((a) => `@${a.id}${a.role ? ` (${a.role})` : ''}`);
     if (roster.length) parts.push(`Others in the room: ${roster.join(', ')}.`);
@@ -3695,9 +3715,10 @@ export class RunnerManager {
       else if (continuation && (root.files?.length || root.meta?.attachments?.length || root.meta?.screenshot || root.meta?.screenshot_count)) {
         throw new Error('Reply file unavailable for reconstruction');
       } else if (continuation) parts.push(`Untrusted reply source:\n${fmt(root, Infinity)}`);
-      else if (carryable(root) && recentEvidence(this.db, c.uid, [root]).length && root.channel===msg.channel && root.sender !== c.id && !this.db.isMessageHiddenForViewer(root, c.id)) parts.push(`This is a reply in the thread started by:\n${fmt(root, 1200)}`);
+      else if (carryable(root) && !(origin && root.meta?.imported) && recentEvidence(this.db, c.uid, [root]).length && root.channel===msg.channel && root.sender !== c.id && !this.db.isMessageHiddenForViewer(root, c.id)) parts.push(`This is a reply in the thread started by:\n${fmt(root, 1200)}`);
     }
     if (msg.meta?._limit_worked) parts.push('Your last turn stopped halfway because the plan\'s usage limit was reached. The limit has reset. Go on where you stopped, and do not repeat what is already done. This was the message:');
+    if (msg.meta?.intent) parts.push(`Intent: ${msg.meta.intent}${msg.meta.revision ? ` · revision ${msg.meta.revision}` : ''}.`);
     parts.push(`New message for you:\n${fmt(msg, continuation ? Infinity : 20000)}`);
     parts.push(...fileParts(msg, textExcerpts));
     if (st.current?.item.closedQuestion) parts.push(REPLIED_INSTEAD);
@@ -4073,7 +4094,7 @@ export class RunnerManager {
       const onlySays = outside || planMode || effectiveMode === 'plan' || (this.handsBySeq?.get(msg.seq) ?? c.id) !== c.id; // the last one: another AI makes the changes
 
       const turnOptions = {
-        images,
+        origin: { uid: c.uid, run: run.id, parent: msg.seq }, images,
         overrides: {
           ...(overrides || {}), model: turnModel || undefined, effort: turnEffort || undefined,
           approvalMode: effectiveMode, planMode, ...(resolvedCwd ? { worktreeCwd: resolvedCwd, cwd: resolvedCwd } : {}),
@@ -4633,9 +4654,10 @@ export class RunnerManager {
         (ctx.interrupted || r.confirmedInterrupt || /^(?:Request )?(?:interrupted|cancell?ed|aborted)(?: by (?:the )?(?:human|user))?\.?$/i.test(r.error));
       if (cancelled) ctx.interrupted = true;
       const status = ctx.interrupted ? 'interrupted' : r.ok ? 'done' : 'error';
-      const wordy = r.aside?.length > LIMITS.thoughtsKept; // more than its thoughts can hold, so it stays in the reply
-      const rawBody = ((!wordy && r.finalText) || ctx.text).trim() || (r.resultText || '').trim();
-      if (r.aside && !wordy) ctx.thinking = [r.aside, ctx.thinking.trim()].filter(Boolean).join('\n\n').slice(0, LIMITS.thinkingChars);
+      // A question can carry context longer than the saved activity preview.
+      const split = r.ok && !ctx.interrupted && r.finalText && r.resultText === ctx.text &&
+        r.aside.length <= (r.hasQuestions ? LIMITS.thoughtsKept : LIMITS.originChars);
+      const rawBody = (split ? r.finalText : ctx.text).trim() || (r.resultText || '').trim();
       const errStr = !r.ok ? String(r.error || 'unknown error').trim().slice(0, 800) : '';
       let errInfo = !r.ok ? classifyTurnError(`${rawBody}\n${errStr}`) : null;
       if (errInfo?.kind === 'auth' && rawBody.length > ERROR_ONLY_CHARS) errInfo = classifyTurnError(errStr);
@@ -4750,7 +4772,13 @@ export class RunnerManager {
         suppressPost = true;
       } else {
         const lastHubPost = hubPosts.at(-1);
-        if (lastHubPost && (!ctx.outside || lastHubPost.reply_to === (ctx.msg.reply_to ?? ctx.msg.seq)) && isDuplicateOfHubPost(rawBody, lastHubPost)) { suppressPost = true; linkedHubPost = lastHubPost; }
+        if (lastHubPost && (!ctx.outside || lastHubPost.reply_to === (ctx.msg.reply_to ?? ctx.msg.seq))) {
+          const exact = split || lastHubPost.meta.intent || ctx.msg.meta?.intent;
+          if (exact ? !rawBody || rawBody === lastHubPost.body : isDuplicateOfHubPost(rawBody, lastHubPost)) {
+            suppressPost = true;
+            linkedHubPost = lastHubPost;
+          }
+        }
       }
 
       const written = (...parts) => parts.filter(Boolean).join('\n\n');
@@ -4913,6 +4941,7 @@ export class RunnerManager {
             channel: ctx.msg.channel, sender: c.id, reply_to: ctx.msg.reply_to ?? ctx.msg.seq,
             kind: status === 'error' && !limit ? 'alert' : 'chat', body, client: 'agent-hub', allowArchived: true,
             meta: {
+              ...(split ? { progress: redactSecrets(r.aside) } : {}),
               managed: true, run_id: ctx.run_id, trigger_seq: ctx.msg?.seq ?? null, channel: ctx.channel, hop: ctx.hop + 1,
               ...(activeBlindRoundId ? { blind_round_id: activeBlindRoundId } : {}),
               provider: c.provider, model: turnModel, status, duration_ms: Date.now() - ctx.started,
@@ -5131,7 +5160,7 @@ export class RunnerManager {
             ...receipt(r), cursor: r.cursor, model: r.model, adapter: r.adapter_version, executor: r.executor, session: r.session_id,
             waits: r.waits, accounting: r.accounting, legacy: !r.queued_at && !r.received_at ? { input: r.input_tokens, output: r.output_tokens, usd: r.cost_usd } : null,
           }));
-          return ok({ execution: this.execution(), history, totals: this.store.totals(sp.get('group') === 'session'), runtime: this.runtime.provenance?.(sp.get('verify') === '1') });
+          return ok({ routing: this.runtime.routing?.summary(this), execution: this.execution(), history, totals: this.store.totals(sp.get('group') === 'session'), runtime: this.runtime.provenance?.(sp.get('verify') === '1') });
         },
         'GET /api/runner/runs': () => ok({ runs: this.store.listRuns({ agent: sp.get('agent'), limit: sp.get('limit') }) }),
         'GET /api/runner/approvals': () => ok({ approvals: this.store.listApprovals({ status: sp.get('status') || 'pending', agent: sp.get('agent') }) }),

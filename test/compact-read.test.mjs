@@ -465,3 +465,53 @@ test('consumer waits return the initial roster and pick up peer messages without
   db.setChannelMember('work', 'reader', 'kick');
   await assert.rejects(read({ mentions_only: false }), /allowed|removed/);
 });
+
+test('compact previews carry routing intent and revision without claiming a full read', async (t) => {
+  const { runtime, send, read, wait } = room(t);
+  const seen = [];
+  runtime.routing.mode = 'shadow';
+  runtime.routing.noteRead = (messages) => seen.push(...messages);
+  const { seq } = send('Inspect the change', { meta: { intent: 'review', revision: 'r2' } });
+  assert.deepEqual((await read({ fields: ['seq'] })).messages, [{ seq }]);
+  assert.deepEqual((await read({ fields: ['intent', 'revision'] })).messages, [{ seq, intent: 'review', revision: 'r2' }]);
+  for (const page of [await read(), await wait()]) {
+    assert.equal(page.messages[0].intent, 'review');
+    assert.equal(page.messages[0].revision, 'r2');
+  }
+  assert.equal(seen.length, 0);
+});
+
+test('a managed reader resumes across turns without holding a slot or adopting an old callback', async t => {
+  const { gate, seatLab, until } = await import('./helpers/seat-lab.mjs');
+  const stops = [gate(), gate()];
+  const r = await seatLab(['lead', 'peer'], { brain: async ({ n }) => {
+    await stops[n - 1].wait;
+    return { text: 'Checked' };
+  } });
+  t.after(async () => { stops.forEach(s => s.open()); await r.close(); });
+  const start = async () => {
+    const { message } = r.say('lead');
+    await until(() => r.live().includes('lead'));
+    const { current, config } = r.runner.agents.get('lead');
+    const auth = { boundAgent: 'lead', managedProof: { uid: config.uid, run: current.run_id, parent: message.seq } };
+    const read = (args, name = 'hub_read') => executeTool(r.hub.runtime, name,
+      { channel: 'general', compact: true, resume: true, ...args }, 'lead', null, auth);
+    return { read, message };
+  };
+  const a = await start();
+  const first = await a.read();
+  assert.deepEqual(first.messages.map(m => m.seq), [a.message.seq]);
+  assert.equal((await a.read({ cursor: first.cursor })).count, 0);
+  await assert.rejects(a.read({}, 'hub_wait'), /managed turn/);
+  await assert.rejects(a.read({ channel: 'other' }), /managed turn/);
+  stops[0].open();
+  await r.idle();
+  const b = await start();
+  await assert.rejects(a.read(), /managed turn/);
+  const resumed = await b.read();
+  assert.deepEqual(resumed.messages.map(m => m.seq), [b.message.seq]);
+  stops[1].open();
+  await r.idle();
+  await assert.rejects(b.read(), /managed turn/);
+  assert.equal(r.db.getChannelCursor('lead', 'general'), 0);
+});

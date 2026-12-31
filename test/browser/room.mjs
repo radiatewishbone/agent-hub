@@ -595,7 +595,7 @@ async function contextMeter({ page, url, db, broadcast }) {
 
 async function exportTranscript({ page, post, db, url }) {
   await post('/api/onboarding/dismiss', {});
-  db.postMessage({ sender: 'human', channel: 'general', body: 'unrelated' });
+  db.postMessage({ sender: 'human', channel: 'general', body: 'unrelated', meta: { progress: '<b>Checking</b>' } });
   db.ensureChannel('review');
   const first = db.postMessage({ sender: 'human', channel: 'review', body: 'Question' });
   db.postMessage({ sender: 'writer', channel: 'review', body: 'Answer password=Fixture123', reply_to: first.seq });
@@ -604,6 +604,11 @@ async function exportTranscript({ page, post, db, url }) {
   await page.goto(url);
   await page.locator('#connIndicator.conn-live').waitFor();
   const dialog = page.locator('#turnActionDialog');
+  const progress = page.locator('#messageList .route-progress');
+  await progress.locator('summary').waitFor();
+  assert.equal(await progress.locator('pre').isVisible(), false);
+  await progress.locator('summary').click();
+  assert.equal(await progress.locator('pre').innerText(), '<b>Checking</b>');
   for (const format of ['md', 'json']) {
     await page.locator('[data-ch-menu="review"]').click();
     await page.getByRole('menuitem', { name: 'Export transcript…' }).click();

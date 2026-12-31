@@ -18,6 +18,7 @@ import {
 } from './automations.mjs';
 import { appStatus } from './app-status.mjs';
 import { AutoWakeEngine, pickApprovalModeForProvider } from './auto-wake.mjs';
+import { Routing, routingMeta } from './routing.mjs';
 import { AgentBusBridge, TELEGRAM_TOKEN_KEY, TelegramBridge } from './bridge.mjs';
 import { OUTSIDE_SERVICES, OutsideBridge } from './outside.mjs';
 import { createBrowserCdpManager } from './browser-cdp.mjs';
@@ -1199,6 +1200,7 @@ function createOwnedHubServer(options, config, roomLock) {
   }
 
   let bridge = null;
+  const routing = new Routing(db);
   let runner = null;
   let autoWake = null;
   let computerUse = null;
@@ -1358,15 +1360,16 @@ function createOwnedHubServer(options, config, roomLock) {
 
   const blindEventPayload = (s) => ({ round: s.round, prompt: s.prompt, replies: s.replies, channel: s.prompt.channel });
 
-  function postAndBroadcast({ wake = true, forceWake = false, skipAutoWake = false, deferDelivery = false, ...msgParams }) {
+  function postAndBroadcast({ wake = true, forceWake = false, skipAutoWake = false, deferDelivery = false, managedProof = null, ...msgParams }) {
     const message = db.postMessage({ ...msgParams, activeWaiters: getActiveWaiters() });
-    return broadcastPostedMessage(message, { wake, forceWake, skipAutoWake, deferDelivery });
+    return broadcastPostedMessage(message, { wake, forceWake, skipAutoWake, deferDelivery, managedProof });
   }
 
   /** Rooms opened to answer a question from another window: channel to the id of that question. It stays in Needs You until the first message there. */
   const openedToAnswer = new Map();
 
-  function broadcastPostedMessage(message, { wake = true, forceWake = false, skipAutoWake = false, deferDelivery = false } = {}) {
+  function broadcastPostedMessage(message, { wake = true, forceWake = false, skipAutoWake = false, deferDelivery = false, managedProof = null } = {}) {
+    if (!db.consumePublication(message)) return { duplicate:true, delivery:{delivered:[],undelivered:[],warnings:[]} };
     if (openedToAnswer.has(message.channel) && message.sender === config.defaultHuman) {
       void openSessions.later(openedToAnswer.get(message.channel));
       openedToAnswer.delete(message.channel);
@@ -1437,6 +1440,7 @@ function createOwnedHubServer(options, config, roomLock) {
       }
     }
 
+    routing.record(message, managedProof, runner, {wake:canWake, deliveries:runnerDeliveries, waiters:wokenByWaiter, bus:bus_delivered, auto:autoWakeDeliveries});
     const deliveredMap = new Map();
     const undeliveredMap = new Map();
     const markDelivered = (agent, via) => {
@@ -1489,6 +1493,8 @@ function createOwnedHubServer(options, config, roomLock) {
     const warnings = [
       ...runnerDeliveries.filter(d => d.waiting_on === 'your_turn').map(d =>
         `@${d.agent} accepted this but cannot start until your current turn ends. Waiting here holds its place. Continue without it${d.elsewhere ? ', or ask an agent that does not share your login' : ''}. If you end your turn, the hub does not promise to bring you back.`),
+      ...runnerDeliveries.filter(d => d.holdsMemorySlot).map(d =>
+        `@${d.agent} is queued at the memory limit. Waiting holds your slot. Another turn may free capacity. Finish your turn instead of waiting for this reply. The hub does not promise to bring you back.`),
       ...(unresolvedList.length ? [`Unresolved qualified mention(s): ${unresolvedList.map((u) => `@${u}`).join(', ')}`] : []),
       ...pausedQueued.map((a) => `@${a} is queued. It starts when the agents are resumed in Settings, under Safety & Approvals`),
       ...undelivered.map((u) => {
@@ -1684,7 +1690,7 @@ function createOwnedHubServer(options, config, roomLock) {
   }
 
   const runtime = {
-    provenance: verify => loadedRuntime(startedAt, uiBuildHash, verify),
+    routing, provenance: verify => loadedRuntime(startedAt, uiBuildHash, verify),
     db, config, bridge, terminalManager, browserCdp, computerUse, automationEngine, telegramBridge, autoWake,
     skillStorage, skillsHomeDir: options.skillsHomeDir, includeExternalSkills: options.includeExternalSkills !== false,
     postAndBroadcast, broadcastPostedMessage, waitForMessages, waitForProposalDecision, decideProposalAndNotify, broadcastAttention,
@@ -5305,6 +5311,13 @@ function createOwnedHubServer(options, config, roomLock) {
       });
     }),
 
+    'POST /api/routing': async c => {
+      c.requireLocalOwner(c.req, 'Local owner required');
+      const body = await readJsonBody(c.req);
+      const result = body.operation ? routing.ownerAction(body,runner) : routing.setMode(body.mode);
+      broadcastEvent('routing_updated', {}, null, true);
+      return result;
+    },
     'GET /api/folders': withFolders((c) => listFolders(c.sp.get('path'))),
     'POST /api/folders': withFolders(async (c) => createFolder((await readJsonObject(c.req)).path)),
 
@@ -5482,6 +5495,7 @@ function createOwnedHubServer(options, config, roomLock) {
       return c.created(postAndBroadcast({
         channel: normalizeChannel(body.channel || 'general'), sender,
         meta: {
+          ...routingMeta(body),
           actor: isTeammate ? 'teammate' : c.actor === 'human' && sender === config.defaultHuman ? 'human' : c.actor === 'human' ? 'web' : 'api',
           ...(isTeammate ? { human_teammate: true } : {}),
           ...(c.actor === 'human' && sender === config.defaultHuman ? { typed: true } : {}), // by the owner, now: nothing that writes in their name has it

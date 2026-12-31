@@ -527,10 +527,13 @@ export class RunnerStore {
     if (agent) { where += ' AND agent_id=?'; args.push(agent); }
     if (channel) { where += ' AND channel=?'; args.push(channel); }
     if (trigger) { where += ' AND trigger_seq=?'; args.push(trigger); }
-    return this.#all(`SELECT rowid AS cursor, id, agent_id, channel, provider, trigger_seq, reply_seq, status, followup,
+    return this.#all(`SELECT rowid AS cursor, id, agent_id, instance_uid, channel, provider, trigger_seq, reply_seq, status, followup,
       received_at, queued_at, eligible_at, execution_at, dispatched_at, first_response_at, published_at, ended_at, completed_at, waits_json,
       block_code, error_kind, model, adapter_version, executor, session_id, input_tokens, output_tokens, cost_usd, accounting_json FROM runner_runs WHERE ${where} ORDER BY rowid DESC LIMIT ?`,
-      ...args, limit).map(({accounting_json, waits_json, ...r})=>({ ...r, waits: parse(waits_json, null), accounting: parse(accounting_json, null) }));
+      ...args, limit).map(({accounting_json, waits_json, instance_uid, ...r})=>({
+        ...r, waits: parse(waits_json, null), accounting: parse(accounting_json, null),
+        former: instance_uid ? this.hub.currentInstanceUid(r.agent_id) !== instance_uid : null,
+      }));
   }
 
   totals(bySession = false) {

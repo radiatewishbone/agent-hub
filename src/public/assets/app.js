@@ -2021,6 +2021,7 @@ function persistCurrentDraft(channel = composerChannel(), text = $('msgInput').v
 function restoreChannelDraft(channel = composerChannel()) {
   const box = $('msgInput');
   if (!box) return;
+  $('intentSelect').value = '';
   box.value = getChannelDraft(state.drafts, channel, state.workspaceId);
   state.blindCompose = isBlindDraft(state.drafts, channel, state.workspaceId);
   syncComposerRows(box, 2, 8);
@@ -2226,6 +2227,7 @@ function openVisualReplyModal(seq, fallbackTitle = '', fallbackKind = '') {
   if (!dlg.open) dlg.showModal();
 }
 
+document.addEventListener('routing:open', ({ detail }) => jumpToMessageInChannel(detail.seq, detail.channel));
 async function jumpToMessageInChannel(seq, channel = null) {
   if (channel && channel !== state.channel && sideRooms.jump(seq, { channel })) return;
   if (channel && state.channel !== 'all' && state.channel !== channel) {
@@ -8157,6 +8159,11 @@ async function sendCurrentMessage() {
   const draftText = $('msgInput').value;
   const draftWorkspace = state.workspaceId;
   const draftBlind = state.blindCompose;
+  const intent = $('intentSelect').value || undefined;
+  if (intent && (draftBlind || draftText.trimStart().startsWith('/'))) {
+    showToast(t('Use normal delivery for commands or a blind comparison.'));
+    return;
+  }
   const channel = composerChannel();
   const sameRoom = () => draftWorkspace === state.workspaceId && channel === composerChannel();
   const sameDraft = () => sameRoom() && $('msgInput').value === draftText && state.blindCompose === draftBlind;
@@ -8206,6 +8213,9 @@ async function sendCurrentMessage() {
   const ackRequired = Boolean($('reqAckToggle')?.checked);
   const deliveryMode = state.sendLater.room ? 'queue' : 'steer';
   const overrides = turnOverrides(channel);
+  if (intent === 'action' && !composerRecipients(body).directRecipients.some(r => !r.blockedInChannel)) {
+    showToast(t('Mention an agent to request action.')); $('msgInput').focus(); return;
+  }
   const blind = draftBlind ? blindDraftPlan(composerRecipients(body), state.publicConfig.defaultHuman) : null;
   if (blind?.hint) { hideMentionPopup(); updateNotifyBar(); $('msgInput').focus(); return; }
 
@@ -8217,10 +8227,10 @@ async function sendCurrentMessage() {
       ...(draft ? { headers: { 'Content-Type': 'application/json', 'X-Hub-Screenshot': '1' } } : {}),
       body: JSON.stringify({
         channel, sender: $('senderSelect').value, kind: $('kindSelect').value, subject: $('subjectInput').value.trim(),
-        reply_to: state.replyTo, files, body, ack_required: ackRequired, delivery_mode: deliveryMode,
+        reply_to: state.replyTo, files, body, ack_required: ackRequired, delivery_mode: deliveryMode, intent,
         ...(blind ? { to: blind.ids, require_blind_round: true, meta: { compare: true, blind_compare: true } } : callToo(composerRecipients(body))),
         ...(attachedFiles.length ? { attachments: attachedFiles.map((a) => ({ id: a.id, filename: a.filename, mime: a.mime, size: a.size })) } : {}),
-        ...(overrides ? { overrides } : {}), ...screenshotPayload(draft), wake: true,
+        ...(overrides ? { overrides } : {}), ...screenshotPayload(draft), wake: intent !== 'information',
       }),
     });
     if (sameDraft() && blind && posted?.message?.seq) { state.threadCompareMode = 'grid'; openThread(posted.message.seq); }
@@ -8231,6 +8241,7 @@ async function sendCurrentMessage() {
     if (!clearSubmittedDraft()) return;
     if ($('reqAckToggle')) $('reqAckToggle').checked = false;
     state.sendLater.room = false;
+    $('intentSelect').value = '';
     $('subjectInput').value = '';
     updateNotifyBar();
     renderKitchenBarUI();
@@ -8336,7 +8347,12 @@ function updateNotifyBar() {
     ? `<button type="button" class="notify-count btn-secondary btn-xs" data-toggle-notify-list aria-controls="notifyList" aria-expanded="false">${result.everyone ? `${t('Everyone')} · ` : ''}${tn(count, '{n} recipients', '{n} recipients')}${hearing ? ` · ${tn(hearing, '{n} hears this now', '{n} hear this now')}` : ''} ${iconSvg('chevronDown')}</button>`
     : '';
   const baseHtml = summary ? `${summary}<div class="notify-list" id="notifyList">${preview}</div>${hearSwitch}${blindControlHtml}${blindHint}` : preview + hearSwitch + blindControlHtml + blindHint;
-  const html = baseHtml + renderPlanLines(targetIds, managedAgentStates()) + quotaHtml;
+  const attention = $('intentSelect').value;
+  const names = targetIds.map(id => '@' + id).join(', ');
+  const html = attention === 'information'
+    ? `<span class="mono-meta">${escHtml(t('Quiet · {names} · no managed wake. Listeners may still receive this.', { names: names || t('room') }))}</span>` + quotaHtml
+    : (attention === 'action' ? `<span class="mono-meta">${escHtml(t('Request action'))}</span> ` : '') +
+      baseHtml + renderPlanLines(targetIds, managedAgentStates()) + quotaHtml;
   patchHtml(bar, html);
   state.blindNeedsAgents = missingForBlind;
   $('sendBtn').disabled = missingForBlind || $('msgInput').disabled || sendingMessage;
@@ -11597,6 +11613,7 @@ function bindEvents() {
   }
   onClick('removeScreenshot', () => { clearScreenshot('room'); $('msgInput').focus(); });
   on('subjectInput', 'input', updateNotifyBar);
+  on('intentSelect', 'change', updateNotifyBar);
   on('msgInput', 'input', () => { state.mentionIdx = 0; syncComposerRows($('msgInput'), 2, 8); persistCurrentDraft(); updateMentionAutocomplete(); updateNotifyBar(); renderKitchenBarUI(); });
   on('postChannelSelect', 'change', () => {
     clearScreenshotForOtherChannel();

@@ -35,9 +35,17 @@ function message(row, includes, outputFor, meter) {
   const meta = parse(row.meta_json);
   const record = {
     seq: row.seq, sender: row.sender, type: row.kind, subject: row.subject || undefined,
+    ...(meta.intent ? {intent:meta.intent} : {}),
+    ...(row.delivery_mode ? { requested_mode: row.delivery_mode } : {}),
+    ...(meta.progress && includes.tools ? {progress:meta.progress} : {}),
+    ...(row.routing && row.routing!=='[]' ? {routing:JSON.parse(row.routing)} : {}),
     body: row.body, provider: str(meta.provider), model: str(meta.model),
     proposal_status: row.proposal_status || undefined,
   };
+  if (record.routing) for (const d of record.routing) {
+    if (!includes.timestamps) for (const k of ['read_at','applied_at','closed_at']) delete d[k];
+    if (!includes.replies) delete d.parent;
+  }
   if (includes.timestamps) {
     record.timestamp = row.created_at;
     if (row.edited_at) record.edited_at = row.edited_at;
@@ -184,7 +192,10 @@ function markdown(m) {
   const details = [m.provider, m.model, m.proposal_status, m.edited_at && 'Edited ' + m.edited_at].filter(Boolean);
   if (details.length) text += details.map(inline).join(' · ') + '\n\n';
   if (m.subject) text += '**Subject** ' + inline(m.subject) + '\n\n';
+  if (m.intent) text += 'Intent: ' + inline(m.intent) + '\n\n';
   text += block(m.body);
+  if (m.progress) text += '\nProgress\n\n' + block(m.progress);
+  for (const d of m.routing||[]) text += '\n' + inline(`${d.mode}: ${d.actual} (proposed ${d.proposed}; ${d.reason})`) + '\n';
   for (const a of m.attachments || []) {
     const ref = [a.filename, a.id, a.size != null && a.size + ' bytes'].filter(Boolean);
     text += '\n- **Attachment** ' + ref.map(inline).join(' · ') + '\n';
@@ -265,7 +276,13 @@ export async function exportTranscript(db, c, headers, implementation) {
     };
     if (format === 'preview') return { message_count: header.message_count, participant_count: header.participant_count };
     const rows = reader.prepare(`SELECT m.seq,m.sender,m.channel,m.kind,m.subject,m.body,m.meta_json,m.files_json,
-      m.created_at,m.edited_at,m.proposal_status,m.reply_to,p.seq AS parent_seq
+      m.created_at,m.edited_at,m.proposal_status,m.delivery_mode,m.reply_to,p.seq AS parent_seq,
+      (SELECT json_group_array(json_object('policy',r.policy,'mode',r.mode,'intent',r.intent,'actual',r.actual,
+        'proposed',r.proposed,'reason',r.reason,'retired',m.edited_at IS NULL AND r.retired_run IS NOT NULL,'correction',r.correction,'inbox',r.inbox,'waiter',r.waiter,
+        'read_at',CASE WHEN m.edited_at IS NULL THEN r.read_at END,'applied_at',CASE WHEN m.edited_at IS NULL THEN r.applied_at END,'closed_at',CASE WHEN m.edited_at IS NULL THEN r.closed_at END,
+        'parent',q.seq${anonymise ? '' : ", 'agent',r.agent"})) FROM routing_log r
+        LEFT JOIN messages q ON q.seq=r.parent AND q.channel=m.channel AND ${visible('q')}
+        WHERE r.seq=m.seq AND r.channel=m.channel) AS routing
       FROM messages m LEFT JOIN messages p ON p.seq=m.reply_to AND p.channel=m.channel AND ${visible('p')}
       WHERE ${where} ORDER BY m.seq`);
     const outputFor = includes.tools && reader.prepare("SELECT 1 FROM pragma_table_info('runner_runs') WHERE name='output_json'").get()

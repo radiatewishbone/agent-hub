@@ -55,7 +55,6 @@ export class CodexAppServerSession extends StdioSession {
     this.threadReady = false;
     this.activeTurnId = null;
     this.turnIds = new Set();
-    this.streamedItems = new Set();
     this.streamedOutputItems = new Set();
     this.itemFiles = new Map();
     this.lastTurnDiff = '';
@@ -118,7 +117,6 @@ export class CodexAppServerSession extends StdioSession {
     this.busy = true;
     this.resetTurnState();
     this.activeTurnId = null;
-    this.streamedItems.clear();
     this.streamedOutputItems.clear();
     this.itemFiles.clear();
     this.lastTurnDiff = '';
@@ -374,7 +372,6 @@ export class CodexAppServerSession extends StdioSession {
       case 'thread/compacted':
         return this.#compacted();
       case 'item/agentMessage/delta':
-        if (params.itemId) this.streamedItems.add(params.itemId);
         if (params.delta) this.#say(params.delta, params.itemId);
         return;
       case 'item/reasoning/summaryTextDelta':
@@ -401,7 +398,7 @@ export class CodexAppServerSession extends StdioSession {
       case 'item/started': {
         const item = params.item || {};
         if (item.type === 'userMessage') return this.#noteRead(item.clientId);
-        if (item.type === 'agentMessage') return void (item.questions?.length ? this.#ask(item) : this.#part(item.id, item.phase));
+        if (item.type === 'agentMessage') return void (item.questions?.length ? this.#ask(item) : this.#part(item.id, item.phase, true));
         if (item.id) this.toolStartedAt.set(item.id, Date.now());
         const emitTool = (name, input) => { this.lastEmittedTool = true; this.emit('tool', { id: item.id, name, input, summary: summarizeToolInput(name, input) }); };
         if (item.type === 'commandExecution') emitTool('exec_command', { command: item.command, cwd: item.cwd });
@@ -420,8 +417,14 @@ export class CodexAppServerSession extends StdioSession {
         const durationMs = toolDuration(this.toolStartedAt, item.id);
         if (item.type === 'agentMessage') {
           if (item.questions?.length) return this.#ask(item);
-          this.#part(item.id, item.phase);
-          if (!this.streamedItems.has(item.id) && item.text) this.#say(item.text, item.id);
+          const part = this.#part(item.id, item.phase);
+          if (typeof item.text === 'string' && item.text && item.text !== part.text) {
+            // A completion can supply a missing caveat. Keep the stream and the correction visible together.
+            if (part.text) part.complete = false;
+            this.#say(item.text.startsWith(part.text) ? item.text.slice(part.text.length) : '\n\n' + item.text, item.id);
+          }
+          part.complete = part.complete === undefined && typeof item.id === 'string' && !!item.id.trim() &&
+            !!item.phase && item.text === part.text && !!part.text.trim() && this.parts.at(-1) === part;
         } else if (item.type === 'reasoning') {
           const text = Array.isArray(item.summary) ? item.summary.map((s) => (typeof s === 'string' ? s : s?.text || '')).join('\n') : String(item.summary || item.text || this.turnThinking || '');
           if (text.trim()) this.emit('thinking', { text: text.trim() });
@@ -510,9 +513,11 @@ export class CodexAppServerSession extends StdioSession {
     this.emit('question', { id: item.id, questions: item.questions.map((q) => ({ question: String(q?.title || ''), options: (Array.isArray(q?.options) ? q.options : []).map((label) => ({ label: String(label) })) })) });
   }
 
-  #part(id = '', phase = '') {
+  #part(id = '', phase = '', starting = false) {
     let part = this.parts.find((p) => p.id === id);
     if (!part) this.parts.push(part = { id, phase: '', text: '' });
+    else if (starting) part.complete = false;
+    if (phase && part.phase && phase !== part.phase) part.complete = false;
     if (phase) part.phase = phase;
     return part;
   }
@@ -520,6 +525,7 @@ export class CodexAppServerSession extends StdioSession {
   /** Each message of Codex is a paragraph of its own. */
   #say(delta, id) {
     const part = this.#part(id);
+    if (part.complete) part.complete = false;
     if (id && !part.text && this.turnText && !this.turnText.endsWith('\n\n')) {
       this.turnText += '\n\n';
       this.emit('text', { delta: '\n\n' });
@@ -530,9 +536,13 @@ export class CodexAppServerSession extends StdioSession {
 
   /** The room reads the answer. What Codex calls commentary, said on the way to it, stays with the steps. */
   #answer() {
-    const text = (parts) => parts.map((p) => p.text.trim()).filter(Boolean).join('\n\n');
-    const [aside, finalText] = [text(this.parts.filter((p) => p.phase === 'commentary')), text(this.parts.filter((p) => p.phase !== 'commentary'))];
-    return aside && finalText ? { finalText, aside } : {};
+    const final = this.parts.at(-1);
+    const earlier = this.parts.slice(0, -1);
+    if (!earlier.length || final.phase !== 'final_answer' || !final.text.trim() ||
+        earlier.some(p => p.phase !== 'commentary') || this.parts.some(p => !p.complete || this.asked.has(p.id))) return {};
+    const joined = this.parts.map(p => p.text).reduce((s, text) => s + (s.endsWith('\n\n') ? '' : '\n\n') + text);
+    if (joined !== this.turnText) return {};
+    return { hasQuestions: this.asked.size > 0, aside: earlier.map(p => p.text).join('\n\n'), finalText: final.text };
   }
 
   #setModel(model) {

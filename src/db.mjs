@@ -913,9 +913,25 @@ export class HubDB {
         BEGIN UPDATE channels SET changes_epoch=changes_epoch+1 WHERE name=NEW.channel; END;
       CREATE TRIGGER IF NOT EXISTS compact_delete AFTER DELETE ON messages
         BEGIN UPDATE channels SET changes_epoch=changes_epoch+1 WHERE name=OLD.channel; END;
+      CREATE TABLE IF NOT EXISTS routing_modes(id INTEGER PRIMARY KEY, mode TEXT NOT NULL, at TEXT NOT NULL);
+      CREATE TABLE IF NOT EXISTS routing_log(
+        id INTEGER PRIMARY KEY, channel TEXT, seq INTEGER, parent INTEGER, root INTEGER, agent TEXT, uid TEXT,
+        sender_uid TEXT, intent TEXT, policy TEXT, mode TEXT, actual TEXT, proposed TEXT, reason TEXT,
+        inbox INTEGER, waiter INTEGER, external TEXT, revision TEXT, correction TEXT, read_at TEXT, applied_at TEXT, closed_at TEXT,
+        UNIQUE(seq,uid), FOREIGN KEY(seq) REFERENCES messages(seq) ON DELETE CASCADE
+      );
+      CREATE INDEX IF NOT EXISTS routing_channel ON routing_log(channel,seq);
+      CREATE TABLE IF NOT EXISTS routing_passes(
+        channel TEXT NOT NULL, revision TEXT NOT NULL, PRIMARY KEY(channel, revision)
+      );
+      CREATE TRIGGER IF NOT EXISTS forget_routing_passes AFTER DELETE ON channels BEGIN
+        DELETE FROM routing_passes WHERE channel=OLD.name;
+      END;
       CREATE TABLE IF NOT EXISTS hub_meta (key TEXT PRIMARY KEY, value TEXT NOT NULL);
     `);
     this.ensureMemory();
+    this.addColumnIfMissing('routing_log', 'request_scope', 'TEXT');
+    this.addColumnIfMissing('routing_log', 'retired_run', 'TEXT');
     this.ensureV3Tables();
     this.migrateClaimsWorkspaceScope();
     this.migrateDeliveries();
@@ -1074,6 +1090,16 @@ export class HubDB {
     `);
     this.addColumnIfMissing('automations', 'schedule_confirmed', T_INT0);
     this.addColumnIfMissing('pending_relays', 'source_stamp', 'TEXT');
+    this.addColumnIfMissing('pending_relays', 'receipt_id', 'INTEGER');
+    this.db.exec(`CREATE TRIGGER IF NOT EXISTS resolve_receipt AFTER UPDATE OF status ON pending_relays
+      WHEN NEW.receipt_id IS NOT NULL AND OLD.status='pending'
+      BEGIN
+        UPDATE routing_log SET correction=CASE
+          WHEN NEW.status='approved' AND NEW.edited_body!='' AND NEW.edited_body!=NEW.original_body THEN 'edited'
+          ELSE NEW.status END
+        WHERE id=NEW.receipt_id AND seq=NEW.source_seq AND channel=NEW.channel AND agent=NEW.target_agent
+          AND correction='pending_relay';
+      END`);
   }
 
   migrateClaimsWorkspaceScope() {
@@ -2021,7 +2047,7 @@ export class HubDB {
       this._stmt('UPDATE channels SET merged_into = ? WHERE merged_into = ?').run(b, a);
       this._stmt('UPDATE messages SET channel = ? WHERE channel = ?').run(b, a);
       this._stmt('UPDATE channel_cursors SET channel = ? WHERE channel = ?').run(b, a);
-      for (const t of ['channel_members', 'channel_worktrees', 'channel_origins', 'pending_relays', 'runner_runs', 'automations', 'outside_places', 'outside_threads']) {
+      for (const t of ['channel_members', 'channel_worktrees', 'channel_origins', 'pending_relays', 'runner_runs', 'automations', 'outside_places', 'outside_threads', 'routing_passes']) {
         if (this.hasTable(t)) this._stmt(`UPDATE ${t} SET channel = ? WHERE channel = ?`).run(b, a);
       }
       if (this.hasTable('agent_memory')) this._stmt("UPDATE agent_memory SET channel = ? WHERE scope = 'room' AND channel = ?").run(b, a);
@@ -2217,6 +2243,7 @@ export class HubDB {
       const committed = this.getMessage(message.seq);
       return { source: updated, target: target.name, message: committed, summary: prep.summary };
     });
+    this.#fresh.add(result.message);
     this.#renewPostLeases(result.message.sender);
     return result;
   }
@@ -2464,6 +2491,7 @@ export class HubDB {
   hydratePendingRelay(row) {
     if (!row) return null;
     return {
+      ...(row.receipt_id != null ? { receipt_id: row.receipt_id } : {}),
       id: row.id, channel: row.channel, source_seq: Number(row.source_seq),
       from_agent: row.from_agent, target_agent: row.target_agent,
       original_body: row.original_body, edited_body: row.edited_body || '',
@@ -2472,7 +2500,7 @@ export class HubDB {
     };
   }
 
-  createPendingRelay({ channel, source_seq, from_agent, target_agent, original_body, hop = 0, source_stamp = null } = {}) {
+  createPendingRelay({ channel, source_seq, from_agent, target_agent, original_body, hop = 0, source_stamp = null, receipt_id = null } = {}) {
     const ch = normalizeChannel(channel || 'general');
     const seqNum = Number(source_seq);
     if (!Number.isInteger(seqNum) || seqNum <= 0) throw statusError(400, 'source_seq must be a positive integer');
@@ -2482,9 +2510,9 @@ export class HubDB {
     const hopNum = Number.isFinite(Number(hop)) && Number(hop) >= 0 ? Math.floor(Number(hop)) : 0;
     const id = `rly_${crypto.randomUUID().slice(0, 12)}`;
     this._stmt(
-      `INSERT INTO pending_relays (id, channel, source_seq, from_agent, target_agent, original_body, edited_body, status, hop, created_at, resolved_at, source_stamp)
-       VALUES (?, ?, ?, ?, ?, ?, '', 'pending', ?, ?, NULL, ?)`,
-    ).run(id, ch, seqNum, fromClean, targetClean, String(original_body ?? ''), hopNum, Date.now(), source_stamp);
+      `INSERT INTO pending_relays (id, channel, source_seq, from_agent, target_agent, original_body, edited_body, status, hop, created_at, resolved_at, source_stamp, receipt_id)
+       VALUES (?, ?, ?, ?, ?, ?, '', 'pending', ?, ?, NULL, ?, ?)`,
+    ).run(id, ch, seqNum, fromClean, targetClean, String(original_body ?? ''), hopNum, Date.now(), source_stamp, receipt_id);
     return this.getPendingRelay(id);
   }
 
@@ -2723,8 +2751,15 @@ export class HubDB {
     return r ? this.hydrateMessages([r], opts)[0] : null;
   }
 
+  // Publication is a one-shot capability, not a property of a hydrated row.
+  // Historical and replayed objects (including after a restart) cannot dispatch.
+  #fresh = new WeakSet();
+  consumePublication(message) { return this.#fresh.delete(message); }
+
   postMessage(params) {
-    return this.#postMessage(params);
+    const message = this.#postMessage(params);
+    this.#fresh.add(message);
+    return message;
   }
 
   #renewPostLeases(from) {

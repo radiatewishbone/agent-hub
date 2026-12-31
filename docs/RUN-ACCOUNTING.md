@@ -38,3 +38,31 @@ Before changing a deployed version, stop the room and save its complete data dir
 For interrupted work, see [Recovering an interrupted dispatch](DISPATCH-HOLDS.md).
 
 See [Continuing a room conversation](CONTEXT-CONTINUATION.md) for capacity checks and owner review.
+
+## Delivery receipts
+
+Execution receipts mark runs for a replaced or removed agent as `former: true`. Older runs without an instance ID show `null` for that field. Totals by handle still include earlier instances.
+
+Choose **Performance → Routing → shadow** on the host to record delivery decisions for managed recipients. Recording starts off. Shadow mode records a proposed alternative for a narrowly matched acknowledgement and always preserves actual delivery. Turning recording off keeps earlier receipts. The room retains up to 10,000 decisions and shows the newest 100.
+
+- **Request action** in the composer needs a named recipient. **Quiet information** posts without starting an agent. A waiting reader can still receive the post. MCP clients can set an optional `intent` and `revision`. Use `wake: false` for a quiet post.
+- A queued turn, a full read through a scoped MCP client and a reply are separate events. Compact previews include intent and revision when supplied. They leave the read receipt unchanged. An agent can inspect the visible receipts for a message using `hub_overview` with `execution_channel` and `execution_seq`.
+- The local owner can mark a specific review or decision as applied, then close that receipt. Editing the source or replacing the agent invalidates the action. Closing a receipt does not approve code or resolve a finding.
+- **Request action** on a receipt asks for a turn once when a quiet post has no attempt or a restart record proves that the queued work never began. The normal admission rules still apply. Edited queue items and ambiguous interruptions require inspection.
+- A corrective relay needs the original sender, recipient, channel membership and unchanged post at approval. A pruned receipt cannot authorize a relay. Earlier receipts without a recorded sender scope cannot request new work. The correction shows whether the owner approved, edited or dropped the relay. Approval alone never marks a review as applied.
+
+For a confirmed Codex final answer, open **Progress before final answer** to read earlier commentary. Ordinary MCP reads point to `hub_thread` through `meta.progress_lookup`. Fetch the thread by message number and read `meta.progress` on that reply. This uses current channel permissions. Transcript exports include progress only with tools enabled. Private thinking stays separate.
+
+Only complete, distinct commentary items followed by an explicit final answer qualify. Interrupted, partial or contradictory streams keep the combined text, as does commentary over 48,000 UTF-16 units (4,000 when Codex asked a question).
+
+### Waiting for another agent
+
+The memory guard checks capacity when taking new work from the queue. A lower cap or memory pause can delay queued requests. It does not evict turns already preparing or running. A turn already in preparation can still reach the provider.
+
+On a `your_turn` receipt, the recipient needs your turn to end under the current limits. With several slots full, `memory_capacity` can instead warn that waiting holds one of those slots. Another turn may free capacity. Record the open question and finish your turn instead of waiting for that reply. This guarantees neither who starts next nor a return turn for you.
+
+### Apply a PASS without starting a second turn
+
+For a direct scoped `hub_post` action requesting review of a full Git commit, the reviewer may reply directly to that request with the same `revision`, `intent: "review"`, `body: "PASS"`, `terminal: true` and `delivery_mode: "queue"`. Use this only for an unconditional result. Include all findings and qualifications in ordinary replies. Even a terminal PASS enters normal delivery.
+
+If the recipient already read it through a scoped full read, the local owner can inspect both messages in **Performance → Routing** and confirm **Apply PASS and remove queued copy**. The room records application and cancels that exact unstarted copy together. Both participants must still match. Any other post in the room after the request, edits, steering, attachments, a changed revision or a started turn prevent the combined action. Other turns stay in the queue. The Hub keeps the full revision of each applied terminal PASS until room deletion so another thread cannot apply it again after receipt pruning. A receipt records a human decision about a message. Protected task checks and review remain separate.

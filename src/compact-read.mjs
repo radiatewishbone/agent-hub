@@ -1,11 +1,12 @@
 import { createHash } from 'node:crypto';
 import { statusError } from './db.mjs';
+import { routingMeta } from './routing.mjs';
 
 const digest = (value) => createHash('sha256').update(JSON.stringify(value)).digest('base64url').slice(0, 22);
 const refresh = () => ({ refresh: true, messages: [], count: 0, has_more: false });
 const filters = ['sender', 'kind', 'pinned', 'query', 'before_seq', 'reply_to', 'mentions_for'];
 
-export const COMPACT_FIELDS = ['seq', 'sender', 'kind', 'reply_to', 'preview', 'body', 'truncated', 'screenshots'];
+export const COMPACT_FIELDS = ['seq', 'sender', 'kind', 'reply_to', 'preview', 'body', 'truncated', 'screenshots', 'intent', 'revision'];
 
 function projection(fields) {
   if (fields === undefined) return null;
@@ -26,10 +27,19 @@ export function compactPage(ctx, args, me, channel, waiting = false) {
   }
   const { db, boundAgent, authCtx } = ctx;
   const id = authCtx?.tokenId;
-  if (boundAgent !== me || !id || !db._stmt('SELECT 1 FROM participant_tokens WHERE id=? AND agent_id=? AND revoked_at IS NULL').get(id, me)) {
+  const proof = authCtx?.managedProof;
+  if (proof) {
+    const state = ctx.runtime.runner?.agents.get(me);
+    const turn = state?.current;
+    if (waiting || boundAgent !== me || state?.deleted || !turn || turn.interrupted || ctx.signal?.aborted ||
+        turn.channel !== channel || turn.run_id !== proof.run || turn.msg.seq !== proof.parent ||
+        proof.uid !== state.config.uid || proof.uid !== db.currentInstanceUid(me))
+      throw statusError(403, 'Resume reads need the active managed turn in its own room');
+  } else if (boundAgent !== me || !id ||
+      !db._stmt('SELECT 1 FROM participant_tokens WHERE id=? AND agent_id=? AND revoked_at IS NULL').get(id, me)) {
     throw statusError(403, 'Resume needs a current scoped credential');
   }
-  const reader = 'token:' + id;
+  const reader = proof ? 'managed:' + me : 'token:' + id;
   return db.compactDelivery(reader, channel, args.cursor, cursor =>
     selectPage(db, { ...args, cursor }, me, channel, true, reader));
 }
@@ -76,7 +86,7 @@ function selectPage(db, args, me, channel, waiting, reader) {
     exclude_sender: waiting || targeted ? me : null, delivered_for: targeted ? me : null,
   });
   const messages = page.slice(0, limit).map(({ seq, sender, kind, body, reply_to, meta }) => ({
-    seq, sender, kind, ...(reply_to ? { reply_to } : {}),
+    seq, sender, kind, ...routingMeta({ intent: meta.intent, revision: meta.revision }), ...(reply_to ? { reply_to } : {}),
     [withBody ? 'body' : 'preview']: body.slice(0, textLimit).replace(/[\uD800-\uDBFF]$/, ''), truncated: body.length > textLimit,
     ...(meta.screenshot ? { screenshots: meta.screenshot_count || 1 } : {}),
   }));

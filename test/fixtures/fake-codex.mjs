@@ -204,7 +204,21 @@ if (argv[0] === 'app-server') {
           }
           replyText += ` heard=${turnState.steers.map((s) => s.text.split('\n').at(-1).replace(/@/g, '')).join(' | ')}`;
         }
-        if (replyText) {
+        if (inputText.includes('PHASE_SAMPLE')) {
+          const mode = [...inputText.matchAll(/(?:(\w+) )?PHASE_SAMPLE/g)].at(-1)[1];
+          const progress = mode === 'SHORT' ? 'Checking @worker1. sk-' + 'x'.repeat(20) : 'Checking @worker1. '.repeat(mode === 'HUGE' ? 2600 : 300);
+          for (const [phase, text] of [['commentary', progress], ['final_answer', 'Verified conclusion.']]) {
+            const id = `${phase}_${turnId}`;
+            const item = { id, type: 'agentMessage', text, phase: mode === 'AMBIGUOUS' ? null : phase };
+            const delta = (value) => out({ method: 'item/agentMessage/delta', params: { threadId, turnId, itemId: id, delta: value } });
+            delta(text);
+            if (mode === 'CORRECTED' && phase === 'final_answer') item.text += ' Caveat.';
+            if (mode === 'PARTIAL' && phase === 'commentary') continue;
+            out({ method: 'item/completed', params: { threadId, turnId, item } });
+            if (mode === 'REPEAT') out({ method: 'item/started', params: { threadId, turnId, item } });
+            if (mode === 'LATE' && phase === 'commentary') delta('Caveat.');
+          }
+        } else if (replyText) {
           out({ method: 'item/agentMessage/delta', params: { threadId, turnId, itemId: `msg_${turnId}`, delta: replyText } });
           out({ method: 'item/completed', params: { threadId, turnId, completedAtMs: Date.now(), item: { id: `msg_${turnId}`, type: 'agentMessage', text: replyText } } });
         }

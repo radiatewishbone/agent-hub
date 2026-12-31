@@ -122,6 +122,9 @@ export function waitingOn(manager, st, item, { channel, sender }) {
     const login = holdsLane(turn, laneTag(serialAccount(manager, st.config), manager.baseEnv));
     const memory = manager.memoryConcurrencyCap === 1;
     if (login || memory) return { start: 'waiting', waiting_on: 'your_turn', elsewhere: !memory };
+    if (h.reason === 'memory_capacity' && !st.queue[0]?.carriedBy) {
+      return { start: 'waiting', waiting_on: h.reason, holdsMemorySlot: true };
+    }
   }
   if (h.reason === 'none_known') return { start: 'unconfirmed', waiting_on: null };
   const holder = h.run && [...manager.agents.values()].find(o => o.current?.run_id === h.run);
@@ -170,6 +173,7 @@ export function receipt(row) {
   return {
     id,
     agent_id,
+    former: row.former,
     channel,
     provider,
     trigger_seq,

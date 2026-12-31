@@ -22,7 +22,7 @@ const without = (o, keys) => Object.fromEntries(Object.entries(o).filter(([k]) =
 const RUN_RECORDS = new Set([
   'actor', 'approvals', 'automation_id', 'by_itself', 'channel', 'check', 'checks', 'checkpoint_after', 'checkpoint_before', 'context_pct', 'cost_usd', 'delivery_checked',
   'diff_added', 'diff_deleted', 'diff_file_list', 'diff_files', 'diff_shared', 'direct_mentions', 'duration_ms', 'error_detail', 'fallback_from', 'fallback_reason', 'fixes',
-  'hop', 'managed', 'manual_wake', 'memory_used', 'mention_all', 'model', 'overrides', 'own_checker', 'plan', 'provider', 'recovery', 'relay_approved',
+  'hop', 'managed', 'manual_wake', 'memory_used', 'mention_all', 'model', 'overrides', 'own_checker', 'plan', 'progress', 'provider', 'recovery', 'relay_approved',
   'requested_model', 'run_id', 'scoped_token', 'screenshot', 'screenshot_count', 'taint_guarded', 'thinking', 'thinking_summary',
   'timeline', 'tools', 'trigger_seq', 'turn_overrides', 'usage', 'usage_live', 'verdict', 'visual_html',
 ]);
@@ -30,10 +30,14 @@ const MESSAGE_RECORDS = new Set([
   'id', 'mentions', 'reply_count', 'reply_preview', 'delivered_to', 'delivery_mode', 'acks', 'meta', 'kind', 'to', 'proposal_status', 'body',
 ]);
 
-function leanMeta(meta) {
+function leanMeta(meta, seq, thread) {
   if (!meta || typeof meta !== 'object') return undefined;
   const out = {};
   for (const [k, v] of Object.entries(meta)) if (!RUN_RECORDS.has(k) && !k.startsWith('_')) out[k] = v;
+  if (seq && typeof meta.progress === 'string' && meta.progress) {
+    if (thread) out.progress = meta.progress;
+    else out.progress_lookup = `hub_thread seq ${seq}`;
+  }
   if (out.status === 'done') delete out.status;
   const changed = (Array.isArray(meta.diff_file_list) ? meta.diff_file_list : []).map((f) => (typeof f === 'string' ? f : f?.path)).filter(Boolean);
   if (changed.length) out.changed_files = changed;
@@ -53,7 +57,7 @@ export function shorten(text, max, seq) {
   return `${kept}${more(s.length - kept.length, seq)}`;
 }
 
-function leanMessage(m, { max = Infinity, body = true } = {}) {
+function leanMessage(m, { max = Infinity, body = true, thread = false } = {}) {
   if (!m || typeof m !== 'object') return m;
   const to = [...new Set([...(m.to || []), ...(m.mentions || [])])];
   const { seq, channel, sender, ...rest } = m;
@@ -65,7 +69,7 @@ function leanMessage(m, { max = Infinity, body = true } = {}) {
     ...(m.reply_preview ? { replies_to: `@${m.reply_preview.sender}: ${m.reply_preview.preview}` } : {}),
     replies: m.reply_count || '',
     proposal_status: m.kind === 'proposal' ? m.proposal_status : '',
-    meta: leanMeta(m.meta),
+    meta: leanMeta(m.meta, m.deleted_at ? null : seq, thread),
     // Without the list of its pictures a message at least says how many there are.
     ...(m.screenshots ? { screenshots: m.screenshots } : m.meta?.screenshot ? { screenshots: m.meta.screenshot_count || 1 } : {}),
     ...(body ? { body: max === Infinity ? m.body : shorten(m.body, max, seq) } : {}),
@@ -179,7 +183,7 @@ const LEAN = {
     : { channels: (d.channels || []).map(leanChannel) }),
   hub_read: (d) => ({ ...tidy(without(d, new Set(['messages']))), count: d.count, has_more: Boolean(d.has_more), messages: withinReach(d.messages || [], { total: 40_000, max: 600 }) }),
   hub_wait: (d) => ({ ...d, messages: (d.messages || []).map((m) => leanMessage(m)) }),
-  hub_thread: (d) => ({ ...d, root: leanMessage(d.root), replies: (d.replies || []).map((m) => leanMessage(m)) }),
+  hub_thread: (d) => ({ ...d, root: leanMessage(d.root, { thread: true }), replies: (d.replies || []).map((m) => leanMessage(m, { thread: true })) }),
   hub_post: leanPosted, hub_handoff: leanPosted, hub_propose: leanPosted, hub_decide: leanPosted,
   hub_react: leanPosted, hub_pin: leanPosted, hub_edit: leanPosted,
   hub_claim: leanClaimed, hub_release: leanClaimed, hub_claims: leanClaimed, hub_claim_ready: leanClaimed,

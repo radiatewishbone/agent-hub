@@ -128,3 +128,31 @@ test('a different account can start while another waits for the original account
   g.open(); await h.idle();
   assert.deepEqual(h.turns.map(x => x.id), ['a', 'c', 'b']);
 });
+
+test('two leads holding all memory slots can hand off without either being the sole blocker', async t => {
+  const gates = { lead: gate(), peer: gate() };
+  const h = await room(t, ['lead', ...['peer', 'first', 'second', 'free'].map(id => [id, 'claude'])], {
+    brain: async ({ id }) => { await gates[id]?.wait; return { text: 'ok' }; },
+  });
+  h.runner.setMemoryPressurePolicy({ concurrencyCap: 2 });
+  h.say('lead'); await running(h, 'lead');
+  assert.deepEqual(h.as('lead', 'free').delivery.warnings, []);
+  await until(() => h.turns.some(x => x.id === 'free' && x.end));
+  h.say('peer'); await running(h, 'peer');
+  for (const [sender, worker] of [['lead', 'first'], ['peer', 'second']]) {
+    const { current, config } = h.runner.agents.get(sender);
+    const scope = { boundAgent: sender, managedProof: { uid: config.uid, run: current.run_id, parent: current.msg.seq } };
+    const post = await executeTool(h.hub.runtime, 'hub_post', { body: 'review', to: [worker] }, '', null, scope);
+    assert.equal(only(post).waiting_on, 'memory_capacity');
+    assert.match(post.delivery.warnings.join(), /waiting holds your slot.*finish your turn/i);
+    assert.doesNotMatch(post.delivery.warnings.join(), /@lead|@peer|cannot start until/i);
+  }
+  assert.deepEqual(h.say('free').delivery.warnings, []);
+  assert.deepEqual(h.as('free', 'first').delivery.warnings, []);
+  assert.equal(h.turns.length, 3);
+  gates.peer.open();
+  await until(() => h.turns.some(x => x.id === 'first'));
+  assert.ok(h.live().includes('lead'));
+  gates.lead.open(); await h.idle();
+  assert.equal(h.turns.filter(x => x.id === 'second').length, 1);
+});

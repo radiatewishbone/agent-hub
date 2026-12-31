@@ -266,7 +266,7 @@ function history(rows) {
       .map(
         (
           r,
-        ) => `<details data-row="${esc(r.id)}"><summary><b>@${esc(r.agent_id)}</b> · ${esc(r.channel)} #${number(r.trigger_seq)} · ${esc(stateLabel(r.state))} · ${t('waited {time}', { time: duration(r.wait_ms) })}
+        ) => `<details data-row="${esc(r.id)}"><summary><b>@${esc(r.agent_id)}</b>${r.former ? ' · ' + t('Former instance') : ''} · ${esc(r.channel)} #${number(r.trigger_seq)} · ${esc(stateLabel(r.state))} · ${t('waited {time}', { time: duration(r.wait_ms) })}
     <small>${
       r.accounting
         ? [
@@ -310,6 +310,100 @@ function runtimeInfo(runtime) {
     );
 }
 
+function routing(snapshot) {
+  const panel = $('Routing');
+  if (!snapshot) {
+    panel.replaceChildren();
+    return;
+  }
+  const { rows, mode, modes, failures } = snapshot;
+  const auditOpen = panel.querySelector('.pf-audit')?.open;
+  const expanded = panel.querySelector('.pf-receipts')?.open;
+  const focus = panel.contains(document.activeElement) ? document.activeElement.id : null;
+  const btn = (key, text, i) =>
+    `<button id="pfRoute-${key}-${rows[i].id}" class="btn-secondary btn-xs" data-operation="${key}" data-index="${i}">${esc(text)}</button>`;
+  const count = (k) => rows.filter((d) => d[k] === 'queued').length;
+  const reads = data.history.flatMap((h) =>
+    Object.entries(h.accounting?.families || {})
+      .filter(([name]) => /hub_(read|wait)$/.test(name))
+      .map(([, v]) => v),
+  );
+  panel.innerHTML = `<div class="pf-controls"><h3>${t('Routing')} · ${esc(mode)}</h3>
+    ${modes.map((m) => `<button id="pfMode-${esc(m)}" data-routing="${esc(m)}" class="btn-secondary btn-xs" aria-pressed="${mode === m}" ${mode === m ? 'disabled' : ''}>${esc(m)}</button>`).join('')}</div>
+    ${snapshot.audit?.length ? `<details class="pf-audit" ${auditOpen ? 'open' : ''}><summary id="pfAuditSummary">${t('Mode history')}</summary>${snapshot.audit.map((a) => `<p>${esc(a.at)} · ${esc(a.mode)} · ${t('local owner')}</p>`).join('')}</details>` : ''}
+    ${failures ? `<p class="pf-alert">${t('Partial coverage · {count} diagnostic failures since startup', { count: number(failures) })}</p>` : ''}
+    ${mode === 'off' && !rows.length ? '' : empty(mode === 'shadow' ? t('Shadow records proposals only. Actual delivery is unchanged.') : t('Recording off · past decisions retained.'))}
+    ${
+      rows.length
+        ? `<details class="pf-receipts" ${expanded ? 'open' : ''}><summary id="pfRouteSummary">${number(count('actual'))} admitted · ${number(count('proposed'))} proposed · ${number(sum(rows, 'starts'))} started</summary>
+    ${empty(`Last ${rows.length} managed decisions · ${rows.filter((r) => r.intent === 'action').length} explicit actions · ${rows.filter((r) => r.replies > 1).length} with multiple replies. Missed actions and semantic duplicates unknown. Loaded runs: ${sum(reads, 'empty') ?? '—'} empty reads/waits.`)}
+    <div class="pf-routes">${rows
+      .map((r, i) => {
+        const actions = [btn('view', t('View message'), i)];
+        if (!r.changed && !r.reclaimed) {
+          if (r.requestable)
+            actions.push(btn('request', t('Request action'), i));
+          if (r.retirable) actions.push(btn('consume', t('Apply PASS and remove queued copy'), i));
+          if (r.decision && r.scopeCurrent && !r.appliedElsewhere && !r.closed_at)
+            actions.push(r.applied_at ? btn('close', t('Close receipt'), i) : btn('apply', t('Mark applied'), i));
+        }
+        return `<article><b>#${r.seq} · ${esc(r.channel)} → @${esc(r.agent)}</b> ${esc(r.intent || '')} ${esc(r.artifact || '')}
+        <small>${esc(r.mode)} · ${esc((r.reason || '').replaceAll('_', ' '))} · ${esc(r.policy)}${r.parent ? ' · after #' + r.parent : ''}${r.root && r.root !== r.seq ? ' · thread #' + r.root : ''}</small>
+        Actual: ${esc(r.actual)} · Proposed: ${esc(r.proposed)}
+        <small>${[r.inbox ? 'inbox' : '', r.waiter ? 'waiter' : '', r.external === 'bus' ? 'bus' : r.external ? 'Auto-Wake: ' + r.external.replaceAll('_', ' ') : '', r.read_at && !r.changed ? 'read via MCP' : '', r.recoverable ? 'not started · restart' : r.starts ? 'started' : '', r.replies ? 'replied' : '', r.retired_run ? 'queued copy removed' : '', r.appliedElsewhere ? 'PASS already applied for this revision' : '', r.correction ? 'owner request: ' + r.correction : '', r.changed ? 'changed since posting' : r.closed_at ? 'receipt closed' : r.applied_at ? 'applied' : '', r.reclaimed ? 'former instance' : ''].filter(Boolean).map(esc).join(' · ')}</small>${actions.join(' ')}</article>`;
+      })
+      .join('')}</div></details>`
+        : mode === 'off'
+          ? ''
+          : empty(t('No managed decisions recorded yet.'))
+    }`;
+  if (focus) {
+    const same = document.getElementById(focus);
+    if (same?.disabled) {
+      panel.querySelector('[data-routing]:enabled')?.focus({ preventScroll: true });
+      return;
+    }
+    const next = focus.startsWith('pfRoute-apply-') && document.getElementById(focus.replace('pfRoute-apply-', 'pfRoute-close-'));
+    const view = document.getElementById(focus.replace(/^pfRoute-\w+-/, 'pfRoute-view-'));
+    (same || next || view || $('RouteSummary'))?.focus({ preventScroll: true });
+  }
+}
+
+async function routeClick({ target }) {
+  const { routing: mode, operation, index } = target.dataset;
+  if ((!mode && !operation) || target.getAttribute('aria-disabled') === 'true') return;
+  const r = data?.routing?.rows[index];
+  if (operation && (!r || target.id !== `pfRoute-${operation}-${r.id}`)) return;
+  if (operation === 'view' && r) {
+    dialog().close();
+    document.dispatchEvent(new CustomEvent('routing:open', { detail: { seq: r.seq, channel: r.channel } }));
+    return;
+  }
+  if (operation) {
+    const values = { action: target.textContent, seq: r.seq, agent: r.agent, artifact: r.artifact };
+    const question = r.artifact
+      ? t('{action} for #{seq} → @{agent} at {artifact}?', values)
+      : t('{action} for #{seq} → @{agent}?', values);
+    const warning = operation === 'consume'
+      ? t('Confirm that no conditions remain. This cancels one unstarted turn.')
+      : t('This does not resolve other conditions.');
+    if (!window.confirm(question + ' ' + warning)) return;
+  }
+  // Native disabled drops keyboard focus before the panel refreshes.
+  target.setAttribute('aria-disabled', 'true');
+  try {
+    const body = mode ? { mode } : { operation, seq: r.seq, uid: r.uid, channel: r.channel, revision: r.revision,
+      ...(operation === 'consume' ? { run: r.retirable } : {}) };
+    const result = await api('/api/routing', { method: 'POST', body: JSON.stringify(body) });
+    await load(false, true);
+    if (result.ok === false) $('Sync').textContent = result.reason || t('Not admitted');
+  } catch {
+    $('Sync').textContent = t('Not changed · check permissions and refresh');
+  } finally {
+    target.removeAttribute('aria-disabled');
+  }
+}
+
 async function load(older = false, verify = false) {
   if (!dialog()?.open || (older && !data?.history.length)) return;
   const id = ++generation;
@@ -343,6 +437,12 @@ async function load(older = false, verify = false) {
     if (verify || !data) runtimeInfo(next.runtime);
     const prev = data;
     data = next;
+    if (
+      verify ||
+      JSON.stringify(prev?.routing) !== JSON.stringify(next.routing) ||
+      JSON.stringify(prev?.history) !== JSON.stringify(next.history)
+    )
+      routing(next.routing);
     if (verify || JSON.stringify(prev?.totals) !== JSON.stringify(next.totals)) $('Usage').innerHTML = usage();
     if (verify || JSON.stringify(prev?.history) !== JSON.stringify(next.history)) {
       const old = new Map([...$('History').querySelectorAll('details[open]')].map((el) => [el.dataset.row, el]));
@@ -400,6 +500,7 @@ export function openPerformance() {
   if (!dlg || document.documentElement.dataset.actorRole !== 'owner') return;
   if (!initialized) {
     initialized = true;
+    $('Routing').onclick = routeClick;
     $('Close').onclick = () => dlg.close();
     $('Refresh').onclick = () => load(false, true);
     $('Older').onclick = () => load(true);
@@ -427,7 +528,7 @@ export function openPerformance() {
       data = null;
       $('Older').hidden = true;
       $('Agent').replaceChildren();
-      for (const id of ['Usage', 'History', 'Live', 'Build', 'Warning']) $(id).replaceChildren();
+      for (const id of ['Usage', 'History', 'Live', 'Routing', 'Build', 'Warning']) $(id).replaceChildren();
     };
   }
   if (dlg.open) return;
@@ -445,6 +546,8 @@ export function watchPerformance(es, hash) {
   for (const event of [
     'ready',
     'message',
+    'message_updated',
+    'routing_updated',
     'run_started',
     'run_finished',
     'approval_requested',

@@ -133,7 +133,8 @@ suite('its question in the room', { concurrency: 6 }, () => {
     const reply = await r.reply();
     const [card] = await r.open();
     assert.equal(reply.body, `I need your choice first.\n\n${QUESTION}`, 'other AIs read what it asks');
-    assert.equal(reply.meta.thinking, 'I look at the task.');
+    assert.equal(reply.meta.progress, 'I look at the task.');
+    assert.equal(reply.meta.thinking, undefined);
     assert.deepEqual(reply.meta.asks, { ids: [card.id], text: QUESTION });
     await r.idle();
     await r.press(card, 'Files');
