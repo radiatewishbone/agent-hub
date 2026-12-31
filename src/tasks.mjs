@@ -1,6 +1,7 @@
 // Task commands serialize on the same writer as RunnerStore. The durable run
 // reservation is the outbox. Only its creator may put it on an in-memory queue.
 import { Reviews, reviewText } from './reviews.mjs';
+import { recordSource, sourcePage, taskSource } from './task-sources.mjs';
 import { createHash, randomUUID } from 'node:crypto';
 import { inspectCheckouts } from './task-checkout.mjs';
 import path from 'node:path';
@@ -324,6 +325,13 @@ export class Tasks {
           }
         : null,
     };
+    if (t.status === 'offered' && t.target && t.target_uid && t.target_uid === this.member(t.target, t))
+      result.attention_for = t.target;
+    if (t.source_seq) {
+      result.source = taskSource(this.db, t, detail);
+      if (result.source?.changed && current && live(t)) result.attention_for = t.owner;
+      delete result.source_seq;
+    }
     delete result.clearance;
     if (detail) {
       result.can_assign = !t.review && t.status === 'offered' && this.available(t, t.target, t.target_uid);
@@ -361,6 +369,7 @@ export class Tasks {
   }
   async readWithEvidence(args, auth) {
     this.actor(args, auth);
+    if (args.sources != null) return this.read(args, auth);
     const roots = args.id
       ? [this.lookup(args)]
       : this.page(args)
@@ -370,7 +379,11 @@ export class Tasks {
     return this.read(args, auth, observations);
   }
   read(args, auth, observations) {
-    this.actor(args, auth);
+    const actor = this.actor(args, auth);
+    if (args.sources != null) {
+      requireThat(actor.local, 'Only the local owner can select a source', 403);
+      return sourcePage(this.db, args);
+    }
     if (args.id) {
       const t = this.lookup(args);
       if (args.summary && !args.evidence) {
@@ -511,6 +524,8 @@ export class Tasks {
     if (a.staffing !== undefined)
       requireThat(requester.local && action === 'probe' && a.confirm === true && a.staffing?.objective?.task === a.id && a.id,
         'Confirm a planned task probe as the local owner', 403);
+    if (a.source !== undefined || action === 'link' || action === 'ack-source')
+      requireThat(requester.local && ['offer', 'link', 'ack-source'].includes(action), 'Only the local owner can link a source', 403);
     const prior = this.sql('SELECT 1 FROM task_events WHERE uid=? AND op=?').get(requester.uid, op);
     let states = new Map(),
       observations = new Map();
@@ -662,6 +677,10 @@ export class Tasks {
       let run = null,
         operationalDigest;
       switch (action) {
+        case 'link':
+        case 'ack-source':
+          precise();
+          break;
         case 'offer':
         case 'transfer':
         case 'supersede':
@@ -969,6 +988,10 @@ export class Tasks {
           requireThat(t.review, 'Unknown task action', 400);
           if (['review-accept', 'review-inspect', 'verdict', 'verify', 'accept-ops'].includes(action)) ready();
           operationalDigest = this.reviews.act(t, a, actor, auth.tokenId, note, observations);
+      }
+      if (a.source !== undefined || action === 'link' || action === 'ack-source') {
+        recordSource(this.db, t, action, a.source);
+        note = 'Message #' + a.source.seq + (note ? ' · ' + note : '');
       }
       const receipt = {
         ok: true,

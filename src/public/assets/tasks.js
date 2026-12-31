@@ -10,6 +10,8 @@ const options = (el, rows, value) => {
   if (rows.some(([id]) => id === value)) el.value = value;
 };
 const attention = (task) =>
+  task.status === 'offered' ||
+  task.source?.changed ||
   task.review ||
   task.recovery ||
   task.status === 'blocked' ||
@@ -21,6 +23,7 @@ const attention = (task) =>
   (!task.current && task.owner);
 const gate = (task) =>
   [
+    task.source?.changed ? t('Source changed') + (task.attention_for ? ' · @' + task.attention_for : '') : '',
     task.review ? t('Independent review') : '',
     task.can_write ? t('Write grant active') : t('No write grant'),
     task.risks ? tn(task.risks, '{n} open finding', '{n} open findings') : '',
@@ -41,6 +44,8 @@ const time = (value) => new Date(value).toLocaleString();
 const input = (label, key, value = '') => `<label>${label}<input name="${key}" value="${esc(value)}" autocomplete="off"></label>`;
 function actionLabel(key) {
   const names = {
+    link: t('Link to this task'),
+    'ack-source': t('Acknowledge source change'),
     decline: t('Decline'),
     start: t('Start'),
     release: t('Release'),
@@ -127,11 +132,12 @@ const notice = (s) => {
 };
 
 function list() {
-  const owners = [...new Set([...rows.values()].map((task) => task.owner).filter(Boolean))];
-  options($('Owner'), [['', t('All owners')], ...owners.map((o) => [o, `@${o}`])], $('Owner').value);
+  const recipient = (task) => task.owner || (task.status === 'offered' ? task.target || task.attention_for : null);
+  const owners = [...new Set([...rows.values()].map(recipient).filter(Boolean))];
+  options($('Owner'), [['', t('Owners and recipients')], ...owners.map((o) => [o, `@${o}`])], $('Owner').value);
   const matches = [...rows.values()].filter(
     (task) =>
-      (!$('Owner').value || task.owner === $('Owner').value) &&
+      (!$('Owner').value || recipient(task) === $('Owner').value) &&
       (!$('Status').value || task.status === $('Status').value) &&
       (!$('Blocked').checked || attention(task)),
   );
@@ -149,6 +155,137 @@ function list() {
     const row = [...$('List').children].find((button) => button.dataset.id === focusedId);
     (row || $('New')).focus();
   }
+}
+
+function sourceSection(source) {
+  const title = source
+    ? [t('Linked source'), '#' + source.seq, 'r' + source.revision, source.status, source.changed && t('Source changed')]
+        .filter(Boolean)
+        .join(' · ')
+    : t('Link a proposal or chat message');
+  return `<details id="tkSources" class="tk-gate">
+    <summary>${esc(title)}</summary>
+    <p>${t('A link records a reference only. Assignments and file grants stay unchanged.')}</p>
+    ${source?.changes?.length ? `<ol>${source.changes.map((e) =>
+      `<li>${esc(time(e.at))} · ${esc(e.note)}</li>`).join('')}</ol>
+      ${source.more ? t('Only these 20 changes will be acknowledged. Reopen to inspect the rest.') : ''}` : ''}
+    ${
+      source
+        ? ''
+        : `<label>${t('Message number')}<input inputmode="numeric" autocomplete="off"></label>
+      <button type="button" class="btn-secondary btn-sm" data-lookup>${t('Find message')}</button>
+      <button type="button" class="btn-secondary btn-sm" data-before="">${t('Refresh pending proposals')}</button>`
+    }
+    <div tabindex="-1" aria-label="${esc(t('Source messages'))}" role="group"></div></details>`;
+}
+
+function initSources(source) {
+  const panel = $('Sources');
+  const results = panel.querySelector('[role=group]');
+  const input = panel.querySelector('input');
+  const offer = $('Detail').querySelector('[data-action=offer]');
+  const renderSource = (s) => {
+    let action;
+    if (source) action = source.changed ? button('ack-source') : '';
+    else if (s.task_id)
+      action = `<button type="button" class="btn-secondary btn-sm" data-id="${esc(s.task_id)}">${t('Open linked task')}</button>`;
+    else if (offer)
+      action = `<button type="button" class="btn-secondary btn-sm" data-use>${t('Use for this offer')}</button>`;
+    else action = button('link');
+    const decision = s.decision_note ? `<p translate="no">${t('Decision')} · ${esc(s.decision_note)}</p>` : '';
+    const truncated = s.truncated
+      ? `<label><input type="checkbox"> ${t('Preview shortened. I inspected the full message in the room.')}</label>`
+      : '';
+    return `<article data-seq="${esc(s.seq)}" data-stamp="${esc(s.stamp)}"><strong>#${esc(s.seq)} · @${esc(s.sender)} · ${esc(s.status || s.kind)}</strong>
+${esc(s.subject)}<div tabindex="0" translate="no">${esc(s.body)}</div>${decision}${truncated}${action}</article>`;
+  };
+  let request = 0;
+  const load = async (args, focus = true) => {
+    const ticket = ++request;
+    if (focus) results.focus();
+    results.textContent = t('Loading…');
+    try {
+      if (source?.unavailable) {
+        results.innerHTML = esc(t('Source unavailable.')) + (source.changed ? button('ack-source') : '');
+      } else {
+        const { sources, next_before } = await read({ sources: 1, ...args });
+        if (!panel.isConnected || request !== ticket) return;
+        if (source && sources[0]?.stamp !== source.stamp) {
+          results.textContent = t('Source changed. Refresh the task before reviewing.');
+        } else {
+          results.innerHTML =
+            sources.map(renderSource).join('') || esc(args.source_seq ? t('Message unavailable.') : t('No unlinked pending proposals.'));
+          if (next_before)
+            results.insertAdjacentHTML(
+              'beforeend',
+              `<button type="button" class="btn-secondary btn-sm" data-before="${esc(next_before)}">${t('Older proposals')}</button>`,
+            );
+        }
+      }
+    } catch (err) {
+      if (!panel.isConnected || request !== ticket) return;
+      results.textContent = err.message;
+      notice(err.message);
+    }
+  };
+  panel.ontoggle = () => {
+    if (panel.open && !request) load(source ? { source_seq: source.seq } : {}, false);
+  };
+  const lookup = () => {
+    const seq = /^#?0*([1-9]\d*)$/.exec(input.value.trim())?.[1];
+    if (!seq || !Number.isSafeInteger(Number(seq))) {
+      notice(t('Enter a positive message number.'));
+      input.focus();
+      return;
+    }
+    load({ source_seq: seq });
+  };
+  if (input)
+    input.onkeydown = (e) => {
+      if (e.key === 'Enter') {
+        e.preventDefault();
+        lookup();
+      }
+    };
+  panel.onclick = (e) => {
+    const control = e.target.closest('button');
+    if (!control) return;
+    if (control.dataset.id) {
+      if (
+        (creating || $('Detail').querySelector('form').dataset.draft) &&
+        !confirm(t('Discard this draft and open the linked task?'))
+      )
+        e.stopPropagation();
+      return;
+    }
+    e.stopPropagation();
+    const { before, lookup: find, action } = control.dataset;
+    if (before !== undefined) return load(before ? { before } : {});
+    if (find !== undefined) return lookup();
+    const row = control.closest('article');
+    const check = row?.querySelector('input');
+    if (check && !check.checked) {
+      check.focus();
+      notice(t('Inspect the full message in the room first.'));
+      return;
+    }
+    const { seq, stamp } = row?.dataset || source;
+    const ref = { seq: Number(seq), stamp };
+    if (action) return submit(action, null, ref);
+    offer.dataset.source = JSON.stringify(ref);
+    offer.textContent = t('Create offer with source #{seq}', ref);
+    panel.open = false;
+    offer.nextElementSibling.hidden = false;
+    const result = offer.form.elements.result;
+    (result.value ? offer : result).focus();
+  };
+  if (offer)
+    offer.nextElementSibling.onclick = (e) => {
+      delete offer.dataset.source;
+      offer.textContent = t('Create offer');
+      e.target.hidden = true;
+      offer.focus();
+    };
 }
 
 function revisionRows(history, artifact) {
@@ -316,6 +453,7 @@ function render(task) {
   $('Detail').innerHTML =
     `<small>${t('Revision')} ${task.revision} / ${esc(statusLabel(task.status))} · @${esc(task.issuer)}</small>
     <h2 tabindex="-1">${esc(task.result)}</h2>${esc(task.criteria)}<br><code>${esc(task.id)}</code>
+    ${sourceSection(task.source)}
     <form>${task.dependency_issue ? `<p role="status"><strong>${t('Prerequisite blocked.')}</strong> ${esc(task.dependency_issue)} ${active ? t('Stop the run.') : ''} ${active || task.lease ? t('Preserve work and reconcile uncertain effects before any restart.') : ''}</p>` : ''}${reviewView(task)}
     <div class="tk-gate"><strong>${esc(task.owner ? '@' + task.owner : task.target ? t('Offered to @{handle}', { handle: task.target }) : t('Unassigned'))}</strong> ${esc(task.uid || task.target_uid)}<br>
       ${esc(gate(task))}<br>${esc(task.reason)}</div>
@@ -349,6 +487,7 @@ ${t('Checkout')} ${esc(a.checkout || '—')} · ${t('inspected')} ${esc(a.inspec
           }</article>`,
       )
       .join('')}`;
+  initSources(task.source);
 }
 
 async function refresh(id = current?.id, reset = false, notification = false) {
@@ -386,6 +525,7 @@ async function refresh(id = current?.id, reset = false, notification = false) {
           const { task: status } = await read({ id, summary: 1 });
           if (ticket !== generation) return;
           if (
+            JSON.stringify(status.source) === JSON.stringify(current.source) &&
             status.evidence_seq === current.history.at(-1)?.seq &&
             gate(status) === gate(current) &&
             JSON.stringify(status.blocked) === JSON.stringify(current.blocked) &&
@@ -396,17 +536,22 @@ async function refresh(id = current?.id, reset = false, notification = false) {
         task ??= (await read({ id })).task;
         if (ticket !== generation) return;
         rows.set(id, task);
-        const draft = current?.id === id && $('Detail').querySelector('form')?.dataset.draft;
+        const draft = current?.id === id && ($('Detail').querySelector('form')?.dataset.draft || $('Sources')?.open);
         if (draft) {
           const changed =
             task.history.at(-1)?.seq !== current.history.at(-1)?.seq ||
             gate(task) !== gate(current) ||
+            JSON.stringify(task.source) !== JSON.stringify(current.source) ||
             task.dependency_issue !== current.dependency_issue ||
             JSON.stringify(task.blocked) !== JSON.stringify(current.blocked) ||
             JSON.stringify(task.review_detail?.current) !== JSON.stringify(current.review_detail?.current);
           if (changed || $('Detail').querySelector('[data-action]:disabled')) {
             for (const button of $('Detail').querySelectorAll('[data-action]')) button.disabled = true;
-            notice(t('Task changed. Copy your draft before refreshing to see current actions.'));
+            notice(
+              $('Detail').querySelector('form')?.dataset.draft
+                ? t('Task changed. Copy your draft before refreshing to see current actions.')
+                : t('Task changed. Refresh to see current actions.'),
+            );
           }
         } else if (
           !current ||
@@ -450,10 +595,16 @@ async function refresh(id = current?.id, reset = false, notification = false) {
   }
 }
 
-async function submit(action, planned) {
+async function submit(action, planned, source) {
   if (busy || !dialog().open || document.documentElement.dataset.actorRole !== 'owner') return;
   const data = Object.fromEntries(new FormData($('Detail').querySelector('form')));
-  const payload = { ...scope(), action, op: crypto.randomUUID(), target: data.target, note: data.note || '' };
+  const payload = { ...scope(), action, op: crypto.randomUUID(), source };
+  if (!source || action === 'offer') Object.assign(payload, { target: data.target, note: data.note || '' });
+  else {
+    const form = $('Detail').querySelector('form');
+    if (form.querySelector('[data-action]:disabled')) return;
+    if (form.dataset.draft && !confirm(t('Discard the unsaved task draft and record this reference?'))) return;
+  }
   if (planned) {
     const { role, staffing } = planned;
     if (!confirm(t('Send this read-only question to @{id}? The result becomes task evidence.', role))) return;
@@ -493,7 +644,7 @@ async function submit(action, planned) {
         Object.assign(payload, { due_at: deadline.getTime(), due: data.due.trim(), responsible: data.responsible });
       }
     }
-    if (action === 'finding') delete payload.run;
+    if (source || action === 'finding') delete payload.run;
     if (action === 'resolve' || action === 'extend') payload.evidence_seq = current.history.at(-1)?.seq;
   }
   if (['supersede', 'offer'].includes(action) || (action === 'reopen' && current?.review)) {
@@ -531,8 +682,9 @@ async function submit(action, planned) {
       return;
     payload.confirm = true;
   }
-  if (['cancel', 'supersede', 'transfer'].includes(action) && !confirm(t('Revoke the current assignment and request a stop?')))
+  if (action === 'transfer' && !confirm(t('Revoke this assignment and request a stop? Until accepted the offer has no owner. A decline leaves it open to other eligible members.')))
     return;
+  if (['cancel', 'supersede'].includes(action) && !confirm(t('Revoke the current assignment and request a stop?'))) return;
   const trigger = $('Detail').querySelector(':focus');
   busy = true;
   generation++;
@@ -546,6 +698,7 @@ async function submit(action, planned) {
     const reply = await api('/api/tasks', { method: 'POST', body: JSON.stringify(payload) });
     // Keep the submitted form inert until refresh replaces it, even if that read fails.
     $('Detail').querySelector('form')?.setAttribute('inert', '');
+    $('Sources')?.remove();
     next = reply.id;
     uncertain = null;
     current = null;
@@ -555,6 +708,8 @@ async function submit(action, planned) {
     if (!e.status || e.status >= 500) {
       uncertain = { signature, op: payload.op };
       notice(t('Outcome unknown. Retry unchanged to recover the receipt.'));
+    } else if (action === 'offer' && source && e.status === 409) {
+      notice(e.message + ' ' + t('Reselect a changed source here to keep this draft.'));
     } else notice(e.message);
   } finally {
     busy = false;
@@ -580,6 +735,7 @@ function showProbeDraft(draft) {
     notice(t('Staffing draft unavailable. Compare again.'));
     return;
   }
+  $('Sources')?.remove();
   form.dataset.draft = 'yes';
   form.innerHTML = `<h3>${t('Planned read-only probe')} · ${esc(role.key)} · @${esc(role.id)}</h3>
     <p>${esc(role.question)}</p><p>${esc(role.provider)} / ${esc(role.model)} · ${esc(role.deliverable)}</p>
@@ -674,8 +830,9 @@ export function initTasks(state) {
     current = null;
     list();
     $('Detail').innerHTML =
-      `<h2>${t('Offer a task')}</h2><form>${fields({})}${input(t('Target handle · blank for open offer'), 'target')}${button('offer', t('Create offer'))}</form>`;
-    $('Detail').querySelector('input').focus();
+      `<h2>${t('Offer a task')}</h2>${sourceSection()}<form>${fields({})}${input(t('Target handle · blank for open offer'), 'target')}${button('offer', t('Create offer'))}<button type="button" class="btn-secondary btn-sm" hidden>${t('Remove source')}</button></form>`;
+    initSources();
+    $('Detail').querySelector('[name=result]').focus();
   };
   $('Detail').oninput = (e) => {
     if (e.target.form) e.target.form.dataset.draft = 'yes';
@@ -732,12 +889,15 @@ export function initTasks(state) {
         });
     }
     if (data?.id) {
+      const fromSource = $('Sources')?.contains(e.target);
       creating = false;
       current = null;
       $('Detail').replaceChildren();
-      refresh(data.id);
+      refresh(data.id).then(() => {
+        if (fromSource && current?.id === data.id && document.activeElement === document.body) $('Detail').querySelector('h2')?.focus();
+      });
     }
-    if (data?.action) submit(data.action);
+    if (data?.action) submit(data.action, null, data.source && JSON.parse(data.source));
   };
 }
 export function watchTasks(es) {

@@ -179,3 +179,11 @@
   padding-left: 18px;
   margin: 4px 0 10px;
 }
+#tkSources summary {
+  cursor: pointer;
+  font-weight: 600;
+}
+#tkSources article > div {
+  max-height: 24vh;
+  overflow: auto;
+}

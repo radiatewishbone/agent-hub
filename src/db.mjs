@@ -985,6 +985,35 @@ export class HubDB {
         uid TEXT NOT NULL, action TEXT NOT NULL, at TEXT NOT NULL, note TEXT, run TEXT,
         op TEXT, digest TEXT, receipt TEXT, UNIQUE(uid,op));
       CREATE INDEX IF NOT EXISTS task_history ON task_events(task,seq);
+      CREATE TABLE IF NOT EXISTS task_sources(
+        task TEXT PRIMARY KEY, message TEXT UNIQUE NOT NULL, seq INTEGER UNIQUE NOT NULL,
+        revision INTEGER NOT NULL, version INTEGER NOT NULL DEFAULT 0, seen INTEGER NOT NULL DEFAULT 0);
+      CREATE TRIGGER IF NOT EXISTS task_source_change AFTER UPDATE OF
+        body,subject,deleted_at,channel,proposal_status,proposal_decision_note,proposal_decided_by,meta_json ON messages
+      WHEN EXISTS (SELECT 1 FROM task_sources WHERE seq=OLD.seq AND message=OLD.id) AND (
+        OLD.body IS NOT NEW.body OR OLD.subject IS NOT NEW.subject OR OLD.deleted_at IS NOT NEW.deleted_at OR
+        OLD.channel IS NOT NEW.channel OR OLD.proposal_status IS NOT NEW.proposal_status OR
+        OLD.proposal_decision_note IS NOT NEW.proposal_decision_note OR OLD.proposal_decided_by IS NOT NEW.proposal_decided_by OR
+        CASE WHEN OLD.meta_json IS NEW.meta_json THEN 0
+          WHEN json_valid(OLD.meta_json) AND json_valid(NEW.meta_json) THEN
+            json_extract(OLD.meta_json,'$.private','$.managed_notice','$.blind_sealed','$.blind_round','$.blind_round_id') IS NOT
+            json_extract(NEW.meta_json,'$.private','$.managed_notice','$.blind_sealed','$.blind_round','$.blind_round_id')
+          ELSE 1 END)
+      BEGIN
+        INSERT INTO task_events(task,revision,actor,uid,action,at,note)
+          SELECT t.id,json_extract(t.doc,'$.revision'),'system','system','source-changed',
+            strftime('%Y-%m-%dT%H:%M:%fZ','now'),'Message #'||OLD.seq||
+              CASE WHEN NEW.deleted_at IS NOT NULL THEN ' removed'
+                   WHEN NEW.proposal_status IN ('approved','changes_requested','rejected') AND
+                     (NEW.proposal_status IS NOT OLD.proposal_status OR NEW.proposal_decision_note IS NOT OLD.proposal_decision_note
+                       OR NEW.proposal_decided_by IS NOT OLD.proposal_decided_by) THEN ' · '||NEW.proposal_status
+                   ELSE ' updated' END
+          FROM task_sources s JOIN tasks t ON t.id=s.task WHERE s.seq=OLD.seq;
+        UPDATE task_sources SET version=last_insert_rowid() WHERE seq=OLD.seq;
+        UPDATE tasks SET changed=last_insert_rowid(),
+          doc=json_set(doc,'$.updated',strftime('%Y-%m-%dT%H:%M:%fZ','now'))
+          WHERE id=(SELECT task FROM task_sources WHERE seq=OLD.seq);
+      END;
       CREATE TABLE IF NOT EXISTS task_attempts(
         run TEXT PRIMARY KEY, task TEXT NOT NULL, revision INTEGER NOT NULL, agent TEXT NOT NULL, uid TEXT NOT NULL,
         generation INTEGER, probe INTEGER NOT NULL, queued TEXT NOT NULL, dispatched TEXT, terminal TEXT,

@@ -1011,6 +1011,8 @@ function createOwnedHubServer(options, config, roomLock) {
       checkTickets();
     }
     if (event === 'message_updated' || event === 'message_deleted') {
+      if (data?.seq && db._stmt('SELECT 1 FROM task_sources WHERE seq=? AND version<>seen').get(data.seq))
+        broadcastEvent('tasks_updated', {}, null, true);
       for (const w of waiters) {
         if (w.readRevision != null && w.channel === data.channel && w.readRevision !== db.channelReadRevision(w.channel)) {
           w.resolve({ woke: true });

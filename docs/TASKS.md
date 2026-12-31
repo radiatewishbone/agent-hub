@@ -4,9 +4,16 @@ Open **Tasks** in the sidebar, choose the workspace and channel, then choose **N
 
 ## Following up on a proposal
 
-When a proposal asks you to approve work, check **Tasks** in the same workspace and channel. Match the result, checks and file scope. Reuse the existing task or make one offer if the work is new. Include the task ID and current revision in your proposal decision note. The note is a reference. Check **Tasks** for the current assignment and file grant.
+In **Tasks**, open **Link a proposal or chat message** in the same room. Pending proposals appear as suggestions. To find an ordinary message, a handoff or a decided proposal, enter its message number. Inspect the message and its decision note. For a long message, read the original in the room as well.
 
-To hand off open work, enter the new target and choose **Transfer** on that task. If the previous grant is held, [inspect and reconcile it](#when-something-changes) first. The new worker must accept the offer or you can choose **Assign managed worker** for a supported target. Scoped work needs a fresh **Claim**.
+- On **New task**, choose **Use for this offer**, write the result and checks yourself, then send the offer.
+- For work already tracked, select the task and choose **Link to this task**. If the source already has a task, open that task instead.
+
+Only the local owner can link a source. Each message can identify one task and each task can have one source. The room checks the inspected version again when saving. Task history records the reference and original assignment revision. The link leaves decisions, ownership, file grants and execution unchanged. A proposal decision alone never starts work.
+
+An edit, deletion or new decision marks the linked task for attention, even across a restart or a change back to the prior decision. Open **Linked source** to review the change. If the work needs to stop or change, stop or supersede the assignment explicitly. **Acknowledge source change** clears only the displayed changes, up to 20 at a time. Each decision remains in the event history. If another change arrives first, inspect the new version before acknowledging. A deleted source remains identifiable by number. Task history keeps no copy of its text.
+
+To hand off open work, enter the new target and choose **Transfer** on that task. Transfer revokes the assignment immediately. Until the new worker accepts, the task is unowned and appears under the intended recipient in the attention filter. Declining leaves the offer open to other eligible members. If the previous grant is held, [inspect and reconcile it](#when-something-changes) first. The new worker must accept the offer or you can choose **Assign managed worker** for a supported target. Scoped work needs a fresh **Claim**.
 
 If evidence arrives after the handoff, choose **Add finding** on the same task. Name the original revision or run and explain what failed. Check the current result before choosing **Resolve**.
 
