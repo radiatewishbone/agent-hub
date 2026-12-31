@@ -4668,7 +4668,13 @@ function renderDiffDrawerUI() {
     const folder = JSON.stringify([state.workspaceId, composerChannel(), activeGitRepo()]);
     if (container.dataset.diffFolder !== folder) container.querySelector('[data-diff-popover]')?.remove();
     container.dataset.diffFolder = folder;
+    const hadFocus = container.contains(document.activeElement);
     keepTyping(container, () => { container.innerHTML = html; });
+    // Staging can disable the action or remove its entire row.
+    if (hadFocus && document.activeElement === document.body) {
+      (container.querySelector('[data-diff-select-file][aria-pressed="true"]') ||
+        container.querySelector('[data-diff-scope][aria-pressed="true"]') || container.querySelector('[data-diff-refresh]'))?.focus();
+    }
   }
   if (state.gitStatus?.ok === false) setText('diffSub', t('Unavailable'));
   else if ($('diffSub') && state.gitStatus?.isGit) {
@@ -4771,12 +4777,13 @@ async function openDiffDrawer({ scope = null, file = '', fromRef = '', toRef = '
   applyRightPanelWidth({ expand: true });
   renderWorkspaceGitBar();
   if (window.innerWidth <= 1120) openRightDrawer();
-  focusPanel($('closeDiffBtn'));
+  $('closeDiffBtn').focus({ preventScroll: true });
   await refreshDiffDrawer({ loadAux: true });
 }
 
 function closeDiffDrawer() {
   state.diffOpen = false;
+  if ($('rightPanel').classList.contains('open')) closeMobileDrawers();
   setHidden('diffMode', true);
   if (!state.threadData && !state.inspectedAgentId) setHidden('rosterMode', false);
   applyRightPanelWidth();
@@ -12439,10 +12446,10 @@ function bindEvents() {
         if ($('leftSidebar').classList.contains('open')) { closeMobileDrawers(); return $('mobileMenuBtn').focus(); }
         if (state.browser.open && !drawer) return closeBrowserDrawer();
         if (state.threadSeq != null) return dismissThread();
-        if (state.inspectedAgentId != null || state.diffOpen) {
-          const backToPeople = !state.diffOpen && panelOpeners.detailsFromPeople;
-          if (state.diffOpen) closeDiffDrawer(); else closeKitchenInspector();
-          if (drawer && !backToPeople) closeMobileDrawers();
+        if (state.diffOpen) return closeDiffDrawer();
+        if (state.inspectedAgentId != null) {
+          closeKitchenInspector();
+          if (drawer && !panelOpeners.detailsFromPeople) closeMobileDrawers();
           return returnFocus();
         }
         if (drawer) { closeMobileDrawers(); return returnFocus($('rosterToggleBtn')); }

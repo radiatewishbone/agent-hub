@@ -869,8 +869,7 @@ async function teammateView({ page, post, db, url }) {
   assert.deepEqual(problems, []);
 }
 
-/** The clicked control has focus while the drawer renders again, so every step here goes through a click. */
-async function reviewAndCommit({ page, db, url }) {
+async function prepareReview({ page, db, url }) {
   const repo = path.join(db.getWorkspace('default').cwd, 'shop');
   const git = (...args) => execFileSync('git', args, { cwd: repo, encoding: 'utf8' });
   mkdirSync(repo);
@@ -887,6 +886,65 @@ async function reviewAndCommit({ page, db, url }) {
   await page.setViewportSize({ width: 1440, height: 860 });
   await page.goto(url);
   await page.locator('#connIndicator.conn-live').waitFor();
+  return git;
+}
+
+async function keyboardReview(room) {
+  const { page } = room;
+  await prepareReview(room);
+  const composer = page.locator('#msgInput');
+  await composer.focus();
+  await page.keyboard.press('ControlOrMeta+Shift+D');
+  const drawer = page.locator('#diffBody');
+  await drawer.locator('.diff-drawer-code', { hasText: '// cart.js' }).waitFor();
+  const focused = el => el.evaluate(node => node === document.activeElement);
+  assert.ok(await focused(page.locator('#closeDiffBtn')));
+  // On macOS WebKit, Option-Tab includes buttons in keyboard navigation.
+  const tabKey = process.platform === 'darwin' && page.context().browser().browserType() === webkit ? 'Alt+Tab' : 'Tab';
+  const tabTo = async target => {
+    for (let n = 0; n < 24; n++) {
+      await page.keyboard.press(tabKey);
+      if (await focused(target)) return;
+    }
+    assert.fail(`Could not tab to ${target}`);
+  };
+  const all = drawer.getByRole('group', { name: 'Diff scope' }).getByRole('button', { name: 'All', exact: true });
+  await tabTo(all);
+  await page.keyboard.press('Enter');
+  await drawer.locator('[data-diff-stage-all]:enabled').waitFor();
+  assert.equal(await all.getAttribute('aria-pressed'), 'true');
+  assert.ok(await focused(all));
+
+  const files = drawer.getByRole('group', { name: 'Changed files' });
+  const price = files.locator('[data-diff-select-file="price.js"]');
+  await tabTo(price);
+  await page.keyboard.press('Space');
+  await drawer.locator('.diff-drawer-code', { hasText: '// price.js' }).waitFor();
+  assert.equal(await price.getAttribute('aria-pressed'), 'true');
+  assert.ok(await focused(price));
+  await page.keyboard.press(tabKey);
+  assert.ok(await focused(files.getByRole('button', { name: 'Stage price.js', exact: true })));
+  await page.keyboard.press('Enter');
+  await files.getByRole('button', { name: 'Unstage price.js' }).waitFor();
+  assert.ok(await focused(price));
+  await page.keyboard.press('Escape');
+  await drawer.waitFor({ state: 'hidden' });
+  assert.ok(await focused(composer));
+
+  await resize(page, 640);
+  await composer.focus();
+  await page.keyboard.press('ControlOrMeta+Shift+D');
+  assert.ok(await focused(page.locator('#closeDiffBtn')));
+  await page.keyboard.press('Enter');
+  await drawer.waitFor({ state: 'hidden' });
+  assert.equal(await page.locator('#drawerBackdrop').isVisible(), false);
+  assert.ok(await focused(composer));
+}
+
+/** The clicked control has focus while the drawer renders again, so every step here goes through a click. */
+async function reviewAndCommit(context) {
+  const { page } = context;
+  const git = await prepareReview(context);
   await page.keyboard.press('ControlOrMeta+Shift+D');
   const drawer = page.locator('#diffBody');
   const tab = (name) => drawer.getByRole('button', { name, exact: true });
@@ -2140,6 +2198,7 @@ for (const engine of [chromium, webkit].filter((e) => !process.env.ROOM_BROWSER 
   test(`${engine.name()} • keep unsent text in the room it was typed in`, { timeout: 35_000 },
     t => withRoom(t, engine, unsentText, 'full', { runnersEnabled: true }));
   test(`${engine.name()} • write to the room next to the browser panel`, t => withRoom(t, engine, browserBesideChat, 'full'));
+  test(`${engine.name()} • review changes by keyboard`, t => withRoom(t, engine, keyboardReview, 'full'));
   test(`${engine.name()} • review changes file by file, stage one and commit it`, t => withRoom(t, engine, reviewAndCommit, 'full'));
   test(`${engine.name()} • merge only the commits that were on screen`, { timeout: 45_000 }, t => withRoom(t, engine, mergeWhatWasShown, 'full'));
 
