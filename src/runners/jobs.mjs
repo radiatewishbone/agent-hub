@@ -237,13 +237,13 @@ export class JobSupervisor {
     return job;
   }
 
-  #scheduleRespawn(id, rt, delayMs, bumpRestart = false) {
+  #scheduleRespawn(id, rt, delayMs) {
     rt.timer = setTimeout(() => {
       rt.timer = null;
       if (this.closed || rt.stopping || this.live.get(id) !== rt) return;
       const fresh = this.store.getJob(id);
       if (!fresh) return;
-      this.#spawn(fresh, rt, bumpRestart);
+      this.#spawn(fresh, rt, true);
     }, delayMs);
     rt.timer.unref?.();
   }
@@ -266,12 +266,11 @@ export class JobSupervisor {
 
   #spawn(job, rt, bumpRestart = false) {
     if (this.closed || rt.stopping) return;
-    if (!this.store.beginJob(job.id)) {
+    if (!this.store.beginJob(job.id, bumpRestart)) {
       this.live.delete(job.id);
       this.broadcast('job_updated', { job: this.store.getJob(job.id) });
       return;
     }
-    if (bumpRestart) this.store.updateJob(job.id, { restart_count: (job.restart_count || 0) + 1 });
     // Scheduled retries reuse both the job ID and runtime. Keep the last attempt through the final read.
     this.attempts.set(job.id, { id: randomUUID(), version: 0, listeners: new Set() });
     let child;
@@ -314,7 +313,7 @@ export class JobSupervisor {
 
       if (latest.interval_sec > 0) {
         this.#setState(job.id, { ...baseStop, status: 'scheduled' });
-        return this.#scheduleRespawn(job.id, rt, latest.interval_sec * 1000, true);
+        return this.#scheduleRespawn(job.id, rt, latest.interval_sec * 1000);
       }
 
       if (!(latest.restart_policy === 'always' || (latest.restart_policy === 'on-failure' && exitCode !== 0))) {
@@ -332,12 +331,11 @@ export class JobSupervisor {
         return this.#setState(job.id, { ...baseStop, status: 'crashed' });
       }
 
-      const nextCount = (latest.restart_count || 0) + 1;
       const delayMs = Math.min(this.backoffBaseMs * Math.pow(2, Math.min(rt.crashTimes.length - 1, 5)), 30_000);
-      this.#appendLog(job.id, rt, 'system', `Exited ${exitCode == null ? 'without an exit code' : 'with code ' + exitCode}; restarting in ${delayMs}ms (attempt #${nextCount}).`);
+      this.#appendLog(job.id, rt, 'system', `Exited ${exitCode == null ? 'without an exit code' : 'with code ' + exitCode}; retry scheduled in ${delayMs}ms.`);
       this.#flushLogs(job.id, rt);
-      this.#setState(job.id, { ...baseStop, status: 'scheduled', restart_count: nextCount });
-      this.#scheduleRespawn(job.id, rt, delayMs, false);
+      this.#setState(job.id, { ...baseStop, status: 'scheduled' });
+      this.#scheduleRespawn(job.id, rt, delayMs);
     };
 
     child.stdout?.on('data', (chunk) => current() && this.#appendLog(job.id, rt, 'stdout', chunk.toString('utf8')));

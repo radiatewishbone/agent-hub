@@ -276,6 +276,7 @@ test('heavy retries and intervals need free capacity or a later manual start', (
   t.mock.timers.tick(1000);
   assert.equal(children.length, 3);
   for (const id of [retry, interval]) {
+    assert.equal(store.getJob(id).restart_count, 0);
     assert.equal(store.getJob(id).status, 'blocked');
     assert.equal(store.getJob(id).auto_start, true);
   }
@@ -289,6 +290,10 @@ test('heavy retries and intervals need free capacity or a later manual start', (
   assert.equal(children.length, 3);
   jobs.startJob(retry);
   assert.equal(children.length, 4);
+  children[3].emit('close', 1);
+  t.mock.timers.tick(1000);
+  assert.equal(children.length, 5);
+  assert.equal(store.getJob(retry).restart_count, 1);
 });
 
 test('heavy capacity survives stop timeout, shutdown, migration and orphan recovery', async (t) => {

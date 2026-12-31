@@ -545,15 +545,15 @@ export class RunnerStore {
     return this.getJob(id);
   }
 
-  beginJob(id) {
+  beginJob(id, restart = false) {
     const ts = nowIso();
     // Reserve before spawn, including the window before we know the PID.
     const started = this.#run(`UPDATE runner_jobs SET status = 'running', pid = NULL, last_exit_code = NULL,
-      last_stopped_at = NULL, last_started_at = ?, updated_at = ?
+      restart_count = restart_count + ?, last_stopped_at = NULL, last_started_at = ?, updated_at = ?
       WHERE id = ? AND status NOT IN ('running','unconfirmed','interrupted')
       AND (heavy = 0 OR NOT EXISTS (
         SELECT 1 FROM runner_jobs WHERE heavy != 0 AND status IN ('running','unconfirmed','interrupted')
-      ))`, ts, ts, id).changes > 0;
+      ))`, restart ? 1 : 0, ts, ts, id).changes > 0;
     if (!started) {
       // Never overwrite an outstanding reservation, even for the same job.
       this.#run(`UPDATE runner_jobs SET status = 'blocked', updated_at = ?
