@@ -20,7 +20,7 @@ const JOB_COLS =
 const RUN_PATCH_COLS = [
   'reply_seq', 'status', 'session_id', 'cost_usd', 'error', 'ended_at', 'diff_json', 'output_json',
   'input_tokens', 'output_tokens', 'cached_tokens', 'context_used', 'context_window', 'timeline_json',
-  'checkpoint_before', 'checkpoint_after', 'model', 'error_kind', 'cwd', 'followup', 'joined_run',
+  'checkpoint_before', 'checkpoint_after', 'model', 'error_kind', 'cwd', 'followup', 'joined_run', 'edited_text',
 ];
 const WAIT_PATCH_COLS = ['notice_seq', 'account', 'label', 'opens_at', 'start_at', 'status', 'attempts', 'run_id', 'carry_json'];
 const JOB_PATCH_COLS = [
@@ -34,7 +34,7 @@ const EXTRA_COLUMNS = [
   ['runner_sessions', ['reported_context_json', 'context_reading_json', 'context_revision'], "TEXT NOT NULL DEFAULT ''"],
   ['runner_runs', ['instance_uid', 'diff_json', 'output_json', 'timeline_json', 'checkpoint_before', 'checkpoint_after', 'model', 'error_kind', 'cwd'], "TEXT NOT NULL DEFAULT ''"],
   // A message that came while its agent was busy: what became of it (waiting, handed, read, late), and the run that took it in.
-  ['runner_runs', ['followup', 'joined_run'], "TEXT NOT NULL DEFAULT ''"],
+  ['runner_runs', ['followup', 'joined_run', 'edited_text'], "TEXT NOT NULL DEFAULT ''"],
   ['runner_runs', ['input_tokens', 'output_tokens', 'cached_tokens', 'context_used', 'context_window'], 'INTEGER NOT NULL DEFAULT 0'],
   ['runner_approvals', ['instance_uid', 'expires_at'], "TEXT NOT NULL DEFAULT ''"],
   ['runner_approvals', ['protected'], 'INTEGER NOT NULL DEFAULT 0'],
@@ -372,6 +372,8 @@ export class RunnerStore {
   }
 
   getRun(id) { return this.#get(`SELECT ${RUN_COLS} FROM runner_runs WHERE id = ?`, id) || null; }
+  /** What a person made of the message while it waited, else ''. */
+  editedText(id) { return this.#get('SELECT edited_text FROM runner_runs WHERE id = ?', id)?.edited_text || ''; }
   listFollowups(limit = 60) { return this.#all(`SELECT ${RUN_COLS} FROM runner_runs WHERE followup != '' ORDER BY rowid DESC LIMIT ?`, limit); }
   /** The messages that a run read after it had started, oldest first. */
   joinedSeqs(runId) {

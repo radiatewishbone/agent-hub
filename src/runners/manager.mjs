@@ -388,6 +388,7 @@ export class RunnerManager {
       backoffBaseMs: options.jobBackoffMs,
     });
     this.keychain = options.keychain || new Keychain();
+    this.stopping = new Set(); // turns of deleted agents whose process has not ended yet
     this.codexLogins = new Map(); // one for each account folder
     this.agents = new Map();
     this.live = new Map();
@@ -818,7 +819,7 @@ export class RunnerManager {
     const stopOne = (s) => {
       if (!s || seen.has(s)) return;
       seen.add(s);
-      stops.push(Promise.resolve(s.stop?.()).catch(() => {}));
+      stops.push((async () => s.stop?.())().catch(() => {}));
     };
     stopOne(st.session);
     if (st.sessionsByChannel) {
@@ -1063,7 +1064,7 @@ export class RunnerManager {
     const login = this.codexLogins.get(account);
     if (Date.now() - login.at > 10 * 60_000) this.#refreshCodexLogin(st, login);
     if (login.kind === 'api-key') return false;
-    return [...this.agents.values()].some((o) => o !== st && o.current && o.config.provider === 'codex' && accountKey(o.current.startedAs || o.config, this.baseEnv) === account);
+    return [...this.stopping, ...[...this.agents.values()].map((o) => o.current || o.precompacting)].some((turn) => turn && turn.account === account);
   }
 
   #refreshCodexLogin(st, login) {
@@ -1079,17 +1080,19 @@ export class RunnerManager {
     child.stdout.on('data', (d) => (out += d));
     child.stderr.on('data', (d) => (out += d));
     const done = () => {
+      const wasSerial = login.kind !== 'api-key';
       Object.assign(login, { kind: /api key/i.test(out) ? 'api-key' : /chatgpt/i.test(out) ? 'chatgpt' : 'unknown', at: Date.now(), checking: false });
+      if (wasSerial && login.kind === 'api-key') this.#offerCapacity();
     };
     child.on('error', done);
     child.on('close', done);
     setTimeout(() => killTree(child), 15000).unref?.();
   }
 
-  #kickCodex(except) {
-    for (const o of this.agents.values()) {
-      if (o !== except && o.config.provider === 'codex' && !o.current && o.queue.length) setImmediate(() => this.#runNext(o));
-    }
+  /** A place came free: everyone who waits looks again, and #runNext decides. */
+  #offerCapacity(except) {
+    if (this.closed) return;
+    for (const o of this.agents.values()) if (o !== except && !o.current && o.queue.length) setImmediate(() => this.#runNext(o));
   }
 
   /** Nobody can answer in a room that is archived. */
@@ -1188,6 +1191,7 @@ export class RunnerManager {
       this.runtime.autoWake?.resetCircuitBreaker?.(id);
     }
     if (!st.current) this.#stopAllSessions(st).catch(() => {});
+    if (st.queue.length) setImmediate(() => this.#runNext(st));
     this.#syncAgentRow(config, this.#agentPresence(st), st);
     this.#broadcastAgents();
     return { ...this.#agentView(st), warning };
@@ -1195,6 +1199,8 @@ export class RunnerManager {
 
   deleteAgent(id) {
     const st = this.#requireAgent(id);
+    const closing = st.current || st.precompacting;
+    if (closing) this.stopping.add(closing);
     st.deleted = true;
     this.#cancelQueue(st);
     if (st.current) {
@@ -1206,7 +1212,7 @@ export class RunnerManager {
     const stopP = this.#stopAllSessions(st).catch(() => {});
     st.stopped = stopP;
     this.agents.delete(id);
-    if (st.config.provider === 'codex') stopP.then(() => this.#kickCodex(st)); // one that waited for this sign-in
+    if (closing) stopP.then(() => { this.stopping.delete(closing); this.#offerCapacity(st); });
     this.#clearPrecompacted(st.config.uid);
     for (const [k, v] of [...this.hopPauses.entries()]) if (v.target === id) this.hopPauses.delete(k);
     this.store.deleteAgentConfig(id, st.config.uid);
@@ -1522,6 +1528,7 @@ export class RunnerManager {
       if (clean.length > 20000) throw new RunnerHttpError(400, 'queued turn text exceeds 20000 characters');
       item.overrideText = clean;
       item.msg = { ...item.msg, body: clean };
+      this.store.updateRun(item.run.id, { edited_text: clean }); // for a retry
       this.#endCarried(st, [item]);
     }
     if (mode !== undefined) {
@@ -1667,8 +1674,8 @@ export class RunnerManager {
 
   #activeRunCount() {
     let n = 0;
-    for (const st of this.agents.values()) if (st.current || st.finalizing) n += 1;
-    return n;
+    for (const st of this.agents.values()) if (st.current || st.finalizing || st.precompacting) n += 1;
+    return n + this.stopping.size;
   }
 
   #pendingApprovalsForAgent(agentId) {
@@ -3186,6 +3193,7 @@ export class RunnerManager {
       return skipRun(errText, { error_kind: 'budget' });
     };
 
+    if (!item.carriedBy && msg.seq && this.db.getMessage(msg.seq)?.deleted_at) return skipRun('Its message was deleted before this run started');
     if (this.db.getChannel(msg.channel)?.archived) return skipRun(`#${msg.channel} was archived before this run started`);
     if (!this.#isAllowedByChannelRoster(st, msg.channel, { isBroadcastAll: Boolean(msg.meta?.mention_all) })) {
       return skipRun(`Removed from #${msg.channel} before this run started`);
@@ -3230,7 +3238,7 @@ export class RunnerManager {
         const validPre = pre && pre.revision === savedBefore.context_revision ? pre : null;
         const preEval = evaluatePrecompactThresholds(savedBefore.reading?.usage_live, c);
         if (validPre?.shouldAutoRotate || preEval.shouldAutoRotate) {
-          st.precompacting = true;
+          st.precompacting = { account: c.provider === 'codex' ? accountKey(c, this.baseEnv) : null };
           try {
             await this.compactSession(c.id, msg.channel, {
               expectedRevision: savedBefore.context_revision,
@@ -3243,6 +3251,7 @@ export class RunnerManager {
             this.#pushLog(st, 'compaction', `auto-compaction skipped: ${redactSecrets(compactErr?.message || String(compactErr))}`);
           } finally {
             st.precompacting = false;
+            this.#offerCapacity(st);
           }
           if (this.closed || this.paused || this.memoryPaused || st.deleted) {
             return skipRun('hub paused or stopped during auto-compaction');
@@ -3253,7 +3262,7 @@ export class RunnerManager {
     const startedSeq = typeof this.db.readMessages === 'function' ? this.db.readMessages({ channel: msg.channel, limit: 1 }).at(-1)?.seq || 0 : 0;
 
     const ctx = {
-      run_id: run.id, hop, msg, channel: msg.channel, startedSeq, gitBaselinePromise: null,
+      run_id: run.id, hop, msg, channel: msg.channel, startedSeq, gitBaselinePromise: null, account: c.provider === 'codex' ? accountKey(c, this.baseEnv) : null,
       contextRevision: crypto.randomUUID(), autoCompactedAt,
       text: '', thinking: '', activity: [], timeline: [], events: [], eventsTruncated: false, eventSeq: 0,
       plan: [], usageLive: null, approvals: [], output: { chunks: [], bytes: 0, truncated: false },
@@ -3332,9 +3341,10 @@ export class RunnerManager {
         this.#closeOutRun(st, ctx, `removed from #${ctx.kickedFromChannel} mid-run`);
         this.#broadcastAgents();
         setImmediate(() => this.#runNext(st));
-        if (c.provider === 'codex') this.#kickCodex(st);
+        this.#offerCapacity(st);
         return;
       }
+      if (!st.config.enabled) ctx.interrupted = true;
       if (ctx.interrupted) {
         return this.#onTurnEnd(st, { ok: false, resultText: '', costUsd: 0, usage: null, sessionId: null, error: 'Interrupted by the human.', denials: [] });
       }
@@ -4146,12 +4156,7 @@ export class RunnerManager {
       st.ending = null;
       st.finalizing = false;
       if (!st.budgetPaused && !st.authPaused && !this.closed && !st.deleted) setImmediate(() => this.#runNext(st));
-      if (c.provider === 'codex' && !this.closed) this.#kickCodex(st);
-      if (this.memoryConcurrencyCap != null && !this.closed && !this.paused && !this.memoryPaused) {
-        for (const other of this.agents.values()) {
-          if (other !== st && !other.current && other.queue.length) setImmediate(() => this.#runNext(other));
-        }
-      }
+      if (ctx.account || this.memoryConcurrencyCap != null) this.#offerCapacity(st);
     }
   }
 
@@ -4501,8 +4506,10 @@ export class RunnerManager {
     const st = this.#findAgentForRun(run);
     if (!st) throw new RunnerHttpError(409, 'the agent that owned this run no longer exists');
     const trigger = run.trigger_seq ? this.db.getMessage(run.trigger_seq) : null;
-    if (!trigger) throw new RunnerHttpError(409, 'the triggering message is gone');
-    const msg = withJoined(trigger, this.store.joinedSeqs(run.id).map((seq) => this.db.getMessage(seq)).filter((m) => m && !m.deleted_at));
+    if (!trigger || trigger.deleted_at) throw new RunnerHttpError(409, 'the triggering message is gone');
+    if (this.#queueFull(st)) throw new RunnerHttpError(409, `@${st.config.id} has too much to do right now. Try again in a minute.`);
+    const edited = this.store.editedText(run.id);
+    const msg = withJoined(edited ? { ...trigger, body: edited } : trigger, this.store.joinedSeqs(run.id).map((seq) => this.db.getMessage(seq)).filter((m) => m && !m.deleted_at));
 
     const cleanModel = String(model || '').trim();
     const cleanEffort = String(effort || '').trim();
@@ -4522,6 +4529,7 @@ export class RunnerManager {
     this.store.updateRun(run.id, { status: 'retried' });
     this.limits.drop(st.config.uid, { seq: run.trigger_seq });
     const enq = this.#enqueue(st, retryMsg, run.hop || 0);
+    if (edited && enq.queued) this.store.updateRun(enq.run_id, { edited_text: edited });
     return {
       ok: true, run_id: enq?.run_id || null, agent: st.config.id,
       model: cleanModel || st.config.model || '', persisted: Boolean(persistModel && (cleanModel || cleanEffort)),
