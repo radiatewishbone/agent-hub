@@ -98,6 +98,7 @@ export class ClaudeSession extends StdioSession {
     this.adoptTimer = null;
     this.steerStartMs = opts.steerStartMs || STEER_START_MS;
     this.stopReason = '';
+    this.costSoFar = 0; // Claude Code reports a running total, not what a turn cost. null: not known yet
   }
 
   /** null: Claude Code has not said its version yet. */
@@ -105,6 +106,7 @@ export class ClaudeSession extends StdioSession {
 
   start() {
     if (this.alive) return;
+    this.costSoFar = this.sessionId ? null : 0; // the total of a resumed conversation starts with what it cost before
     const args = [
       ...this.command.prefixArgs,
       ...buildClaudeArgs(this.config, { resumeSessionId: this.sessionId, fork: Boolean(this.forkOf) && this.sessionId === this.forkOf, systemPrompt: this.systemPrompt, mcpConfigFile: this.mcpConfigFile, readOnlyDirs: this.readOnlyDirs }),
@@ -380,6 +382,8 @@ export class ClaudeSession extends StdioSession {
       }
 
       case 'result': {
+        const total = Number(ev.total_cost_usd) || 0, before = this.costSoFar;
+        if (total > 0) this.costSoFar = total;
         if (this.adopted && !readUuids(ev).includes(this.adopted)) return this.#awaitAdopted(); // the end of another turn
         this.adopted = '';
         const carried = [...this.steers.values()].filter((s) => !s.read && !s.cancelled).map((s) => s.id);
@@ -396,7 +400,7 @@ export class ClaudeSession extends StdioSession {
           this.reportedContext = { sessionId: this.sessionId, model, context: this.contextMode, contextWindow: window.contextWindow };
           this.emit('session', { sessionId: this.sessionId, model, reportedContext: this.reportedContext });
         }
-        const reportedCost = Number(ev.total_cost_usd || 0);
+        const reportedCost = before == null ? 0 : total < before ? total : total - before; // less than before: the count began again
         const lastStepUsage = this.lastStepUsage;
         this.#resetTurn(true);
         const extraErrors = Array.isArray(ev.errors) ? ev.errors.map((e) => (typeof e === 'string' ? e : e?.message || JSON.stringify(e))).filter(Boolean).join('; ') : '';
