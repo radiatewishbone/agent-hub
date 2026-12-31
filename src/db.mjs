@@ -1,4 +1,4 @@
-import { conflicts, recoveredEffects, resources } from './runners/effects.mjs';
+import { commonGitDir, conflicts, recoveredEffects, resources } from './runners/effects.mjs';
 import crypto from 'node:crypto';
 import fs from 'node:fs';
 import path from 'node:path';
@@ -357,6 +357,56 @@ export function pathMatchesLeasePattern(rawPath, rawPattern) {
     if (typeof path.matchesGlob === 'function' && path.matchesGlob(target, pattern)) return true;
   } catch { /* ignore malformed glob */ }
   return false;
+}
+
+// Old rows used JS realpath, which can preserve the spelling of an alias.
+// Never follow a replacement symlink when interpreting a stored identity.
+export function storedTaskPath(dir) {
+  try {
+    if (dir && fs.realpathSync(dir) === dir) return fs.realpathSync.native(dir);
+  } catch { /* missing checkout: retain the recorded exclusion */ }
+  return dir;
+}
+
+function scopePath(root, value) {
+  const full = path.resolve(root, normalizeLeasePath(value));
+  let dir = full;
+  while (true) {
+    try {
+      return path.resolve(fs.realpathSync.native(dir), path.relative(dir, full));
+    } catch (err) {
+      if (!['ENOENT', 'ENOTDIR'].includes(err.code) || dir === path.dirname(dir)) return '';
+      dir = path.dirname(dir);
+    }
+  }
+}
+
+// A relative legacy claim starts at its own workspace, which can be below
+// the checkout. Absolute paths can name a linked checkout from any room.
+export function taskOverlap(root, paths, repo, otherRoot, otherPaths) {
+  let insensitive = false;
+  try {
+    insensitive = fs.realpathSync.native(path.join(root, '.GIT')) === fs.realpathSync.native(path.join(root, '.git'));
+  } catch { /* case-sensitive or missing checkout */ }
+  const key = p => insensitive ? p.normalize('NFC').toLowerCase() : p;
+  const held = paths.map(p => scopePath(root, p));
+  const overlaps = file => {
+    const relative = path.relative(root, file);
+    if (!relative) return true;
+    if (relative === '..' || relative.startsWith('..' + path.sep) || path.isAbsolute(relative))
+      return held.some(p => !p || leasePatternsOverlap(key(p), key(file)));
+    return held.some(p => !p || leasePatternsOverlap(key(path.relative(root, p)), key(relative)));
+  };
+  return otherPaths.some(value => {
+    if (!value || (!otherRoot && !path.isAbsolute(value))) return false;
+    const full = scopePath(otherRoot || root, value);
+    if (!full) return true;
+    if (overlaps(full)) return true;
+    let top = full;
+    while (top !== path.dirname(top) && !fs.existsSync(path.join(top, '.git'))) top = path.dirname(top);
+    return top !== root && top !== path.dirname(top) && commonGitDir(top) === repo &&
+      overlaps(path.resolve(root, path.relative(top, full)));
+  });
 }
 
 export function leasePatternsOverlap(rawA, rawB) {
@@ -927,12 +977,90 @@ export class HubDB {
       CREATE TRIGGER IF NOT EXISTS forget_routing_passes AFTER DELETE ON channels BEGIN
         DELETE FROM routing_passes WHERE channel=OLD.name;
       END;
+      CREATE TABLE IF NOT EXISTS tasks(
+        id TEXT PRIMARY KEY, workspace TEXT NOT NULL, channel TEXT NOT NULL, doc TEXT NOT NULL, changed INTEGER NOT NULL);
+      CREATE INDEX IF NOT EXISTS tasks_channel ON tasks(workspace,channel,changed);
+      CREATE TABLE IF NOT EXISTS task_events(
+        seq INTEGER PRIMARY KEY, task TEXT NOT NULL, revision INTEGER NOT NULL, actor TEXT NOT NULL,
+        uid TEXT NOT NULL, action TEXT NOT NULL, at TEXT NOT NULL, note TEXT, run TEXT,
+        op TEXT, digest TEXT, receipt TEXT, UNIQUE(uid,op));
+      CREATE INDEX IF NOT EXISTS task_history ON task_events(task,seq);
+      CREATE TABLE IF NOT EXISTS task_attempts(
+        run TEXT PRIMARY KEY, task TEXT NOT NULL, revision INTEGER NOT NULL, agent TEXT NOT NULL, uid TEXT NOT NULL,
+        generation INTEGER, probe INTEGER NOT NULL, queued TEXT NOT NULL, dispatched TEXT, terminal TEXT,
+        outcome TEXT, checkout TEXT, inspected TEXT, cwd TEXT, reconciled TEXT);
+      CREATE INDEX IF NOT EXISTS task_runs ON task_attempts(task,queued);
+      CREATE TABLE IF NOT EXISTS run_stops(run TEXT PRIMARY KEY, uid TEXT NOT NULL, requested TEXT NOT NULL,
+        acknowledged TEXT, effective TEXT, outcome TEXT NOT NULL);
+      CREATE TABLE IF NOT EXISTS task_leases(generation INTEGER PRIMARY KEY AUTOINCREMENT, workspace TEXT NOT NULL,
+        task TEXT UNIQUE, revision INTEGER NOT NULL, uid TEXT NOT NULL, paths TEXT NOT NULL, mode TEXT NOT NULL,
+        expires INTEGER NOT NULL, held INTEGER NOT NULL, root TEXT NOT NULL, repo TEXT NOT NULL);
+      CREATE INDEX IF NOT EXISTS lease_workspace ON task_leases(workspace);
+      CREATE TABLE IF NOT EXISTS task_integrations(repo TEXT PRIMARY KEY, workspace TEXT NOT NULL, started TEXT NOT NULL);
+      CREATE TABLE IF NOT EXISTS task_participants(handle TEXT PRIMARY KEY,uid TEXT UNIQUE NOT NULL);
+      CREATE TRIGGER IF NOT EXISTS task_retire AFTER DELETE ON agents
+        BEGIN DELETE FROM task_participants WHERE handle=OLD.id; END;
+      CREATE TRIGGER IF NOT EXISTS task_detach AFTER UPDATE OF metadata_json ON agents
+        WHEN json_valid(NEW.metadata_json) AND (json_extract(NEW.metadata_json,'$.removed_at') IS NOT NULL
+          OR json_extract(NEW.metadata_json,'$.retired_at') IS NOT NULL OR json_extract(NEW.metadata_json,'$.managed')=1)
+        BEGIN DELETE FROM task_participants WHERE handle=NEW.id; END;
+      CREATE TABLE IF NOT EXISTS task_credentials(token INTEGER PRIMARY KEY, uid TEXT NOT NULL);
+      CREATE TRIGGER IF NOT EXISTS task_channel_delete BEFORE DELETE ON channels
+        WHEN EXISTS(SELECT 1 FROM tasks WHERE channel=OLD.name)
+        BEGIN SELECT RAISE(ABORT,'Archive channels with task history instead'); END;
+      CREATE TRIGGER IF NOT EXISTS task_channel_move BEFORE UPDATE OF name,workspace_id ON channels
+        WHEN (NEW.name<>OLD.name OR NEW.workspace_id<>OLD.workspace_id) AND EXISTS(SELECT 1 FROM tasks WHERE channel=OLD.name)
+        BEGIN SELECT RAISE(ABORT,'Cannot move channels with task history'); END;
       CREATE TABLE IF NOT EXISTS hub_meta (key TEXT PRIMARY KEY, value TEXT NOT NULL);
     `);
+    // Store only the credential row reference, never its secret. Pre-lineage
+    // grants cannot prove which credential delegated them: keep for inspection.
+    this.addColumnIfMissing('task_events','specification','TEXT');
+    if (!this.hasColumn('task_leases','credential')) this.db.exec('UPDATE task_leases SET held=1');
+    for (const table of ['task_leases','task_attempts']) this.addColumnIfMissing(table,'credential','INTEGER');
+    this.db.exec(`CREATE TRIGGER IF NOT EXISTS task_token_hold AFTER UPDATE OF revoked_at ON participant_tokens
+      WHEN NEW.revoked_at IS NOT NULL BEGIN
+        UPDATE task_leases SET held=1 WHERE credential=NEW.id OR generation IN
+          (SELECT generation FROM task_attempts WHERE credential=NEW.id AND terminal IS NULL AND reconciled IS NULL);
+      END;`);
     this.ensureMemory();
     this.addColumnIfMissing('routing_log', 'request_scope', 'TEXT');
     this.addColumnIfMissing('routing_log', 'retired_run', 'TEXT');
     this.ensureV3Tables();
+    // A later re-invite must not resurrect a live attempt or a write grant.
+    // A roster change fences authority; it does not prove process termination.
+    for (const [name,event,room,agent] of [
+      ['insert',"INSERT ON channel_members WHEN NEW.state='kicked'",'NEW.channel','NEW.agent_id'],
+      ['update',"UPDATE OF state ON channel_members WHEN NEW.state='kicked'",'NEW.channel','NEW.agent_id'],
+      ['reset',"DELETE ON channel_members WHEN EXISTS(SELECT 1 FROM channels WHERE name=OLD.channel AND members_restricted=1)",'OLD.channel','OLD.agent_id'],
+    ]) this.db.exec(`CREATE TRIGGER IF NOT EXISTS task_roster_${name} AFTER ${event} BEGIN
+        UPDATE task_leases SET held=1 WHERE task IN (SELECT id FROM tasks WHERE channel=${room} AND json_extract(doc,'$.owner')=${agent});
+        INSERT OR IGNORE INTO run_stops(run,uid,requested,outcome)
+          SELECT run,uid,strftime('%Y-%m-%dT%H:%M:%fZ','now'),'unresolved' FROM task_attempts
+          WHERE agent=${agent} AND terminal IS NULL AND reconciled IS NULL AND task IN (SELECT id FROM tasks WHERE channel=${room});
+      END;`);
+    // Policy changes need not touch channel_members. Check the final invited
+    // set (only-online inserts first), and fence the actual attempt actor:
+    // a probe may not belong to the task owner. Nothing on reopen unholds.
+    const implicit = agent => `NOT EXISTS (SELECT 1 FROM channel_members m
+      WHERE m.workspace_id=NEW.workspace_id AND m.channel=NEW.name AND m.state='member' AND m.agent_id=${agent})`;
+    for (const [name,event,scope,affected] of [
+      ['restrict','UPDATE OF members_restricted ON channels WHEN OLD.members_restricted=0 AND NEW.members_restricted=1',
+        't.channel=NEW.name',implicit],
+      ['archive','UPDATE OF archived ON channels WHEN NEW.archived=1','t.channel=NEW.name',()=> '1'],
+      ['workspace','UPDATE OF archived ON workspaces WHEN NEW.archived=1','t.workspace=NEW.id',()=> '1'],
+      ['exclude',`UPDATE OF metadata_json ON agents WHEN json_valid(NEW.metadata_json) AND
+          (NEW.metadata_json LIKE '%excluded_channels%' OR NEW.metadata_json LIKE '%removed_at%' OR NEW.metadata_json LIKE '%retired_at%')`,
+        `(json_extract(NEW.metadata_json,'$.removed_at') IS NOT NULL OR json_extract(NEW.metadata_json,'$.retired_at') IS NOT NULL
+          OR t.channel IN (SELECT lower(value) FROM json_each(NEW.metadata_json,'$.excluded_channels')))`,agent=>`${agent}=NEW.id`],
+    ]) this.db.exec(`CREATE TRIGGER IF NOT EXISTS task_access_${name} AFTER ${event} BEGIN
+        UPDATE task_leases SET held=1 WHERE task IN (SELECT t.id FROM tasks t WHERE ${scope}
+          AND ${affected("json_extract(t.doc,'$.owner')")}) ${name==='restrict'?"AND uid!='local-owner'":''};
+        INSERT OR IGNORE INTO run_stops(run,uid,requested,outcome)
+          SELECT a.run,a.uid,strftime('%Y-%m-%dT%H:%M:%fZ','now'),'unresolved'
+          FROM task_attempts a JOIN tasks t ON t.id=a.task
+          WHERE a.terminal IS NULL AND a.reconciled IS NULL AND ${scope} AND ${affected('a.agent')};
+      END;`);
     this.migrateClaimsWorkspaceScope();
     this.migrateDeliveries();
     this.migrateMentionsText();
@@ -3829,6 +3957,70 @@ export class HubDB {
     return set;
   }
 
+  // Protected grants are separate: no legacy id or scope key can name one.
+  // Expired or interrupted grants still exclude writers until reconciled.
+  // Workspaces can point to linked checkouts of the same project.
+  taskRepo(workspace,root) {
+    return commonGitDir(root || this.getWorkspace(workspace)?.cwd);
+  }
+
+  // The writer transaction covers check + reservation only. Never await Git
+  // with BEGIN IMMEDIATE open. A process death deliberately leaves the fence.
+  assertNoIntegration(workspace,repo) {
+    this.guardRunnerEffects(null, repo);
+    if (this._stmt('SELECT repo,workspace FROM task_integrations').all().some(row =>
+      row.workspace === workspace || storedTaskPath(row.repo) === repo)) {
+      throw statusError(409,'Git integration in progress or interrupted. Inspect the repository before retrying.');
+    }
+  }
+
+  async withTaskIntegration(workspace,root,operation) {
+    const id=String(workspace || 'default').trim().toLowerCase() || 'default';
+    const repo=this.taskRepo(id,root);
+    const guard=()=>{
+      if (this.taskRepo(id,root)!==repo) throw statusError(409,'Git root changed during integration');
+      this.guardTaskIntegration(id,root);
+    };
+    this.#withTx(()=>{
+      guard();
+      this.assertNoIntegration(id,repo);
+      this._stmt('INSERT INTO task_integrations(repo,workspace,started) VALUES(?,?,?)').run(repo,id,nowIso());
+    });
+    try { return await operation(guard); }
+    finally { this._stmt('DELETE FROM task_integrations WHERE repo=? AND workspace=?').run(repo,id); }
+  }
+
+  guardTaskIntegration(workspace,root) {
+    this.guardRunnerEffects(root || this.getWorkspace(workspace)?.cwd, null, true);
+    const id=String(workspace || 'default').trim().toLowerCase() || 'default';
+    const repo = this.taskRepo(id,root);
+    if (this._stmt('SELECT repo,workspace FROM task_leases').all().some(row =>
+      row.workspace === id || storedTaskPath(row.repo) === repo)) {
+      throw statusError(409,'Task grant outstanding. Review and release before integrating.');
+    }
+  }
+
+  protectedConflict(workspace, paths, mode = 'exclusive', repo = '') {
+    if (!paths.length) return false;
+    const grants = this._stmt('SELECT * FROM task_leases').all();
+    if (!grants.length) return false;
+    const cwd = this.getWorkspace(workspace)?.cwd;
+    return grants.some(g => {
+      if (mode === 'shared' && g.mode === 'shared' && !g.held && g.expires > Date.now()) return false;
+      const held = storedTaskPath(g.root);
+      const common = storedTaskPath(g.repo);
+      // Task paths are relative to the checkout root. Runner paths are absolute.
+      const other = repo && repo === common ? held : cwd || (workspace === g.workspace ? held : '');
+      return taskOverlap(held, JSON.parse(g.paths), common, other, paths);
+    });
+  }
+
+  #guardTaskLease(claim) {
+    if (this.protectedConflict(claim.workspace_id, [...this.#claimLeasePatterns(claim)], claim.mode)) {
+      throw statusError(409, 'Protected task scope overlaps. Inspect Tasks; legacy force cannot override it.');
+    }
+  }
+
   #leaseConflict(claim) {
     const requested = this.#claimLeasePatterns(claim);
     if (!requested.size) return null;
@@ -3856,6 +4048,7 @@ export class HubDB {
   }
 
   #assertLeaseAvailable(claim) {
+    this.#guardTaskLease(claim);
     const conflict = this.#leaseConflict(claim);
     if (conflict) throw statusError(409, conflict.message);
   }
@@ -3902,6 +4095,7 @@ export class HubDB {
       const nextFilePath = cleanFilePath || existing?.file_path || '';
       const nextPaths = cleanPaths.length > 0 || (Array.isArray(paths) && paths.length > 0)
         ? cleanPaths : safeJsonParse(existing?.paths_json, []);
+      this.#guardTaskLease({ workspace_id: cleanWs, paths: nextPaths, file_path: nextFilePath, mode: cleanMode });
       if (!force) {
         const conflict = this.#leaseConflict({
           scope_key: key, workspace_id: cleanWs, owner: normOwner, mode: cleanMode, paths: nextPaths, file_path: nextFilePath,
@@ -3975,6 +4169,7 @@ export class HubDB {
     const cleanWs = normWsFilter(workspace_id);
     const existing = this.getClaim(idOrKey, cleanWs);
     if (!existing || existing.status !== 'active' || (cleanWs && existing.workspace_id && existing.workspace_id !== cleanWs)) return null;
+    this.#guardTaskLease(existing);
     if (existing.expired) this.#assertLeaseAvailable(existing);
     const rawTtl = ttl_minutes === null || ttl_minutes === undefined || ttl_minutes === '' ? DEFAULT_FILE_LEASE_TTL_MINUTES : ttl_minutes;
     let expiresAt = null;
@@ -3992,6 +4187,7 @@ export class HubDB {
     const active = this.listClaims({ status: 'active', workspace_id });
     const conflicts = [];
     for (const file of checkedFiles) {
+      if (this.protectedConflict(workspace_id || 'default', [file])) conflicts.push({file, reason:'protected_task'});
       for (const claim of active) {
         if ((normAgent && claim.owner === normAgent) || claim.mode !== 'exclusive') continue;
         for (const pattern of this.#claimLeasePatterns(claim)) {
@@ -4293,6 +4489,13 @@ export class HubDB {
     };
   }
 
+  taskIdentity(handle) {
+    const meta=this.getAgent(handle)?.metadata;
+    if (meta?.removed_at || meta?.retired_at) return '';
+    if (meta?.managed) return this.currentInstanceUid(handle);
+    return this._stmt('SELECT uid FROM task_participants WHERE handle=?').get(handle)?.uid || '';
+  }
+
   createParticipantToken({ agent_id, label = '', created_by = this.defaultHuman } = {}) {
     const normAgent = normalizeAgent(agent_id, this.aliases);
     if (!normAgent || normAgent === 'all' || normAgent === 'system' || normAgent.length > 64) {
@@ -4305,6 +4508,10 @@ export class HubDB {
       normAgent, String(label || '').trim().slice(0, 120), raw.slice(0, 14), sha256Hex(raw),
       normalizeAgent(created_by, this.aliases) || this.defaultHuman, nowIso(),
     );
+    if (!this.getAgent(normAgent)?.metadata?.managed) {
+      this._stmt('INSERT OR IGNORE INTO task_participants VALUES(?,?)').run(normAgent,crypto.randomUUID());
+    }
+    this._stmt('INSERT INTO task_credentials VALUES (?,?)').run(info.lastInsertRowid, this.taskIdentity(normAgent));
     return { token: raw, record: this.hydrateParticipantToken(this._stmt('SELECT * FROM participant_tokens WHERE id = ?').get(info.lastInsertRowid)) };
   }
 

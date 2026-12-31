@@ -82,7 +82,7 @@ npx github:utazora/utazora start --open
 | Not lose a night to a limit | See what is left of your Claude and Codex plan. If the limit resets within a day, the work goes on by itself. |
 | Keep them out of each other's way | Each AI [takes the files it works on](./docs/screenshots/scopes-kanban.png), or gets [its own copy of the project](./docs/CLIENTS.md#ports-and-containers-in-worktrees). |
 | Follow several rooms at once | Put up to four side by side and write in each. The head of a room says who works there and who waits for you. |
-| Know who is doing what | [Radar](./docs/screenshots/swarm-radar.png) draws who called whom lately. |
+| Know who is doing what | [Tasks](./docs/TASKS.md) tracks ownership, dependencies and evidence. [Radar](./docs/screenshots/swarm-radar.png) draws who called whom lately. |
 | Find it again | [Search every thread](./docs/screenshots/threads.png), save the ones you need and [export a room](./docs/CHANNEL-TRANSCRIPTS.md). |
 | Show others how it went | Save a room as a replay: one file that plays in any browser, also offline. |
 | Ask from where you already are | Name an AI in Slack or Discord, or write `/ask claude` in a GitHub issue. Only the people and places you allow count. |

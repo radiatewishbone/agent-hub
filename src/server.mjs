@@ -19,6 +19,7 @@ import {
 import { appStatus } from './app-status.mjs';
 import { AutoWakeEngine, pickApprovalModeForProvider } from './auto-wake.mjs';
 import { Routing, routingMeta } from './routing.mjs';
+import { Tasks } from './tasks.mjs';
 import { AgentBusBridge, TELEGRAM_TOKEN_KEY, TelegramBridge } from './bridge.mjs';
 import { OUTSIDE_SERVICES, OutsideBridge } from './outside.mjs';
 import { createBrowserCdpManager } from './browser-cdp.mjs';
@@ -711,7 +712,7 @@ async function listWorktreesToReview(repoHint, gitDir, opts, { refresh = false, 
 }
 
 function computeUiBuildHashCached(publicDir) {
-  const rels = ['index.html', 'assets/app.js', 'assets/app.css', 'assets/performance.js', 'assets/performance.css', 'assets/views.js', 'assets/runners.js'];
+  const rels = ['index.html', 'assets/app.js', 'assets/app.css', 'assets/performance.js', 'assets/performance.css', 'assets/tasks.js', 'assets/tasks.css', 'assets/views.js', 'assets/runners.js'];
   const key = [String(VERSION), ...rels.map((rel) => statMtime(path.join(publicDir, rel), 'missing'))].join('|');
   const cached = UI_BUILD_HASH_CACHE.get(publicDir);
   if (cached && cached.key === key) return cached.hash;
@@ -1770,6 +1771,7 @@ function createOwnedHubServer(options, config, roomLock) {
     ...options.openSessions,
   });
 
+  runtime.tasks = new Tasks(runtime);
   if (config.runners.enabled) {
     const runnerEnv = options.runnerEnv || process.env;
     runner = new RunnerManager(runtime, {
@@ -1810,6 +1812,7 @@ function createOwnedHubServer(options, config, roomLock) {
         try { return (await fsp.stat(binding.worktree_path)).isDirectory() ? binding.worktree_path : null; } catch { return null; }
       },
       onBeforeTurn: async ({ agentId, runId, channel, cwd }) => {
+        if (runtime.tasks.attempt(runId)) return null;
         const ref = await maybeCheckpoint(cwd, {
           channel: channel || 'general', runId: `${runId}-before`, label: `Before @${agentId} turn`,
           meta: { agentId, runId, phase: 'before' },
@@ -1818,6 +1821,7 @@ function createOwnedHubServer(options, config, roomLock) {
       },
       onAfterTurn: async ({ agentId, runId, channel, cwd, status, ok, empty = false, costUsd, checkpointBefore, fatalAuth = false }) => {
         if (cwd) invalidateFileCache(cwd);
+        if (hubClosed || runtime.tasks.attempt(runId)) return null;
         const checkpointAfter =
           (await maybeCheckpoint(cwd, {
             channel: channel || 'general', runId: `${runId}-after`, label: `After @${agentId} turn`,
@@ -1840,6 +1844,7 @@ function createOwnedHubServer(options, config, roomLock) {
     db.ensureRunnerRunIndexes();
   }
 
+  runtime.tasks.recover();
   autoWake = new AutoWakeEngine({
     db, config, runnerManager: runner, broadcastEvent, getActiveWaiters: getMessageWaiters, postAndBroadcast,
     env: options.runnerEnv || process.env,
@@ -5412,6 +5417,21 @@ function createOwnedHubServer(options, config, roomLock) {
       return c.json(result.created ? 201 : 200, { ...result, agent: agent?.id || callableApp(id.provider) });
     }),
 
+    'GET /api/tasks': c => {
+      if (!c.boundAgent) c.requireLocalOwner(c.req,'Local owner required');
+      return runtime.tasks.read(Object.fromEntries(c.sp),c.boundAgent ? c.authCtx : {localOwner:true});
+    },
+    'POST /api/tasks': async c => {
+      if (!c.boundAgent) c.requireLocalOwner(c.req,'Local owner required');
+      const auth=c.boundAgent ? c.authCtx : {localOwner:true};
+      const body=await readJsonBody(c.req);
+      try { return await runtime.tasks.command(body,auth); }
+      catch (err) {
+        if (err.status!==409) throw err;
+        const current=body.id ? runtime.tasks.read(body,auth).task : undefined;
+        return c.json(409,{ok:false,error:err.message,origin:'tasks',current});
+      }
+    },
     'GET /api/messages': async (c) => {
       const readerAgent = c.boundAgent || c.sp.get('agent') || '';
       const mentionsForParam = c.sp.get('mentions_for') || null;
@@ -5730,15 +5750,16 @@ function createOwnedHubServer(options, config, roomLock) {
     )],
     ['POST', /^\/api\/worktrees\/([^/]+)\/merge$/, withOwner(ownerApi('Merging git worktrees'), async (c, m) => {
       const body = await readJsonBody(c.req);
-      const result = await mergeWorktree(
-        resolveWorktreeRepoRoot(body.workspace_id || ''),
+      const root=resolveWorktreeRepoRoot(body.workspace_id || '');
+      const result = await db.withTaskIntegration(body.workspace_id,root,guard=>mergeWorktree(
+        root,
         decodeParam(m[1], 'Malformed worktree id'),
         {
           strategy: body.strategy || 'merge', remove_after: body.remove_after === true,
           expected_head: body.expected_head, expected_base: body.expected_base,
         },
-        worktreeOpts(),
-      );
+        { ...worktreeOpts(), guard },
+      ));
       if (!result.ok && result.conflict) {
         return c.json(409, {
           ok: false, conflict: true, id: result.id, branch: result.branch, base_branch: result.base_branch, error: result.error,
@@ -5751,9 +5772,10 @@ function createOwnedHubServer(options, config, roomLock) {
       const body = await readOptionalJson(c.req);
       const wsId = c.sp.get('workspace_id') || body.workspace_id || '';
       const force = c.sp.get('force') === 'true' || c.sp.get('force') === '1' || body.force === true;
-      const result = await removeWorktree(
-        resolveWorktreeRepoRoot(wsId), decodeParam(m[1], 'Malformed worktree id'), { force }, worktreeOpts(),
-      );
+      const root=resolveWorktreeRepoRoot(wsId);
+      const result = await db.withTaskIntegration(wsId,root,guard=>removeWorktree(
+        root, decodeParam(m[1], 'Malformed worktree id'), { force }, { ...worktreeOpts(), guard },
+      ));
       broadcastEvent('worktrees_updated', { action: 'removed', id: result.id, workspace_id: wsId || 'default' });
       return result;
     })],
@@ -6517,7 +6539,7 @@ function createOwnedHubServer(options, config, roomLock) {
       if (!auth) return sendJson(res, 401, { error: 'Unauthorized — supply Bearer token or login cookie' });
 
       const { actor, boundAgent } = auth;
-      const authCtx = boundAgent ? { boundAgent, actor } : { actor };
+      const authCtx = boundAgent ? { boundAgent, actor, tokenId:auth.tokenId } : { actor };
       const send = actor !== 'teammate' ? sendJson
         : (r, status, data, headers) => sendJson(r, status, viewForTeammate(data, db.getAgentExcludedChannels(boundAgent)), headers);
       const requireOwner = (what) => {

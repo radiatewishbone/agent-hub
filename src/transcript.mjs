@@ -269,6 +269,9 @@ export async function exportTranscript(db, c, headers, implementation) {
       implementation: { ...implementation, role: 'exporter' }, schema: 'agent-hub/channel-transcript/v1', channel, workspace: workspace.name, workspace_id: workspace.id,
       exported_at: new Date().toISOString(), message_count: people.reduce((n, p) => n + p.n, 0),
       participant_count: people.length,
+      // No task text, target, actor, ids or evidence in a shareable transcript.
+      ...(!scoped && includes.usage ? {task_status: reader.prepare(`SELECT json_extract(doc,'$.status') AS state,
+        count(*) AS count FROM tasks WHERE channel=? GROUP BY state`).all(channel)} : {}),
       participants: people.map(({ sender: id, teammate }) => ({
         id, role: id === 'system' ? 'system' : teammate || db.isOwnerOrSystemViewer(id) ? 'human' : 'agent',
       })),

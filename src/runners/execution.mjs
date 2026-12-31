@@ -208,12 +208,14 @@ export function execution(manager, channel, viewer) {
   const visible = (msg) => {
     if (channel && channel !== msg.channel) return false;
     if (!viewer) return true;
+    if (!msg.seq) return false;
     const stored = manager.db.getMessage(msg.seq);
     return stored && !stored.deleted_at && !manager.db.isMessageHiddenForViewer(stored, viewer);
   };
   for (const s of active) {
     const { id, provider, enabled } = s.config;
     const running = s.current && visible(s.current.msg) ? s.current : null;
+    const preparing = s.precompacting && visible(s.precompacting.msg);
     const account = serialAccount(manager, s.config);
     const limited = account !== null;
     const tag = laneTag(account, manager.baseEnv);
@@ -238,7 +240,7 @@ export function execution(manager, channel, viewer) {
                       ? 'provider capacity'
                       : manager.effectsBlock(s, s.queue[0]) ? 'workspace effects' : null;
     const queued = s.queue.filter((q) => visible(q.msg));
-    if (viewer && !running && !queued.length) continue;
+    if (viewer && !running && !preparing && !queued.length) continue;
     const slot = slots.get(provider) || {
       provider,
       occupied: 0,
@@ -249,10 +251,10 @@ export function execution(manager, channel, viewer) {
     if (enabled && (!limited || !counted.has(account))) slot.capacity++;
     if (enabled && limited) counted.add(account);
     if (limited) slot.policy = 'one per shared sign-in';
-    if (running) slot.occupied++;
+    if (running || preparing) slot.occupied++;
     slot.waiting += queued.length;
     slots.set(provider, slot);
-    const state = running
+    const state = preparing ? 'preparing context' : running
       ? running.status === 'awaiting_approval'
         ? 'waiting for approval'
         : 'running'
@@ -275,8 +277,9 @@ export function execution(manager, channel, viewer) {
       calls: running?.usageLive?.calls ?? null,
       reason: running ? null : reason,
       depth: queued.length,
-      run: running?.run_id,
-      trigger_seq: running?.msg.seq,
+      ...(!viewer && running?.task ? { task: running.task.task, revision: running.task.revision, stop: manager.runtime.tasks.stop(running.run_id)?.outcome } : {}),
+      run: running?.run_id ?? (preparing ? s.precompacting.run.id : undefined),
+      trigger_seq: running?.msg.seq ?? (preparing ? s.precompacting.msg.seq : undefined),
       elapsed_ms: running ? now - running.started : null,
     });
     for (const { run } of queued) waiting.push({ ...receipt(run), reason, state: paused ? 'paused' : 'queued' });

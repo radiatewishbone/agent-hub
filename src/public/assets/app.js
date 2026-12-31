@@ -1,3 +1,4 @@
+import { initTasks, watchTasks } from './tasks.js';
 import { openPerformance, watchPerformance } from './performance.js';
 import { accountApps, createAccountPanel, sunrise } from './accounts.js';
 import { channelContext } from './context-usage.js';
@@ -938,8 +939,14 @@ function syncActorSession() {
   const actor = currentActor();
   const isTeammate = isTeammateSession();
   document.documentElement.dataset.actorRole = isTeammate ? 'teammate' : 'owner'; // app.css hides [data-owner-only] from teammates
-  for (const btn of document.querySelectorAll('#performanceBtn, #usagePerformanceBtn')) btn.disabled = isTeammate;
+  // Reserve the runner buttons before Tasks becomes clickable so a ready event cannot move it under the pointer.
+  for (const id of ['agentsBtn', 'workflowsBtn']) {
+    setHidden(id, isTeammate || !state.publicConfig.runnersEnabled);
+    $(id).disabled = true;
+  }
+  for (const btn of document.querySelectorAll('#performanceBtn, #usagePerformanceBtn, #tasksBtn, [data-tasks]')) btn.disabled = isTeammate;
   if (isTeammate) {
+    $('tasksDialog')?.close();
     $('performanceDialog')?.close();
     $('changesDialog')?.close();
     $('pullsDialog')?.close();
@@ -7454,6 +7461,7 @@ function connectSSE() {
   const es = new EventSource(query.size ? `/events?${query}` : '/events');
   state.es = es;
   attachRunnerSSE(es);
+  watchTasks(es);
   watchPerformance(es, () => state.uiHash);
   talk.listen(es);
 
@@ -10186,6 +10194,7 @@ function buildPaletteItems(query) {
       ...(!isTeammate ? [{ group: 'Tools', icon: 'panelRight', label: t('Diff or terminal beside the chat'), shortcut: formatKeyCombo('mod+\\'), keywords: 'split view two panes', run: () => toggleSplitView() }] : []),
       { group: 'Tools', icon: 'dollar', label: t('Usage'), meta: formatCompactSpend(state.usageData), keywords: 'spend tokens budget cost dollar', run: () => openUsageDialog() },
       ...(document.documentElement.dataset.actorRole === 'owner' ? [
+        { group: 'Tools', icon: 'list', label: t('Tasks'), keywords: 'assignment owner evidence', run: () => $('tasksBtn').click() },
         { group: 'Tools', icon: 'dollar', label: t('Performance'), keywords: 'queue model capacity tokens telemetry', run: openPerformance },
       ] : []),
       ...(!isTeammate ? [
@@ -11031,6 +11040,7 @@ function bindEvents() {
     const info = state.aboutInfo || (await loadAboutInfo({ allowHealthFallback: false })) || { version: state.serverVersion };
     await copyToClipboard(buildAboutDiagnosticsMarkdown(info), t('Sanitized diagnostics copied'));
   });
+  initTasks(state);
   onClick('performanceBtn', openPerformance);
   onClick('usagePerformanceBtn', openPerformance);
   onClick('aboutOpenUsageBtn', () => openUsageDialog());

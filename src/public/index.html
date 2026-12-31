@@ -14,6 +14,7 @@
   <link rel="apple-touch-icon" href="/assets/app-icon-192.png" />
   <link rel="stylesheet" href="/assets/app.css" />
   <link rel="stylesheet" href="/assets/performance.css" />
+  <link rel="stylesheet" href="/assets/tasks.css" />
   <script src="/assets/looks-boot.js"></script>
 </head>
 <body>
@@ -126,6 +127,7 @@
           <span data-icon="sparkles"></span>
           <span>Workflows</span>
         </button>
+        <button type="button" id="tasksBtn" disabled data-owner-only="1" aria-haspopup="dialog" class="btn-secondary btn-sm full-width workflows-btn"><span data-icon="list"></span><span>Tasks</span></button>
         <button type="button" id="performanceBtn" disabled data-owner-only="1" aria-haspopup="dialog" class="btn-secondary btn-sm full-width workflows-btn"><span data-icon="activity"></span><span>Performance</span></button>
         <button type="button" id="agentsBtn" data-owner-only="1" class="btn-secondary btn-sm full-width agents-btn hidden" title="Run AI assistants inside Utazora">
           <span data-icon="bot"></span>
@@ -1513,6 +1515,7 @@
         <div>
           <div class="agents-head-title-row">
             <h2 id="agentsTitle">Agents</h2>
+            <button type="button" data-owner-only="1" data-tasks disabled aria-haspopup="dialog" class="btn-secondary btn-xs">Tasks</button>
             <button type="button" id="agentsSpendBadge" class="spend-summary-pill" title="Usage and spending limits">
               <span data-icon="dollar"></span>
               <span id="agentsSpendText">—</span>
@@ -2184,9 +2187,27 @@
   </dialog>
 
   <!-- USAGE AND SPENDING LIMITS (v2.3) -->
+  <dialog id="tasksDialog" aria-labelledby="tkTitle" data-owner-only="1">
+    <header class="pf-head">
+      <h2 id="tkTitle">Tasks</h2>
+      <button type="button" id="tkNew" class="btn-primary btn-sm">New task</button>
+      <button type="button" id="tkClose" autofocus class="btn-secondary btn-sm">Close</button>
+    </header>
+    <div class="tk-controls">
+      <select aria-label="Task workspace" id="tkWorkspace"></select>
+      <select aria-label="Task channel" id="tkChannel"></select>
+      <select aria-label="Task owner" id="tkOwner"></select>
+      <select aria-label="Task status" id="tkStatus"><option value="">All states</option><option value="offered">Offered</option><option value="accepted">Accepted</option><option value="working">Working</option><option value="blocked">Blocked</option><option value="submitted">Submitted</option><option value="completed">Completed</option><option value="cancelled">Cancelled</option></select>
+      <label><input type="checkbox" id="tkBlocked"> Needs attention</label>
+      <button id="tkRefresh" type="button" class="btn-secondary btn-sm">Refresh</button>
+    </div>
+    <div id="tkNotice" role="status"></div>
+    <div id="tkBoard"><nav aria-label="Room tasks" id="tkList"></nav><section id="tkDetail" aria-label="Task detail"></section></div>
+  </dialog>
   <dialog id="performanceDialog" aria-labelledby="performanceTitle" data-owner-only="1">
     <header class="pf-head">
       <h2 id="performanceTitle">Performance</h2>
+      <button type="button" data-owner-only="1" data-tasks disabled aria-haspopup="dialog" class="btn-secondary btn-xs">Tasks</button>
       <span id="pfSync" role="status"></span>
       <button type="button" class="btn-secondary btn-xs" id="pfRefresh">Refresh</button>
       <button type="button" class="btn-secondary btn-xs" id="pfClose" autofocus>Close</button>

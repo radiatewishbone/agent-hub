@@ -268,6 +268,7 @@ if (argv[0] === 'app-server') {
       };
       turnState.finish = finish;
 
+      if (inputText.includes('SCOPED_TASK_TEXT')) return finish('completed',inputText);
       const say = (id, text, phase) => {
         out({ method: 'item/started', params: { threadId, turnId, item: { id, type: 'agentMessage', text: '', phase } } });
         for (const delta of text.match(/.{1,12}/gs)) out({ method: 'item/agentMessage/delta', params: { threadId, turnId, itemId: id, delta } });

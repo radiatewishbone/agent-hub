@@ -13,6 +13,7 @@ import { createCheckpoint } from '../../src/git.mjs';
 import { createHubServer } from '../../src/server.mjs';
 import { Keychain, memoryBackend } from '../../src/runners/keychain.mjs';
 import { putCli } from '../fixtures/fake-ai-setup.mjs';
+import './tasks.mjs';
 import './request-outcomes.mjs';
 import './context.mjs';
 import './performance.mjs';
@@ -838,6 +839,8 @@ async function teammateView({ page, post, db, url }) {
   }
 
   await guest.locator('#cmdPaletteBtn').click();
+  await guest.locator('#paletteInput').fill('Tasks');
+  assert.equal(await guest.locator('#paletteList').getByText('Tasks', { exact: true }).count(), 0);
   await guest.locator('#paletteInput').fill('Performance');
   assert.equal(await guest.locator('#paletteList').getByText('Performance', { exact: true }).count(), 0);
   await guest.keyboard.press('Escape');

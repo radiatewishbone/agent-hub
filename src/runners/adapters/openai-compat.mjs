@@ -272,7 +272,7 @@ export class OpenAICompatSession extends EventEmitter {
   #key() { return this.apiKey || (this.config.apiKeyEnv ? this.env[this.config.apiKeyEnv] || '' : ''); }
 
   /** One completion request; resolves `{ text, thinking, toolCalls, usage, finishReason, model }`. */
-  async request(messages, { onDelta = () => {}, onThinking = () => {}, onToolStart = () => {}, signal, maxTokens, modelOverride, effortOverride, tools = null, includeStreamOptions = true } = {}) {
+  async request(messages, { onDelta = () => {}, onThinking = () => {}, onToolStart = () => {}, signal, maxTokens, modelOverride, effortOverride, tools = null, includeStreamOptions = true, singleRequest = false } = {}) {
     const reqModel = modelOverride || this.config.model;
     const reqEffort = effortOverride !== undefined ? effortOverride : this.config.effort;
     const key = this.#key();
@@ -286,7 +286,7 @@ export class OpenAICompatSession extends EventEmitter {
       ...(Array.isArray(tools) && tools.length > 0 ? { tools, tool_choice: 'auto' } : {}),
     };
     const url = `${String(this.config.baseUrl || '').replace(/\/+$/, '')}/chat/completions`;
-    const res = await this.fetchImpl(url, { method: 'POST', headers, body: JSON.stringify(body), signal }).catch((err) => { throw unreachable(err, url); });
+    const res = await this.fetchImpl(url, { method: 'POST', headers, body: JSON.stringify(body), signal, ...(singleRequest ? { redirect: 'error' } : {}) }).catch((err) => { throw unreachable(err, url); });
     const type = String(res.headers?.get?.('content-type') || '');
     if (!res.ok) {
       const raw = await res.text().catch(() => '');
@@ -296,7 +296,7 @@ export class OpenAICompatSession extends EventEmitter {
       err.httpStatus = res.status;
       const ra = Number(res.headers?.get?.('retry-after'));
       if (Number.isFinite(ra) && ra > 0) err.retryAfterMs = Math.min(ra * 1000, 2000);
-      if (useStreamOptions && !signal?.aborted && isStreamOptionsUnsupportedError(err)) {
+      if (!singleRequest && useStreamOptions && !signal?.aborted && isStreamOptionsUnsupportedError(err)) {
         this.streamOptionsUnsupported = true;
         return this.request(messages, { onDelta, onThinking, onToolStart, signal, maxTokens, modelOverride, effortOverride, tools, includeStreamOptions: false });
       }
@@ -381,7 +381,7 @@ export class OpenAICompatSession extends EventEmitter {
     };
     const runReq = (modelOverride, tools, onFirstDelta = null) =>
       this.request(messages, {
-        signal: ac.signal, modelOverride, effortOverride, tools,
+        signal: ac.signal, modelOverride, effortOverride, tools, singleRequest:turnOpts.singleRequest,
         onDelta: (d) => { onFirstDelta?.(); emitTextDelta(d); },
         onThinking: emitThinkingDelta,
         onToolStart: tools ? emitToolStartEarly : undefined,

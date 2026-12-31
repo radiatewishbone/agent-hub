@@ -103,7 +103,7 @@ export async function ensureAgentWorktree({ repoDir, worktreeDir, agentId, env =
   const existing = await inspectWorktree(worktreeDir, env);
   if (existing.exists) return { created: false, repo: top.stdout, ...existing };
   await fs.promises.mkdir(path.dirname(worktreeDir), { recursive: true });
-  let add = await runGitAsync(['worktree', 'add', '-B', wtBranch(agentId), worktreeDir, 'HEAD'], top.stdout, env);
+  let add = await runGitAsync(['worktree', 'add', '-b', wtBranch(agentId), worktreeDir, 'HEAD'], top.stdout, env);
   if (!add.ok) add = await runGitAsync(['worktree', 'add', '--detach', worktreeDir, 'HEAD'], top.stdout, env);
   if (!add.ok) throw new Error(`failed to create git worktree: ${add.stderr || 'unknown git error'}`);
   const common = await runGitAsync(['rev-parse', '--git-common-dir'], top.stdout, env);

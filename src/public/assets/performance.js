@@ -80,7 +80,10 @@ function capacity({ slots, agents, waiting, memory_cap, paused, shutdown = [] })
     .map((a) => {
       const w = waiting.find((q) => q.agent_id === a.agent_id);
       const state = a.state;
-      return `<div class="pf-agent"><b>@${esc(a.agent_id)}</b><span class="pf-state" data-state="${esc(state)}">${esc(labels[state] || stateLabel(state))}</span>
+      const label = a.task
+        ? t('Task r{revision} · {state}', { revision: a.revision, state: stateLabel(a.stop || state) })
+        : labels[state] || stateLabel(state);
+      return `<div class="pf-agent"><b>@${esc(a.agent_id)}</b><span class="pf-state" data-state="${esc(state)}">${esc(label)}</span>
       <span>${w ? `#${w.position} · ${ageLabel(w.wait_ms)}` : a.context != null ? t('Context {percent}', { percent: pct(a.context) }) : a.elapsed_ms != null ? ageLabel(a.elapsed_ms) : esc(a.provider)}</span></div>`;
     })
     .join('');
@@ -97,7 +100,7 @@ function capacity({ slots, agents, waiting, memory_cap, paused, shutdown = [] })
       waiting.map((w) => [
         esc(w.agent_id),
         esc(w.channel),
-        `#${w.trigger_seq}`,
+        w.trigger_seq ? `#${w.trigger_seq}` : t('Task'),
         w.position,
         ageLabel(w.wait_ms),
         esc(labels[w.reason] || w.reason || t('unknown')),

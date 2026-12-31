@@ -1,0 +1,141 @@
+#tasksDialog {
+  padding: 0;
+  margin: auto;
+  width: min(1080px, 96vw);
+  height: min(780px, 93dvh);
+  color: var(--text-primary);
+  background: var(--bg-surface);
+  border: 1px solid var(--border-strong);
+  border-radius: 16px;
+  box-shadow: var(--shadow-lg);
+  font: 13px/1.5 var(--font-sans);
+  overflow: hidden;
+  overflow-wrap: anywhere;
+}
+#tasksDialog[open] {
+  display: flex;
+  flex-direction: column;
+}
+#tasksDialog::backdrop {
+  background: rgb(9 13 20 / 55%);
+}
+#tasksDialog :focus-visible {
+  outline: 2px solid var(--accent-text);
+  outline-offset: -2px;
+}
+#tasksDialog :is(input:not([type='checkbox']), textarea, select) {
+  background: var(--bg-surface);
+  color: inherit;
+  border: 1px solid var(--border-strong);
+  padding: 7px;
+  border-radius: 7px;
+  max-width: 100%;
+  font: inherit;
+}
+.tk-controls {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  flex-wrap: wrap;
+  padding: 14px 18px 6px;
+}
+#tkNotice {
+  padding: 5px 18px 12px;
+  color: var(--text-secondary);
+}
+#tkBoard {
+  display: grid;
+  grid-template-columns: minmax(240px, 32%) 1fr;
+  border-top: 1px solid var(--border);
+  min-height: 0;
+  flex: 1;
+}
+#tkList,
+#tkDetail {
+  min-width: 0;
+  overflow: auto;
+  padding: 18px;
+  overscroll-behavior: contain;
+}
+#tkList {
+  background: var(--bg-subtle);
+  border-right: 1px solid var(--border);
+  padding: 12px;
+}
+#tkList button {
+  display: block;
+  background: var(--bg-surface);
+  text-align: left;
+  width: 100%;
+  padding: 14px;
+  border: 1px solid var(--border);
+  border-radius: 10px;
+  color: inherit;
+  margin-bottom: 8px;
+  white-space: normal;
+  cursor: pointer;
+}
+#tkList button[aria-current='true'] {
+  border-color: var(--accent-text);
+  box-shadow: inset 3px 0 var(--accent-text);
+}
+#tkList strong,
+#tkDetail label {
+  display: block;
+  margin: 6px 0;
+}
+#tasksDialog small,
+#tkDetail h3 {
+  color: var(--text-secondary);
+  font: 600 11px/1.6 var(--font-mono);
+  letter-spacing: 0.05em;
+  text-transform: uppercase;
+}
+#tkDetail h2 {
+  font-size: 20px;
+  line-height: 1.3;
+  margin: 6px 0;
+}
+#tkDetail h3 {
+  margin: 18px 0 5px;
+}
+#tkDetail :is(input:not([type='checkbox']), textarea) {
+  width: 100%;
+  display: block;
+  margin: 4px 0;
+}
+#tkDetail article {
+  border-left: 2px solid var(--border-strong);
+  margin-top: 8px;
+  padding: 3px 12px;
+  white-space: pre-wrap;
+}
+#tkDetail button {
+  margin: 5px 6px 0 0;
+}
+#tkDetail .tk-gate {
+  margin: 10px 0;
+  background: var(--bg-subtle);
+  border-radius: 8px;
+  padding: 12px;
+}
+@media (max-width: 680px) {
+  #tkBoard {
+    grid-template-columns: 1fr;
+    grid-template-rows: minmax(76px, 25%) 1fr;
+  }
+  #tkList,
+  #tkDetail {
+    padding: 10px;
+  }
+  .tk-controls {
+    gap: 4px;
+    padding: 7px;
+  }
+  #tkNotice {
+    padding: 3px 9px;
+  }
+  #tasksDialog select {
+    max-width: 46%;
+  }
+}

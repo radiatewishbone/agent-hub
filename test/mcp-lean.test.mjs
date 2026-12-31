@@ -2,7 +2,7 @@
 import assert from 'node:assert/strict';
 import { test } from 'node:test';
 import { HubDB } from '../src/db.mjs';
-import { MCP_TOOLS, executeTool } from '../src/mcp-core.mjs';
+import { MCP_TOOLS, executeTool, handleMcpRpc } from '../src/mcp-core.mjs';
 import { leanResult, shorten } from '../src/mcp-lean.mjs';
 
 const size = (v) => JSON.stringify(v).length;
@@ -87,4 +87,12 @@ test('starting in a room names who is away and keeps old open questions to the n
 test('the tools stay short: an AI carries them in every single turn', () => {
   assert.ok(size(MCP_TOOLS) < 48_000, `${size(MCP_TOOLS)} characters`);
   for (const tool of MCP_TOOLS) assert.ok(tool.description.length < 420, `${tool.name}: ${tool.description.length}`);
+});
+
+test('a scoped participant can discover tasks within the same tool budget', async () => {
+  const list = { jsonrpc: '2.0', id: 1, method: 'tools/list' };
+  const { result } = await handleMcpRpc({}, list, '', null, { boundAgent: 'reader', tokenId: 'fixture' });
+  assert.deepEqual(result.tools.slice(0, -1), MCP_TOOLS);
+  assert.equal(result.tools.at(-1).name, 'hub_task');
+  assert.ok(size(result.tools) < 48_000, `${size(result.tools)} characters`);
 });

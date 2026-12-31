@@ -461,7 +461,7 @@ export class RunnerManager {
   #newState(config) {
     return {
       config, session: null, sessionKey: '', sessionsByChannel: new Map(), channelOverrides: new Map(), toldPorts: new Map(),
-      queue: [], current: null, finalizing: false, ending: null, canSteer: null, precompacting: false, recentRuns: [], logs: [], inventory: null,
+      queue: [], current: null, finalizing: false, ending: null, canSteer: null, precompacting: null, recentRuns: [], logs: [], inventory: null,
       worktreePath: '', worktreeCache: { value: null, at: 0, refreshing: false },
       budgetPaused: false, budgetPausedReason: '', authPaused: false, authPausedReason: '', signIn: null,
       lastError: '', lastErrorKind: '', lastErrorAt: null, lastFailedRunId: null,
@@ -858,10 +858,10 @@ export class RunnerManager {
 
   effectsBlock(st, item) {
     if (!item || (!this.stopping.size && !this.#uncertain.size)) return false;
-    const overrides = this.#turnOverrides(st, item.msg, item.overrides);
+    const overrides = item.task ? null : this.#turnOverrides(st, item.msg, item.overrides);
     const cwd = overrides?.worktreeCwd || overrides?.cwd || this.db.getChannelWorktree(item.msg.channel)?.worktree_path ||
       st.worktreePath || st.config.cwd || this.config.rootDir;
-    return this.#blockedDirs([cwd,...(st.config.addDirs || [])]);
+    return this.#blockedDirs([cwd,...(item.task ? [] : st.config.addDirs || [])]);
   }
 
   #blockedDirs(dirs) {
@@ -986,6 +986,7 @@ export class RunnerManager {
         this.store.updateRun(item.run.id, { status, ...(error ? { error } : {}), ended_at: ts });
         this.#tellFollowup(item);
         this.#endCarried(st, [item]);
+        this.runtime.tasks?.finish(item.run.id,status,'',error);
         dropped++;
       } else {
         kept.push(item);
@@ -1227,6 +1228,7 @@ export class RunnerManager {
   receipts(channel, trigger, viewer) {
     return this.store.history({ channel, trigger, limit: 50 }).filter(r => {
       if (!viewer) return true;
+      if (!r.trigger_seq && this.runtime.tasks?.attempt(r.id)) return false;
       return [r.trigger_seq, r.reply_seq].filter(Boolean).every(seq => {
         const m = this.db.getMessage(seq);
         return m && !m.deleted_at && m.channel === channel && !this.db.isMessageHiddenForViewer(m, viewer);
@@ -1475,9 +1477,19 @@ export class RunnerManager {
     const st = this.#requireAgent(id);
     const dropped = this.#cancelQueue(st) + this.#dropSteers(st.current);
     this.limits.stop(st.config.uid);
+    if (st.precompacting) {
+      const run=st.precompacting.run.id;
+      void this.cancelRun(run);
+      return {ok:true,interrupted:false,requested:true,run,dropped};
+    }
     if (!st.current) return { ok: true, interrupted: false, dropped };
+    if (st.current.task) {
+      const run=st.current.run_id;
+      void this.cancelRun(run);
+      return {ok:true,interrupted:false,requested:true,run,dropped};
+    }
     st.current.interrupted = true;
-    const sent = this.#interruptActiveSession(st, st.current, st.current.session || st.session);
+    const sent = this.#interruptActiveSession(st, st.current, st.current.session);
     return { ok: true, interrupted: sent, dropped };
   }
 
@@ -1487,11 +1499,14 @@ export class RunnerManager {
     const run = this.store.getRun(runId);
     const st = run && this.agents.get(run.agent_id);
     if (this.closed || !st || st.deleted || st.config.uid !== run.instance_uid) return false;
-    if (st.precompacting?.run_id === runId) {
-      st.precompacting.cancelled = true;
-      return true;
-    }
+    const tasks=this.runtime.tasks;
+    if (run.ended_at) return !!tasks?.stop(runId)?.effective;
     if (run.status === 'queued') {
+      tasks?.requestStop(runId,run.instance_uid);
+      if (st.precompacting?.run_id===runId) {
+        st.precompacting.cancelled=true;
+        return true;
+      }
       if (!this.#cancelQueue(st, { filter: (item) => item.run.id === runId })) return false;
       this.#broadcastAgents();
       return true;
@@ -1499,16 +1514,23 @@ export class RunnerManager {
     const ctx = st.current;
     if (!['running', 'awaiting_approval'].includes(run.status) || ctx?.run_id !== runId) return false;
     if (ctx.cancelRequested) return true;
+    if (tasks?.stop(runId)?.outcome==='unresolved') return false;
+    tasks?.requestStop(runId,run.instance_uid);
+    this.#expireRunApprovals(ctx, 'cancellation requested', { active: st });
     if (ctx.interrupted || ctx.requestingCancel) return false;
     if (!ctx.turnSent) {
       // The pre-dispatch guard in #runNext will skip sendTurn.
       ctx.interrupted = true;
     } else {
       ctx.requestingCancel = true;
+      if (tasks) setTimeout(()=>{ if (!this.closed && st.current===ctx) tasks.timeoutStop(runId); }, 6500).unref?.();
       try {
         const sent = ctx.session?.interrupt?.();
-        if ((typeof sent?.then === 'function' ? await sent : sent) !== true) return false;
+        const accepted=(typeof sent?.then === 'function' ? await sent : sent) === true;
+        if (!this.closed) tasks?.acknowledge(runId,accepted);
+        if (!accepted) return false;
       } catch {
+        if (!this.closed) tasks?.acknowledge(runId,false);
         if (st.current === ctx) this.#markUncertain(ctx);
         return false;
       } finally {
@@ -1519,7 +1541,6 @@ export class RunnerManager {
       this.#scheduleInterruptStop(st, ctx, ctx.session);
     }
     ctx.cancelRequested = true;
-    this.#expireRunApprovals(ctx, 'cancellation requested', { active: st });
     return true;
   }
 
@@ -1543,12 +1564,13 @@ export class RunnerManager {
       this.#dropQuestions((q) => q.agent_id === id && this.store.getRun(q.run_id)?.channel === cleanCh, `Removed from #${cleanCh}`);
       const dropped = this.#cancelQueue(st, { error: `Removed from #${cleanCh}`, filter: (item) => item.msg?.channel === cleanCh });
       totalDropped += dropped;
+      if (st.precompacting?.msg.channel===cleanCh) void this.cancelRun(st.precompacting.run.id);
       let interrupted = false;
       if (st.current && (st.current.channel === cleanCh || st.current.msg?.channel === cleanCh)) {
         this.#dropSteers(st.current, `Removed from #${cleanCh}`);
         st.current.interrupted = true;
         st.current.kickedFromChannel = cleanCh;
-        const activeSession = st.current.session || st.sessionsByChannel?.get(cleanCh)?.session || st.session;
+        const activeSession = st.current.session;
         interrupted = this.#interruptActiveSession(st, st.current, activeSession);
         interruptedAny = true;
       }
@@ -1902,6 +1924,7 @@ export class RunnerManager {
 
   updateQueuedTurn(agentId, itemId, { text, mode, overrides } = {}) {
     const { st, idx, item } = this.#findQueueItem(agentId, itemId);
+    if (this.runtime.tasks?.attempt(item.run.id)) throw new RunnerHttpError(409,'Supersede in Tasks instead');
     const nextMode = mode === undefined ? item.mode : String(mode).trim().toLowerCase();
     if (!['queue', 'steer'].includes(nextMode)) throw new RunnerHttpError(400, "queue mode must be 'queue' or 'steer'");
     const clean = String(text ?? '').trim();
@@ -1964,6 +1987,7 @@ export class RunnerManager {
     const [removed] = st.queue.splice(idx, 1);
     this.#tellFollowup(removed);
     this.#endCarried(st, [removed]);
+    this.runtime.tasks?.finish(removed.run.id,'cancelled');
     return { ok: true, removed: removed.id, queue: this.#finishQueueEdit(st) };
   }
 
@@ -2042,7 +2066,7 @@ export class RunnerManager {
     let interrupted = 0;
     if (interruptRunning) {
       for (const st of this.agents.values()) {
-        if (st.current) { this.interrupt(st.config.id); interrupted++; }
+        if (st.current || st.precompacting) { this.interrupt(st.config.id); interrupted++; }
       }
     }
     this.#broadcastAgents();
@@ -2056,7 +2080,7 @@ export class RunnerManager {
     const affected = [];
     for (const st of this.agents.values()) {
       this.limits.stop(st.config.uid);
-      const hasWork = Boolean(st.current || st.queue.length);
+      const hasWork = Boolean(st.current || st.precompacting || st.queue.length);
       if (!hasWork) continue;
       const res = this.interrupt(st.config.id);
       if (res.interrupted) interrupted += 1;
@@ -2227,14 +2251,34 @@ export class RunnerManager {
     return { ...(await checkDiskHealth(entries)), paused: this.paused, protected_folders: this.config.runners?.protectedFolders || [] };
   }
 
-  decideApproval(
+  #protectedEdit(ctx,tool,...inputs) {
+    if (ctx.task || !EDIT_TOOL_RE.test(String(tool || '')) || !this.db.protectedConflict) return false;
+    const cwd=ctx.effectiveCwd || this.config.rootDir;
+    const paths=inputs.filter(Boolean).flatMap(input=>collectInputPaths(input)).map(file=>path.resolve(cwd,file));
+    if (!paths.length) return false;
+    const workspace=this.db.getChannel(ctx.channel)?.workspace_id || 'default';
+    return this.db.protectedConflict(workspace,paths,'exclusive',this.db.taskRepo(workspace,cwd));
+  }
+
+  decideApproval(approvalId, options = {}) {
+    const pending = this.pendingApprovals.get(approvalId);
+    const ctx = pending && this.agents.get(pending.agentId)?.current;
+    if (ctx?.task && options.decision === 'allow' && !pending.question) {
+      return this.runtime.tasks.inspectRun(ctx.run_id).then(states => this.#decideApproval(approvalId, options, states));
+    }
+    return this.#decideApproval(approvalId, options);
+  }
+
+  #decideApproval(
     approvalId,
     { decision, message = '', note = '', by = '', saveRule = false, remember = false, ruleScope = 'agent', rulePattern = '', ruleCwdPrefix = undefined, updatedInput = undefined } = {},
+    states,
   ) {
     const pending = this.pendingApprovals.get(approvalId);
     const record = this.store.getApproval(approvalId);
     if (!record) throw new RunnerHttpError(404, `approval '${approvalId}' not found`);
     if (!pending || record.status !== 'pending') throw new RunnerHttpError(409, `approval '${approvalId}' is already ${record.status}`);
+    if (decision!=='deny' && this.runtime.tasks?.authorized(record.run_id)===false) throw new RunnerHttpError(409,'Assignment or stop changed; approval obsolete');
     if (!['allow', 'allow_always', 'deny'].includes(decision)) throw new RunnerHttpError(400, 'decision must be one of allow, allow_always, deny');
     const shouldSaveRule = Boolean(saveRule || remember);
     if ((decision === 'allow_always' || shouldSaveRule) && record.protected) {
@@ -2245,6 +2289,15 @@ export class RunnerManager {
     if (pending.question) {
       const [{ id, question }] = record.input.questions; // an answer may also come as plain words
       return this.#answerQuestion(st, record, decision === 'deny' ? {} : updatedInput?.answers || { [id || question]: effectiveNote }, by);
+    }
+    if (decision!=='deny') {
+      if (st?.current?.run_id!==record.run_id || pending.session!==st.current.session) throw new RunnerHttpError(409,'Obsolete approval session');
+      if (this.#protectedEdit(st.current,record.tool_name,record.input,updatedInput)) {
+        throw new RunnerHttpError(409,'Protected task scope. Deny this request and inspect Tasks.');
+      }
+      if (st.current.task && (updatedInput || shouldSaveRule || decision!=='allow' || !this.runtime.tasks.permits(record.run_id,record.tool_name,record.input,states))) {
+        throw new RunnerHttpError(409,'Only a one-time file edit within the active task grant can be approved');
+      }
     }
     let saved_rule = null;
     if (decision !== 'deny' && shouldSaveRule) {
@@ -2258,7 +2311,7 @@ export class RunnerManager {
     clearTimeout(pending.timer);
     this.pendingApprovals.delete(approvalId);
     const resolved = this.store.resolveApproval(approvalId, { status: decision === 'deny' ? 'denied' : 'allowed', decided_by: by, note: effectiveNote });
-    const targetSession = pending.session || st?.current?.session || st?.session;
+    const targetSession = pending.session;
     if (record.tool_name === 'ExitPlanMode' && decision !== 'deny' && st?.current?.run_id === record.run_id) this.#leavePlanMode(st.current);
     const forwardedUpdatedInput = updatedInput && typeof updatedInput === 'object' ? updatedInput : undefined;
     const ok = targetSession?.respondPermission(pending.requestId, {
@@ -2779,7 +2832,17 @@ export class RunnerManager {
 
   hasAttempt(id) {
     if ([...this.stopping].some(cut => cut.run === id)) return true;
-    return [...this.agents.values()].some(st=>st.current?.run_id===id || st.ending?.run_id===id || st.queue.some(q=>q.run.id===id));
+    return [...this.agents.values()].some(st=>st.current?.run_id===id || st.ending?.run_id===id || st.precompacting?.run_id===id || st.queue.some(q=>q.run.id===id));
+  }
+
+  enqueueTask({reserved,st,channel}) {
+    const msg={channel,seq:null,sender:this.db.defaultHuman,body:'Explicit task • see Tasks',meta:{actor:'human'},created_at:reserved.received_at};
+    const result=this.runtime.tasks.authorized(reserved.id) && this.#enqueue(st,msg,0,{reserved});
+    if (!result?.queued) {
+      const error=result?.reason || 'Assignment revoked';
+      this.store.updateRun(reserved.id,{status:'not_started',error,ended_at:nowIso()});
+      this.runtime.tasks.finish(reserved.id,'not_started','',error);
+    }
   }
 
   #queueFull(st) {
@@ -2845,7 +2908,7 @@ export class RunnerManager {
   }
 
   /** `overheard`: this AI hears everything in the room, and the message is for somebody else. */
-  #enqueue(st, msg, hop, { overheard = false, sources = null, dependencies = [], predecessor = null } = {}) {
+  #enqueue(st, msg, hop, { overheard = false, sources = null, dependencies = [], predecessor = null, reserved = null } = {}) {
     const reason = this.#queueFull(st);
     if (reason) {
       this.#notice(msg, reason === 'rate_limited'
@@ -2859,7 +2922,7 @@ export class RunnerManager {
     sources ??= [...this.#requestSources(msg, st.config.id), ...dependencies];
     let run;
     try {
-      run = this.requests.createRun(predecessor, { sources, agent_id: st.config.id, instance_uid: st.config.uid, provider: st.config.provider, received_at: msg.created_at, channel: msg.channel, trigger_seq: msg.seq, hop, followup, outside: Boolean(this.#outside(msg)) });
+      run = reserved || this.requests.createRun(predecessor, { sources, agent_id: st.config.id, instance_uid: st.config.uid, provider: st.config.provider, received_at: msg.created_at, channel: msg.channel, trigger_seq: msg.seq, hop, followup, outside: Boolean(this.#outside(msg)) });
     } catch (error) {
       if (!predecessor) throw error;
       this.#pushLog(st, 'warning', `Could not save successor: ${error.message}`);
@@ -2867,7 +2930,7 @@ export class RunnerManager {
     }
     const rawOv = msg.meta?.overrides || msg.meta?.turn_overrides || null;
     const item = {
-      id: `q_${crypto.randomUUID().slice(0, 10)}`, msg, hop, run, sources,
+      id: `q_${crypto.randomUUID().slice(0, 10)}`, msg, hop, run, sources, task: Boolean(reserved),
       mode: String(msg.meta?.delivery_mode || msg.delivery_mode || '').toLowerCase() === 'steer' ? 'steer' : 'queue',
       overrides: rawOv && typeof rawOv === 'object' ? { ...rawOv } : null,
       workspace: this.db.getChannel(msg.channel)?.workspace_id || 'default',
@@ -2915,11 +2978,14 @@ export class RunnerManager {
     return chanOv || msgOv ? { ...chanOv, ...msgOv } : null;
   }
 
-  #turnSettings(st, msg, queuedOverrides) {
+  #turnSettings(st, msg, queuedOverrides, task = null) {
     const c = st.config;
-    const overrides = this.#turnOverrides(st, msg, queuedOverrides);
+    const overrides = task ? null : this.#turnOverrides(st, msg, queuedOverrides);
     return {
-      overrides, ...this.#effectiveApprovalMode(c, msg, overrides),
+      overrides, ...(task ? {
+        approvalMode: task.generation && this.runtime.tasks.grant(task.task)?.mode === 'exclusive' ? 'ask' : 'read-only',
+        planMode: false, taintGuarded: false, untrustedTrigger: true,
+      } : this.#effectiveApprovalMode(c, msg, overrides)),
       turnModel: (typeof overrides?.model === 'string' && overrides.model.trim()) || c.model || '',
       turnEffort: (typeof overrides?.effort === 'string' && overrides.effort.trim()) || c.effort || '',
     };
@@ -2930,7 +2996,7 @@ export class RunnerManager {
   /** Whether the message can be part of this turn without changing its thread, rights, folder, model or limits. */
   #fits(st, ctx, { msg, mode, overrides }) {
     const c = st.config;
-    if (mode !== 'steer' || !msg.seq || msg.channel !== ctx.channel || !this.#isHumanSender(msg) || ctx.outside) return false;
+    if (ctx.task || mode !== 'steer' || !msg.seq || msg.channel !== ctx.channel || !this.#isHumanSender(msg) || ctx.outside) return false;
     if (['compare', 'manual_wake', '_handoff_context', '_attempted_models', '_agent_failover_used'].some((k) => msg.meta?.[k])) return false;
     if (!msg.meta?.answers?.some((id) => ctx.approvals.some((a) => a.id === id))) { // what this turn asked itself always fits
       if (msg.reply_to ? msg.reply_to !== (ctx.msg.reply_to ?? ctx.msg.seq) : ctx.msg.reply_to) return false;
@@ -3142,7 +3208,7 @@ export class RunnerManager {
   }
 
   async #ensureSession(st, { effectiveApprovalMode = st.config.approvalMode, channel = 'general', overrides = null, resolvedCwd = '', carriedBy = null, outside = false } = {}) {
-    const ch = outside ? outsideSession(channel) : String(channel || 'general');
+    const ch = st.current?.task ? 'task:' + st.current.run_id : outside ? outsideSession(channel) : String(channel || 'general');
     const effOv = overrides && typeof overrides === 'object' ? overrides : {};
     const effectiveModel = typeof effOv.model === 'string' && effOv.model.trim() ? effOv.model.trim() : st.config.model;
     const effectiveEffort = typeof effOv.effort === 'string' ? effOv.effort.trim() : st.config.effort;
@@ -3151,7 +3217,9 @@ export class RunnerManager {
     // Somebody outside steers this session, so it has no tools of the room or of the owner's other apps, and nothing is allowed beforehand.
     const limits = outside ? { outside: true, hubTools: false, inheritUserMcp: false, allowedTools: [] } : {};
     const c = { ...st.config, approvalMode: effectiveApprovalMode, model: effectiveModel, effort: effectiveEffort, cwd: effectiveCwd || st.config.cwd, ...limits };
-    const systemPrompt = this.#systemPrompt({ ...st.config, ...limits });
+    const task=st.current?.task;
+    if (task) Object.assign(c,{addDirs:[],hubTools:false,inheritUserMcp:false,fallbackModels:[]});
+    const systemPrompt = task ? `Explicit task attempt ${task.run}. Only the current assignment applies.` : this.#systemPrompt({ ...st.config, ...limits });
     const promptHash = hash(systemPrompt);
     const authEnvSlot = String(c.apiKeyEnv || '');
     const authKeychainAlias = String(c.apiKeyRef || '');
@@ -3182,7 +3250,7 @@ export class RunnerManager {
       throw new Error('Previous follow-up exit unconfirmed');
     }
 
-    const saved = outside || st.current?.restart ? null : this.store.getSession(c.uid, ch);
+    const saved = outside || task || st.current?.restart ? null : this.store.getSession(c.uid, ch);
     const current = st.current;
     const reopening = Boolean(!current?.restart && !saved && current?.origin?.session_id);
     const resumeId = reopening ? current.origin.session_id
@@ -3298,7 +3366,8 @@ export class RunnerManager {
       try {
         const active = this.agents.get(c.id)?.current;
         if (!origin || !active || origin.run !== active.run_id || origin.uid !== c.uid ||
-            origin.parent !== active.msg.seq || active.interrupted || signal?.aborted) {
+            origin.parent !== active.msg.seq || active.interrupted || signal?.aborted ||
+            this.runtime.tasks?.authorized(origin.run) === false) {
           throw new Error('Originating turn no longer active');
         }
         const data = await executeTool(this.runtime, resolvedName, args || {}, c.id, signal || null, {
@@ -3877,7 +3946,9 @@ export class RunnerManager {
     const { msg, originalBody, hop, run, trigger, workspace, overrides: queuedOverrides } = item;
     this.store.updateRun(run.id, { eligible_at: new Date().toISOString() });
     this.#broadcastQueue(st);
+    const task=this.runtime.tasks?.attempt(run.id);
     const skipRun = (error, extra = {}) => {
+      this.runtime.tasks?.finish(run.id,'not_started','',error);
       this.store.updateRun(run.id, { status: 'not_started', error, ...extra, ended_at: nowIso(),
         ...(extra.block_code === 'source_changed' && this.#editEvidence(item)) });
       if (extra.block_code === 'source_changed') this.limits.done(msg.meta?._limit_wait);
@@ -3892,6 +3963,7 @@ export class RunnerManager {
     const current = () => this.#currentSources(item.sources, msg.channel, st.config.id);
     const changed = 'Source changed while waiting. Send a fresh request if still needed.';
     const failBudget = (errText, noticeBody, noticeKey) => {
+      if (task) return skipRun(errText, { error_kind: 'budget', block_code: 'budget_paused' });
       if (!current()) return skipRun(errText + '. ' + changed, { error_kind: 'budget', block_code: 'source_changed' });
       const saved = this.store.getSession(st.config.uid, msg.channel);
       if (this.#plan(st,msg.channel,saved?.reading?.usage_live,saved).shouldAutoRotate || this.store.continuation(st.config.uid,msg.channel,workspace)) {
@@ -3903,6 +3975,7 @@ export class RunnerManager {
       return skipRun(errText, { error_kind: 'budget', block_code: handedOff ? 'budget_handoff' : 'budget_paused' });
     };
 
+    if (task && (!this.runtime.tasks.authorized(run.id) || task.uid!==st.config.uid || !st.config.enabled)) return skipRun('Stale assignment');
     if (this.db.getChannel(msg.channel)?.archived) return skipRun(`#${msg.channel} was archived before this run started`, { block_code: 'archived' });
     if (!this.#isAllowedByChannelRoster(st, msg.channel, { isBroadcastAll: Boolean(msg.meta?.mention_all) })) {
       return skipRun(`Removed from #${msg.channel} before this run started`, { block_code: 'roster_changed' });
@@ -3938,16 +4011,16 @@ export class RunnerManager {
     }
 
     const c = st.config;
-    const { overrides, approvalMode: effectiveMode, planMode, taintGuarded, untrustedTrigger, turnModel, turnEffort } = this.#turnSettings(st, msg, queuedOverrides);
+    const { overrides, approvalMode: effectiveMode, planMode, taintGuarded, untrustedTrigger, turnModel, turnEffort } = this.#turnSettings(st, msg, queuedOverrides, task);
     const login = accountKey(c, this.baseEnv);
     const account = c.provider === 'codex' ? laneTag(login, this.baseEnv) : null;
     let resolvedCwd = overrides?.worktreeCwd || overrides?.cwd || '';
     const roots = this.#sessionRoots(c, resolvedCwd || c.cwd);
     const outside = this.#outside(msg);
-    const prior = !outside && this.store.getSession(c.uid, msg.channel);
+    const prior = !outside && !task && this.store.getSession(c.uid, msg.channel);
     const previousUsage = prior?.reading?.usage_live;
     let rotationReason = null, restart = null;
-    if (!outside && !item.carriedBy && this.#contextAllowed(st, msg.channel)) {
+    if (!task && !outside && !item.carriedBy && this.#contextAllowed(st, msg.channel)) {
       const savedBefore = this.store.getSession(c.uid, msg.channel) || this.store.pendingRestart(c.uid,msg.channel,workspace);
       const marker = this.store.continuation(c.uid,msg.channel,workspace);
       const preEval = this.#plan(st, msg.channel, previousUsage, savedBefore);
@@ -3985,10 +4058,10 @@ export class RunnerManager {
     const startedSeq = typeof this.db.readMessages === 'function' ? this.db.readMessages({ channel: msg.channel, limit: 1 }).at(-1)?.seq || 0 : 0;
 
     const ctx = {
-      run_id: run.id, hop, msg, channel: msg.channel, startedSeq, gitBaselinePromise: null,
+      task, run_id: run.id, hop, msg, channel: msg.channel, startedSeq, gitBaselinePromise: null,
       provider: c.provider, account,
       contextRevision: crypto.randomUUID(), initialRevision: prior?.context_revision, restart, originalBody, previousUsage, previousSessionId: prior?.session_id, rotationReason,
-      sourceStamp: outside ? null : this.#sourceStamp(st, msg.channel),
+      sourceStamp: outside || task ? null : this.#sourceStamp(st, msg.channel),
       text: '', thinking: '', activity: [], timeline: [], events: [], eventsTruncated: false, eventSeq: 0,
       plan: [], usageLive: null, approvals: [], output: { chunks: [], bytes: 0, truncated: false },
       status: 'running', started: Date.now(), session_id: null, session: null, interrupted: false,
@@ -4001,7 +4074,7 @@ export class RunnerManager {
       checkpointBefore: '', checkpointAfter: '', tempImageFiles: [],
       item, steers: [], handing: Promise.resolve(), asked: [], telling: null, askedCwd: overrides?.worktreeCwd || overrides?.cwd || '',
       // It starts without what was said in the room, and the room's own conversation goes on afterwards as if it had not been.
-      outside, discardContext: Boolean(outside),
+      outside, discardContext: Boolean(outside || task),
     };
 
     let prepared;
@@ -4040,18 +4113,18 @@ export class RunnerManager {
         } catch (hookErr) { this.#pushLog(st, 'warning', `resolveWorktreeCwd error: ${hookErr.message}`); }
       }
       if (resolvedCwd) { ctx.resolvedWorktreeCwd = resolvedCwd; ctx.effectiveCwd = resolvedCwd; }
-      ctx.origin = this.roomOrigin && !outside ? await this.roomOrigin({ channel: msg.channel, config: c }) : null;
+      ctx.origin = this.roomOrigin && !outside && !task ? await this.roomOrigin({ channel: msg.channel, config: c }) : null;
       if (st.current !== ctx || this.closed || st.deleted) return;
       if (ctx.interrupted) return this.#onTurnEnd(st,{ok:false,error:'Interrupted by the human.'});
       checkAdmission();
-      this.#guardDirs(resolvedCwd || c.cwd || this.config.rootDir, ...(c.addDirs || []));
+      this.#guardDirs(resolvedCwd || c.cwd || this.config.rootDir, ...(task ? [] : c.addDirs || []));
       const sessionOptions = { effectiveApprovalMode: effectiveMode, channel: msg.channel, overrides: ctx.overrides, resolvedCwd, carriedBy: item.carriedBy, outside: Boolean(outside) };
       let session = await this.#ensureSession(st, sessionOptions);
       if (st.current !== ctx || this.closed || st.deleted) return;
       ctx.session = session;
       checkAdmission();
       ctx.effectiveCwd = resolvedCwd || st.worktreePath || c.cwd || this.config.rootDir || '';
-      this.#guardDirs(ctx.effectiveCwd, session.cwd, ...(c.addDirs || []));
+      this.#guardDirs(ctx.effectiveCwd, session.cwd, ...(task ? [] : c.addDirs || []));
       this.store.updateRun(ctx.run_id, { cwd: ctx.effectiveCwd });
       if (c.provider !== 'openai-compat' && ctx.effectiveCwd) {
         ctx.folder = this.#enterFolder(c.id);
@@ -4094,6 +4167,8 @@ export class RunnerManager {
         ctx.rotationReason = 'Room history changed';
       }
       if (st.current !== ctx || this.closed || st.deleted) return;
+      const taskEvidence = task && !ctx.interrupted ? await this.runtime.tasks.inspectRun(run.id, ctx.effectiveCwd) : null;
+      if (st.current !== ctx || this.closed || st.deleted) return;
       if (ctx.kickedFromChannel) {
         st.current = null;
         this.#closeOutRun(st, ctx, `removed from #${ctx.kickedFromChannel} mid-run`);
@@ -4106,7 +4181,7 @@ export class RunnerManager {
       if (ctx.interrupted) {
         return this.#onTurnEnd(st, { ok: false, resultText: '', costUsd: 0, usage: null, sessionId: null, error: 'Interrupted by the human.', denials: [] });
       }
-      const now = this.#turnSettings(st, msg, queuedOverrides);
+      const now = this.#turnSettings(st, msg, queuedOverrides, task);
       if (st.config !== c || !c.enabled || st.authPaused || st.budgetPaused || now.approvalMode !== effectiveMode ||
           now.planMode !== planMode || now.turnModel !== turnModel || now.turnEffort !== turnEffort ||
           fingerprint(now.overrides) !== fingerprint(overrides) ||
@@ -4122,7 +4197,7 @@ export class RunnerManager {
         return this.#onTurnEnd(st, { ok: false, error: changed });
       }
       checkAdmission();
-      const dirs = [ctx.effectiveCwd, session.cwd, ...(c.addDirs || [])];
+      const dirs = [ctx.effectiveCwd, session.cwd, ...(task ? [] : c.addDirs || [])];
       this.#guardDirs(...dirs);
       const local = session instanceof PerTurnSession || session instanceof StdioSession;
       ctx.resources = resources(this.db, local ? dirs : [ctx.folder?.root]);
@@ -4145,16 +4220,18 @@ export class RunnerManager {
       if (this.#carriedHolds.has(session)) throw new Error('Follow-up adoption unconfirmed');
       for (const q of [item, ...st.queue]) q.carriedBy = null; // that process is gone
 
-      const onlySays = outside || planMode || effectiveMode === 'plan' || (this.handsBySeq?.get(msg.seq) ?? c.id) !== c.id; // the last one: another AI makes the changes
+      const onlySays = task || outside || planMode || effectiveMode === 'plan' || (this.handsBySeq?.get(msg.seq) ?? c.id) !== c.id; // the last one: another AI makes the changes
 
       const turnOptions = {
-        origin: { uid: c.uid, run: run.id, parent: msg.seq }, images,
+        origin: { uid: c.uid, run: run.id, parent: msg.seq }, images, singleRequest: Boolean(task),
         overrides: {
           ...(overrides || {}), model: turnModel || undefined, effort: turnEffort || undefined,
           approvalMode: effectiveMode, planMode, ...(resolvedCwd ? { worktreeCwd: resolvedCwd, cwd: resolvedCwd } : {}),
         },
       };
-      const promptText = outside ? this.#composeOutsideTurn(msg, outside, { planMode }) : this.#dispatchChat(st, msg, workspace, trigger, { planMode, textExcerpts, onlySays }, turnOptions);
+      const promptText = task ? this.runtime.tasks.dispatch(run.id, ctx.effectiveCwd, taskEvidence) :
+        outside ? this.#composeOutsideTurn(msg, outside, { planMode }) :
+        this.#dispatchChat(st, msg, workspace, trigger, { planMode, textExcerpts, onlySays }, turnOptions);
       // Count admitted restarts before a synchronous provider can finish.
       if (ctx.restart) {
         const automatic = !ctx.restart.marker;
@@ -4409,8 +4486,9 @@ export class RunnerManager {
     const ctx = st.current;
     const c = st.config;
     const targetSession = sessionRef || ctx?.session || st.session;
+    if (sessionRef && sessionRef!==ctx?.session) return sessionRef.respondPermission(p.requestId,{behavior:'deny',message:'Obsolete session.'});
     if (!ctx) return targetSession?.respondPermission(p.requestId, { behavior: 'deny', message: 'No active run.' });
-    if (ctx.cancelRequested) return targetSession?.respondPermission(p.requestId, { behavior: 'deny', interrupt: true, message: 'Cancellation requested.' });
+    if (ctx.cancelRequested || this.runtime.tasks?.authorized(ctx.run_id)===false) return targetSession?.respondPermission(p.requestId, { behavior: 'deny', interrupt: true, message: 'Cancellation requested.' });
 
     const replyNow = (behavior, summary, { message, name = p.toolName, updatedInput } = {}) => {
       targetSession?.respondPermission(p.requestId, { behavior, ...(message ? { message } : {}), ...(updatedInput ? { updatedInput } : {}) });
@@ -4427,6 +4505,9 @@ export class RunnerManager {
         message: `Blocked by Utazora: ${roReason}. Do not modify pinned read-only folders; work in a separate copy or git worktree.`,
       });
     }
+    if (this.#protectedEdit(ctx,p.toolName,p.input)) {
+      return replyNow('deny','Protected task scope',{message:'Inspect Tasks before editing a protected path.'});
+    }
     if (EDIT_TOOL_RE.test(String(p.toolName || ''))) {
       for (const rawTarget of collectInputPaths(p.input)) {
         const resolved = path.isAbsolute(rawTarget) ? rawTarget : path.resolve(effectiveCwd, rawTarget);
@@ -4438,7 +4519,7 @@ export class RunnerManager {
       }
     }
     const guard = protectedReason(p.toolName, p.input);
-    if (p.toolName === 'ExitPlanMode' && c.autoAcceptPlan && !ctx.outside) {
+    if (!ctx.task && p.toolName === 'ExitPlanMode' && c.autoAcceptPlan && !ctx.outside) {
       this.#leavePlanMode(ctx);
       return replyNow('allow', 'Plan auto-accepted', { name: 'plan' });
     }
@@ -4447,7 +4528,7 @@ export class RunnerManager {
       if (planBlock) return replyNow('deny', `Blocked (plan mode): ${p.summary || p.toolName}`, { message: `Blocked by Utazora: ${planBlock}. Switch out of Plan mode to make edits.` });
     }
 
-    const canAutoApprove = !guard && !ctx.taintGuarded && !ctx.untrustedTrigger && p.toolName !== 'ExitPlanMode' && p.toolName !== 'AskUserQuestion';
+    const canAutoApprove = !ctx.task && !guard && !ctx.taintGuarded && !ctx.untrustedTrigger && p.toolName !== 'ExitPlanMode' && p.toolName !== 'AskUserQuestion';
     // AIs over ACP have no mode of their own for edits, so they ask for each one.
     const editsAlone = ctx.effectiveMode === 'auto-edits' && targetSession instanceof AcpSession && EDIT_TOOL_RE.test(String(p.toolName || ''));
     if (canAutoApprove && (ctx.effectiveMode === 'auto_safe' || editsAlone)) {
@@ -4479,7 +4560,7 @@ export class RunnerManager {
       id, run_id: ctx.run_id, agent_id: c.id, instance_uid: c.uid, reply_seq: ctx.msg.seq,
       tool_name: p.toolName, summary: p.summary, input: p.input,
       reason: guard ? `Protected action: ${guard}. Never auto-approved.` : p.reason,
-      can_always: !guard && Array.isArray(p.suggestions) && p.suggestions.length > 0, protectedAction: Boolean(guard),
+      can_always: !ctx.task && !guard && Array.isArray(p.suggestions) && p.suggestions.length > 0, protectedAction: Boolean(guard),
       expires_at: new Date(Date.now() + c.approvalTimeoutSec * 1000).toISOString(),
     });
     if (!approval) {
@@ -4534,6 +4615,7 @@ export class RunnerManager {
 
   #closeOutRun(st, ctx, reason) {
     this.#expireRunApprovals(ctx, reason, { swallow: true });
+    if (ctx.task && !this.closeDone) this.runtime.tasks.uncertain(ctx.run_id,reason,ctx.text);
     try {
       const row = this.store.getRun(ctx.run_id);
       if (row && !row.ended_at) this.store.settle(row, this.store.telemetry.summary(row.id, st.config), false);
@@ -4696,6 +4778,7 @@ export class RunnerManager {
         this.limits.done(ctx.msg.meta?._limit_wait);
         this.store.updateRun(ctx.run_id, { status: 'not_started', error, block_code: ctx.preparationBlock || 'restart_stopped', ended_at: nowIso(),
           ...ctx.editEvidence });
+        if (ctx.task) this.runtime.tasks.finish(ctx.run_id, 'not_started', '', error);
         this.live.delete(ctx.run_id);
         this.db.touchAgent(c.id, 'online');
         this.#broadcast('run_finished', { run_id: ctx.run_id, agent: c.id, channel: ctx.channel, status: 'not_started', error }, true);
@@ -4757,7 +4840,7 @@ export class RunnerManager {
       }
       if (r.ok && ctx.reopening) this.db.setChannelOrigin(ctx.channel, { state: 'used', claimed_by: c.uid });
 
-      const canFallback = !ctx.restart && !ctx.stopUnknown && !r.ok && !ctx.interrupted && !ctx.cancelRequested && !wrote &&
+      const canFallback = !ctx.task && !ctx.restart && !ctx.stopUnknown && !r.ok && !ctx.interrupted && !ctx.cancelRequested && !wrote &&
         !withoutError(rawBody, errStr, r.resultText) && current();
       // 1. Auto-fallback across configured fallbackModels before emitting failure
       if (
@@ -4820,12 +4903,12 @@ export class RunnerManager {
 
       // What it asked and nobody answered is in its reply: for the other AIs, for a chat outside this app, and for later. If it says nothing else, so is the rest.
       const mine = ctx.approvals.filter(staysOpen).map((a) => this.store.getApproval(a.id) || a), open = mine.filter((a) => a.status === 'pending');
-      const hubPosts = status === 'done' && !ctx.interrupted && typeof this.db.readMessages === 'function'
+      const hubPosts = !ctx.task && status === 'done' && !ctx.interrupted && typeof this.db.readMessages === 'function'
         ? this.db.readMessages({ channel: ctx.channel, since_seq: ctx.startedSeq ?? 0, sender: c.id, limit: 50 }).filter((m) => !m.meta?.managed) : [];
       const unanswered = status === 'done' && !rawBody && !hubPosts.length ? mine : mine.filter((a) => a.status === 'pending' || a.decided_by === 'system');
       const asks = redactSecrets(questionText([...ctx.asked, ...unanswered.map((a) => a.input.questions)].flat()));
 
-      let suppressPost = false;
+      let suppressPost = !!ctx.task;
       let linkedHubPost = null;
       const addressed = Boolean(hubPosts.length && mentionPattern().test(mentionText(rawBody)));
       let echoes;
@@ -4838,7 +4921,7 @@ export class RunnerManager {
         linkedHubPost = echoes.post;
       } else if (status === 'interrupted' && !rawBody && !asks) {
         suppressPost = true;
-      } else {
+      } else if (!ctx.task) {
         const lastHubPost = hubPosts.at(-1);
         if (!addressed && lastHubPost && (!ctx.outside || lastHubPost.reply_to === (ctx.msg.reply_to ?? ctx.msg.seq))) {
           const exact = split || lastHubPost.meta.intent || ctx.msg.meta?.intent;
@@ -5054,6 +5137,10 @@ export class RunnerManager {
         if (reply && finalDiff) this.runtime.onReplyChanges?.(reply);
       }
 
+      // A local HTTP abort does not attest remote termination. Only accept
+      // an explicit interrupted completion for an already dispatched task.
+      const confirmed=cancelled && (!ctx.task || !ctx.turnSent || r.confirmedInterrupt===true);
+      this.runtime.tasks?.finish(ctx.run_id,status,rawBody,errStr,confirmed);
       if (typeof this.db.recordRunnerUsage === 'function') {
         try {
           const usageRec = {
@@ -5097,6 +5184,7 @@ export class RunnerManager {
       const chanEntry = st.sessionsByChannel?.get(ctx.channel);
       if (chanEntry) chanEntry.lastActivityAt = Date.now();
       if (ctx.restart && !ctx.restartSaved) await this.#stopChannelSession(st, ctx.channel);
+      if (ctx.task) await this.#stopChannelSession(st, 'task:' + ctx.run_id);
       if (ctx.outside) await this.#stopChannelSession(st, outsideSession(ctx.channel));
       if (!this.closeDone) this.#finishSteers(ctx);
       await carriedEnd;
@@ -5464,6 +5552,7 @@ export class RunnerManager {
   retryRun(runId, { confirm = false, model = '', effort = '', persistModel = false } = {}) {
     const run = this.store.getRun(runId);
     if (!run) throw new RunnerHttpError(404, `run '${runId}' not found`);
+    if (this.runtime.tasks?.attempt(runId)) throw new RunnerHttpError(409,'Start a fresh attempt through Tasks');
     if (run.status === 'interrupted' && !confirm) {
       throw new RunnerHttpError(409, 'this run was interrupted mid-way and may have done work; inspect it, then retry with confirm: true');
     }
@@ -5536,6 +5625,7 @@ export class RunnerManager {
   }
 
   async revertRun(runId, { confirm = false } = {}) {
+    if (this.runtime.tasks?.attempt(runId)) throw new RunnerHttpError(409,'Inspect task changes and reconcile explicitly');
     if (!confirm) throw new RunnerHttpError(400, 'reverting a run modifies files on disk; inspect the diff and resend with confirm: true');
     const run = this.store.getRun(runId);
     if (!run) throw new RunnerHttpError(404, `run '${runId}' not found`);

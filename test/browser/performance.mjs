@@ -32,9 +32,9 @@ for (const engine of [chromium, webkit])
       await route.continue();
     }, { times: 1 });
     await page.goto(r.url);
-    const waiting = await page.locator('#performanceBtn:disabled, #usagePerformanceBtn:disabled').count();
+    const waiting = await page.locator('#performanceBtn:disabled, #usagePerformanceBtn:disabled, #tasksBtn:disabled, [data-tasks]:disabled').count();
     config.resolve();
-    assert.equal(waiting, 2, 'Performance is unavailable until the owner session loads');
+    assert.equal(waiting, 5, 'Performance and Tasks are unavailable until the owner session loads');
     const btn = page.locator('#performanceBtn:enabled');
     await btn.waitFor();
     await page.locator('#messageList [data-seq]').first().waitFor();

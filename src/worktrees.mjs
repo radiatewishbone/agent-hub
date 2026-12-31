@@ -609,7 +609,7 @@ export async function mergeWorktree(
   repoHint,
   rawId,
   { strategy = 'merge', remove_after = false, message = '', expected_head = '', expected_base = '' } = {},
-  { env = process.env, dataDir = '' } = {},
+  { env = process.env, dataDir = '', guard } = {},
 ) {
   const cleanStrategy = String(strategy || 'merge').trim().toLowerCase();
   if (!['merge', 'ff-only', 'squash', 'rebase'].includes(cleanStrategy)) {
@@ -626,7 +626,8 @@ export async function mergeWorktree(
       throw statusError(409, `The main checkout is ${base ? `now on ${base}` : `no longer on ${expected_base}`}, so nothing was merged.`);
     }
   }
-  if (expected_head && !(await verifyGitRef(listing.repo_root, `refs/heads/${wt.branch}`, env)).startsWith(expected_head)) {
+  const reviewed = expected_head ? await verifyGitRef(listing.repo_root, `refs/heads/${wt.branch}`, env) : wt.branch;
+  if (expected_head && !reviewed.startsWith(expected_head)) {
     throw statusError(409, `${wt.branch} has changed in the meantime, so nothing was merged.`);
   }
   // Git merges commits, not working files. If main already has every commit, the merge would "succeed" and bring in nothing.
@@ -649,9 +650,10 @@ export async function mergeWorktree(
     };
   };
 
+  guard?.();
   let output = '';
   if (cleanStrategy === 'merge' || cleanStrategy === 'ff-only') {
-    const mergeRes = await execGit(['merge', cleanStrategy === 'ff-only' ? '--ff-only' : '--no-edit', '--', wt.branch], listing.repo_root, { env });
+    const mergeRes = await execGit(['merge', cleanStrategy === 'ff-only' ? '--ff-only' : '--no-edit', '--', reviewed], listing.repo_root, { env });
     if (!mergeRes.ok) {
       if ((await verifyGitRef(listing.repo_root, 'MERGE_HEAD', env)) || /CONFLICT|Automatic merge failed|unmerged/i.test(`${mergeRes.stdout}\n${mergeRes.stderr}`)) {
         await execGit(['merge', '--abort'], listing.repo_root, { env });
@@ -660,7 +662,7 @@ export async function mergeWorktree(
     }
     output = clipOut(mergeRes.stdout);
   } else if (cleanStrategy === 'squash') {
-    const squashRes = await execGit(['merge', '--squash', '--', wt.branch], listing.repo_root, { env });
+    const squashRes = await execGit(['merge', '--squash', '--', reviewed], listing.repo_root, { env });
     if (!squashRes.ok) {
       await execGit(['reset', '--hard', 'HEAD'], listing.repo_root, { env });
       const gitDirRes = await execGit(['rev-parse', '--git-dir'], listing.repo_root, { env });
@@ -695,13 +697,13 @@ export async function mergeWorktree(
   let removed = false;
   if (remove_after === true && wt.managed) {
     try {
-      removed = Boolean((await removeWorktree(listing.repo_root, wt.id, { force: false, forceBranchDelete: cleanStrategy === 'squash' }, { env, dataDir })).removed);
+      removed = Boolean((await removeWorktree(listing.repo_root, wt.id, { force: false, forceBranchDelete: cleanStrategy === 'squash' }, { env, dataDir, guard })).removed);
     } catch { removed = false; }
   }
   return { ok: true, id: wt.id, branch: wt.branch, base_branch: listing.base_branch, strategy: cleanStrategy, merged: true, removed, commits: wt.ahead, uncommitted: wt.dirty_count, output };
 }
 
-export async function removeWorktree(repoHint, rawId, { force = false, forceBranchDelete = false } = {}, { env = process.env, dataDir = '' } = {}) {
+export async function removeWorktree(repoHint, rawId, { force = false, forceBranchDelete = false } = {}, { env = process.env, dataDir = '', guard } = {}) {
   const { id, listing, wt } = await resolveWorktree(repoHint, rawId, { env, dataDir });
   if (wt.is_main) throw statusError(400, 'Cannot delete the main worktree');
   if (!wt.managed) throw statusError(403, `Only Utazora managed worktrees (${WORKTREE_DIR_NAME}/ or runner worktrees) can be removed`);
@@ -710,10 +712,13 @@ export async function removeWorktree(repoHint, rawId, { force = false, forceBran
   // Detach bootstrap links (NTFS junctions / dir symlinks to the main checkout's node_modules,
   // .venv, sharedDirectories) first: on Windows `git worktree remove` recurses through junctions
   // and deletes the shared source directories' contents.
+  guard?.();
   await detachUntrackedWorktreeLinks(wt.path, { env });
+  guard?.();
   const rmRes = await execGit(['worktree', 'remove', ...(force ? ['--force'] : []), wt.path], listing.repo_root, { env });
   if (!rmRes.ok) {
     if (!force) throw statusError(409, `Failed to remove worktree: ${(rmRes.stderr || rmRes.stdout || 'git error').trim()}`);
+    guard?.();
     await fs.rm(wt.path, { recursive: true, force: true, maxRetries: 10, retryDelay: 150 });
     await execGit(['worktree', 'prune'], listing.repo_root, { env });
   }

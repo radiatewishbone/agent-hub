@@ -358,9 +358,7 @@ export function initRunners(ctx) {
 async function loadRunners(source) {
   if (source !== rs.ctx.state.es) return;
   rs.enabled = Boolean(rs.ctx.state.publicConfig.runnersEnabled);
-  const showManagedUi = rs.enabled && !isTeammate();
-  show('agentsBtn', showManagedUi);
-  show('workflowsBtn', showManagedUi);
+  for (const id of ['agentsBtn', 'workflowsBtn']) $(id).disabled = !rs.enabled || isTeammate();
   if (!rs.enabled) return;
   const version = rs.structuralVersion;
   const [agents, live, approvals] = await Promise.all([api('/api/runner/agents'), api('/api/runner/live'), api('/api/runner/approvals?status=pending')]);
