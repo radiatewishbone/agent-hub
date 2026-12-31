@@ -1,6 +1,8 @@
 // Supervised background jobs & watchers (shell: false, protected-action guards, secret redaction).
 import { spawn } from 'node:child_process';
 import fs from 'node:fs';
+import { randomUUID } from 'node:crypto';
+import { truncateUtf8Bytes } from '../git.mjs';
 import { nowIso } from '../config.mjs';
 import { buildChildEnv, killTree, resolveCommand } from './env.mjs';
 import { protectedReason } from './protected.mjs';
@@ -12,6 +14,17 @@ const MAX_LOG_CHUNKS = 100;
 const MAX_LOG_BYTES = 32 * 1024;
 const MAX_CRASH_WINDOW_MS = 60_000;
 const MAX_FAST_CRASHES = 5;
+
+function trimLogs(logs, bytes = logs.reduce((n, l) => n + Buffer.byteLength(String(l.text || '')), 0)) {
+  while (logs.length > MAX_LOG_CHUNKS || bytes > MAX_LOG_BYTES) {
+    bytes -= Buffer.byteLength(String(logs.shift().text || ''));
+  }
+  return bytes;
+}
+
+function unconfirmed() {
+  return Object.assign(new Error('Job exit is unconfirmed.'), { status: 409 });
+}
 
 export function normalizeJobConfig(input = {}, { defaultCwd = '' } = {}) {
   const name = String(input.name || '').trim().slice(0, 80);
@@ -43,9 +56,10 @@ export function normalizeJobConfig(input = {}, { defaultCwd = '' } = {}) {
   const restart_policy = String(input.restart_policy || 'on-failure').trim();
   if (!VALID_POLICIES.has(restart_policy)) throw new Error("restart_policy must be 'never', 'on-failure', or 'always'");
 
+  if (input.heavy !== undefined && typeof input.heavy !== 'boolean') throw new Error('heavy must be a boolean');
   const intervalRaw = Number(input.interval_sec ?? 0);
   const interval_sec = Number.isFinite(intervalRaw) && intervalRaw > 0 ? Math.min(Math.round(intervalRaw), 86400) : 0;
-  return { name, command, args, cwd, restart_policy, interval_sec, auto_start: Boolean(input.auto_start) };
+  return { name, command, args, cwd, restart_policy, interval_sec, heavy: input.heavy === true, auto_start: Boolean(input.auto_start) };
 }
 
 export class JobSupervisor {
@@ -56,27 +70,65 @@ export class JobSupervisor {
     this.broadcast = broadcast;
     this.backoffBaseMs = Math.max(50, Number(backoffBaseMs) || 400);
     this.live = new Map();
+    this.attempts = new Map();
     this.closed = false;
   }
 
   startAutoJobs() {
     if (this.closed) return;
     for (const job of this.store.listJobs()) {
-      if (job.auto_start && job.status !== 'running') {
+      if (job.auto_start && job.status !== 'running' && job.status !== 'unconfirmed') {
         try { this.startJob(job.id); } catch { /* recorded on job */ }
       }
     }
   }
 
-  listJobs() {
-    return this.store.listJobs().map((j) => ({ ...j, pid: this.live.get(j.id)?.child?.pid ?? j.pid ?? null }));
+  listJobs(includeWatch = false) {
+    const jobs = this.store.listJobs();
+    return includeWatch ? jobs.map(job => ({ ...job, attempt: this.attempts.get(job.id)?.id })) : jobs;
   }
 
-  getJobLogs(id) {
+  getJobLogs(id, includeWatch = false) {
     const job = this.store.getJob(id);
     if (!job) return null;
     const rt = this.live.get(id);
-    return { id: job.id, name: job.name, status: job.status, logs: rt ? rt.logs.slice() : this.store.getJobLogs(id) };
+    const logs = rt ? rt.logs.slice() : this.store.getJobLogs(id);
+    if (!rt) trimLogs(logs);
+    const run = includeWatch ? this.attempts.get(id) : null;
+    const snapshot = { id: job.id, name: job.name, status: job.status, logs };
+    return run ? { ...snapshot, attempt: run.id, version: run.version,
+      last_exit_code: job.last_exit_code, auto_start: job.auto_start } : snapshot;
+  }
+
+  watchJob(id, attempt, version, waitMs, res) {
+    const run = this.attempts.get(id);
+    if (!run || run.id !== attempt) throw Object.assign(new Error('Job attempt changed.'), { status: 409 });
+    if (run.listeners.size >= 16) throw Object.assign(new Error('Too many job watches.'), { status: 429 });
+    if (!Number.isSafeInteger(version) || version < 0 || version > run.version || !Number.isInteger(waitMs) || waitMs < 1 || waitMs > 30000) {
+      throw Object.assign(new Error('Invalid job watch.'), { status: 400 });
+    }
+    return new Promise(resolve => {
+      let batch;
+      const finish = kind => {
+        clearTimeout(deadline);
+        clearTimeout(batch);
+        res.off('close', cancel);
+        run.listeners.delete(change);
+        resolve({ kind, version: run.version });
+      };
+      const cancel = () => finish('cancelled');
+      const change = kind => {
+        if (kind === 'output') batch ??= setTimeout(() => finish(kind), 250);
+        else finish(kind);
+      };
+      const deadline = setTimeout(() => finish('timeout'), waitMs);
+      res.once('close', cancel);
+      run.listeners.add(change);
+      // Exit wins over a queued output notice, including between snapshot and subscription.
+      if (res.destroyed || this.closed) cancel();
+      else if (this.store.getJob(id)?.status !== 'running') finish('state');
+      else if (run.version !== version) change('output');
+    });
   }
 
   createJob(input, { createdBy = 'owner', start = false } = {}) {
@@ -91,38 +143,75 @@ export class JobSupervisor {
     const job = this.store.getJob(id);
     if (!job) return null;
     let rt = this.live.get(id);
+    if (rt?.stopping || job.status === 'unconfirmed') throw unconfirmed();
     if (rt?.child) return job;
+    if (job.status === 'running' || job.status === 'interrupted') throw unconfirmed();
     if (rt) this.#clearTimer(rt);
     const logs = rt ? rt.logs : this.store.getJobLogs(id);
-    const bytes = logs.reduce((n, l) => n + String(l.text || '').length, 0);
+    const bytes = trimLogs(logs);
     rt = { child: null, timer: null, stopping: false, crashTimes: rt?.crashTimes || [], logs, bytes };
     this.live.set(id, rt);
     this.#spawn(job, rt);
     return this.store.getJob(id);
   }
 
-  async stopJob(id) {
-    if (!this.store.getJob(id)) return null;
+  stopJob(id) { return this.#stop(id, 'stop'); }
+  restartJob(id) { return this.#stop(id, 'restart'); }
+  deleteJob(id) { return this.#stop(id, 'delete'); }
+
+  confirmExit(id, { verified, revision } = {}) {
+    if (this.closed || this.live.has(id) || verified !== true || typeof revision !== 'string'
+        || !this.store.confirmJobExit(id, revision)) throw unconfirmed();
+    const job = this.store.getJob(id);
+    this.broadcast('job_updated', { job }, true);
+    return job;
+  }
+
+  async #stop(id, action) {
+    const job = this.store.getJob(id);
+    if (!job) return action === 'delete' ? false : null;
     const rt = this.live.get(id);
+    if (rt?.stopping) {
+      if (action !== 'stop') throw unconfirmed();
+      rt.restart = false;
+      if (rt.wait) return rt.wait;
+      if (this.closed) {
+        this.#flushLogs(id, rt);
+        throw unconfirmed();
+      }
+    } else if (job.status === 'unconfirmed' || job.status === 'interrupted' || (!rt?.child && job.status === 'running')) throw unconfirmed();
+
     if (rt) {
       rt.stopping = true;
+      rt.restart = action === 'restart';
       this.#clearTimer(rt);
-      if (rt.child) await this.#stopChild(rt.child);
-      this.#flushLogs(id, rt);
-      this.live.delete(id);
+      if (rt.child) {
+        const child = rt.child;
+        rt.wait = new Promise((resolve, reject) => {
+          const timeout = setTimeout(() => {
+            child.off('close', done);
+            rt.wait = null;
+            this.#flushLogs(id, rt);
+            this.#setState(id, { status: 'unconfirmed' }); // With its PID, so that the next start can see whether it is gone.
+            reject(unconfirmed());
+          }, 2500);
+          const done = () => { clearTimeout(timeout); resolve(this.store.getJob(id)); };
+          child.once('close', done);
+        });
+        if (child.pid) killTree(child, { graceMs: 1500 });
+        const stopped = await rt.wait;
+        if (this.live.get(id) !== rt) throw unconfirmed();
+        this.live.delete(id);
+        if (action === 'restart' && !rt.restart) throw Object.assign(new Error('Restart cancelled by Stop.'), { status: 409 });
+        if (action === 'stop') return stopped;
+      } else {
+        this.live.delete(id);
+        this.#setState(id, { status: 'stopped', pid: null, last_stopped_at: nowIso() });
+      }
     }
-    return this.#setState(id, { status: 'stopped', pid: null, last_stopped_at: nowIso() });
-  }
-
-  async restartJob(id) {
-    if (!this.store.getJob(id)) return null;
-    await this.stopJob(id);
-    return this.startJob(id);
-  }
-
-  async deleteJob(id) {
-    if (!this.store.getJob(id)) return false;
-    await this.stopJob(id);
+    if (action === 'restart') return this.startJob(id);
+    if (action === 'stop') return this.store.getJob(id);
+    this.attempts.delete(id);
     const ok = this.store.deleteJob(id);
     if (ok) this.broadcast('job_updated', { id, deleted: true });
     return ok;
@@ -130,17 +219,9 @@ export class JobSupervisor {
 
   async close() {
     this.closed = true;
+    for (const run of this.attempts.values()) for (const notify of run.listeners) notify('cancelled');
     await Promise.all([...this.live.keys()].map((id) => this.stopJob(id).catch(() => {})));
-  }
-
-  #stopChild(child) {
-    return new Promise((resolve) => {
-      let settled = false;
-      const done = () => { if (!settled) { settled = true; clearTimeout(fallback); resolve(); } };
-      const fallback = setTimeout(done, 2500);
-      child.once('close', done);
-      if (child.pid) killTree(child, { graceMs: 1500 });
-    });
+    this.live.clear();
   }
 
   #clearTimer(rt) {
@@ -149,6 +230,9 @@ export class JobSupervisor {
 
   #setState(id, patch) {
     const job = this.store.updateJob(id, patch);
+    if (job.status !== 'running') {
+      for (const notify of this.attempts.get(id)?.listeners || []) notify('state');
+    }
     this.broadcast('job_updated', { job });
     return job;
   }
@@ -156,34 +240,40 @@ export class JobSupervisor {
   #scheduleRespawn(id, rt, delayMs, bumpRestart = false) {
     rt.timer = setTimeout(() => {
       rt.timer = null;
-      if (this.closed || rt.stopping) return;
+      if (this.closed || rt.stopping || this.live.get(id) !== rt) return;
       const fresh = this.store.getJob(id);
       if (!fresh) return;
-      if (bumpRestart) this.store.updateJob(id, { restart_count: (fresh.restart_count || 0) + 1 });
-      this.#spawn(fresh, rt);
+      this.#spawn(fresh, rt, bumpRestart);
     }, delayMs);
     rt.timer.unref?.();
   }
 
   #appendLog(id, rt, stream, rawText) {
-    const text = redactSecrets(String(rawText || '')).slice(0, 4096);
+    const { text, byteLength } = truncateUtf8Bytes(redactSecrets(String(rawText || '')), 4096);
     if (!text) return;
     const entry = { at: nowIso(), stream, text };
     rt.logs.push(entry);
-    rt.bytes += text.length;
-    while (rt.logs.length > MAX_LOG_CHUNKS || rt.bytes > MAX_LOG_BYTES) {
-      const dropped = rt.logs.shift();
-      if (!dropped) break;
-      rt.bytes = Math.max(0, rt.bytes - String(dropped.text || '').length);
-    }
+    rt.bytes = trimLogs(rt.logs, rt.bytes + byteLength);
+    const run = this.attempts.get(id);
+    run.version++;
+    for (const notify of run.listeners) notify('output');
   }
 
   #flushLogs(id, rt) {
+    if (this.live.get(id) !== rt) return;
     try { this.store.updateJob(id, { logs_json: JSON.stringify(rt.logs) }); } catch { /* deleted/closed */ }
   }
 
-  #spawn(job, rt) {
+  #spawn(job, rt, bumpRestart = false) {
     if (this.closed || rt.stopping) return;
+    if (!this.store.beginJob(job.id)) {
+      this.live.delete(job.id);
+      this.broadcast('job_updated', { job: this.store.getJob(job.id) });
+      return;
+    }
+    if (bumpRestart) this.store.updateJob(job.id, { restart_count: (job.restart_count || 0) + 1 });
+    // Scheduled retries reuse both the job ID and runtime. Keep the last attempt through the final read.
+    this.attempts.set(job.id, { id: randomUUID(), version: 0, listeners: new Set() });
     let child;
     try {
       const resolved = resolveCommand(job.command, { env: this.baseEnv });
@@ -198,21 +288,25 @@ export class JobSupervisor {
     } catch (err) {
       this.#appendLog(job.id, rt, 'system', `Failed to start: ${err.message}`);
       this.#flushLogs(job.id, rt);
-      this.#setState(job.id, { status: 'failed', pid: null, last_stopped_at: nowIso() });
+      this.live.delete(job.id);
+      this.#setState(job.id, { status: 'failed', pid: null, last_exit_code: null, last_stopped_at: nowIso() });
       return;
     }
 
     rt.child = child;
-    this.#setState(job.id, { status: 'running', pid: child.pid ?? null, last_started_at: nowIso() });
+    this.#setState(job.id, { pid: child.pid ?? null });
 
-    let settled = false;
+    const current = () => this.live.get(job.id) === rt && rt.child === child;
     const onFinish = (code) => {
-      if (settled) return;
-      settled = true;
-      if (rt.child === child) rt.child = null;
-      const exitCode = Number.isInteger(code) ? code : 1;
+      if (!current()) return;
+      rt.child = null;
+      const exitCode = Number.isInteger(code) && code >= 0 ? code : null;
       this.#flushLogs(job.id, rt);
-      if (this.closed || rt.stopping) return;
+      if (rt.stopping) {
+        // Keep controls fenced until the waiting operation commits. After timeout only close can release it.
+        if (!rt.wait) this.live.delete(job.id);
+        return this.#setState(job.id, { status: 'stopped', pid: null, last_exit_code: exitCode, last_stopped_at: nowIso() });
+      }
 
       const latest = this.store.getJob(job.id);
       if (!latest) return;
@@ -240,15 +334,15 @@ export class JobSupervisor {
 
       const nextCount = (latest.restart_count || 0) + 1;
       const delayMs = Math.min(this.backoffBaseMs * Math.pow(2, Math.min(rt.crashTimes.length - 1, 5)), 30_000);
-      this.#appendLog(job.id, rt, 'system', `Exited with code ${exitCode}; restarting in ${delayMs}ms (attempt #${nextCount}).`);
+      this.#appendLog(job.id, rt, 'system', `Exited ${exitCode == null ? 'without an exit code' : 'with code ' + exitCode}; restarting in ${delayMs}ms (attempt #${nextCount}).`);
       this.#flushLogs(job.id, rt);
       this.#setState(job.id, { ...baseStop, status: 'scheduled', restart_count: nextCount });
       this.#scheduleRespawn(job.id, rt, delayMs, false);
     };
 
-    child.stdout?.on('data', (chunk) => this.#appendLog(job.id, rt, 'stdout', chunk.toString('utf8')));
-    child.stderr?.on('data', (chunk) => this.#appendLog(job.id, rt, 'stderr', chunk.toString('utf8')));
-    child.on('error', (err) => { this.#appendLog(job.id, rt, 'system', `Process error: ${err.message}`); onFinish(1); });
+    child.stdout?.on('data', (chunk) => current() && this.#appendLog(job.id, rt, 'stdout', chunk.toString('utf8')));
+    child.stderr?.on('data', (chunk) => current() && this.#appendLog(job.id, rt, 'stderr', chunk.toString('utf8')));
+    child.on('error', (err) => { if (current()) this.#appendLog(job.id, rt, 'system', `Process error: ${err.message}`); });
     child.once('close', onFinish);
   }
 }

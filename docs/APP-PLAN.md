@@ -457,7 +457,7 @@ Phase 4: an optional desktop shell (Tauri or Electron) as a **separate package**
 | 4 | Per-agent approval modes; bypass visible and time-limited; push/pay/submit/mainnet tx never auto-approved | Six modes; yolo confirmed, time-limited and shown red; protected actions denied in auto/yolo and approve-once in asking modes; persistent owner-only per-tool hub approval rules (`GET/POST/DELETE /api/runner/rules`) never bypass protected/read-only/chaining/taint guards | **Built** |
 | 5 | Prompt-injection guard | Non-owner triggers (other agents, managed replies, file-bus bridge, non-owner API calls) cap `yolo`/`auto` at `ask` for that turn and tag replies `meta.taint_guarded: true` | **Built** |
 | 6 | Token/cost meters, budget caps, pause | Per-run cost & `input_tokens`/`output_tokens`, 7-day `GET /api/runner/usage` dashboard with CSP-safe `<progress>` meters, per-agent `dailyBudgetUsd` caps refusing new runs, and owner-only global Pause All / Resume kill-switch | **Built** |
-| 7 | App-owned background jobs and watchers | `runner_jobs` table + `JobSupervisor` (`src/runners/jobs.mjs`): `shell: false`, protected-action & secret-arg guards, secret-redacted log ring buffer, `never`/`on-failure`/`always` restart policies with crash-loop breaker, `interval_sec` schedules, `auto_start` boot resume, clean Windows/POSIX process-tree teardown, and Command Board Jobs panel | **Built** |
+| 7 | App-owned background jobs and watchers | `runner_jobs` table + `JobSupervisor` (`src/runners/jobs.mjs`): `shell: false`, protected-action & secret-arg guards, secret-redacted log ring buffer, `never`/`on-failure`/`always` restart policies with crash-loop breaker, `interval_sec` schedules, `auto_start` boot resume, best-effort Windows/POSIX process-tree shutdown, and Command Board Jobs panel | **Built** |
 | 8 | Memory: shared vs private, provenance, decay, conflicts | Private (per uid), room, project-folder (`project_dir`), and shared scopes; FTS5 recall; `hub_memory_save`/`hub_memory_recall`; `last_used_at` decay tracking; `supersedes_id` conflict archival; owner `Archive`/`Restore` & Memory Drawer | **Built** |
 | 9 | Per-agent worktrees, enforced read-only pinned folders, disk-quota warnings | Per-agent git worktree isolation (`worktree: true` + `GET/POST/DELETE /api/runner/agents/:id/worktree`); `readOnlyDirs` + `protectedFolders` enforced across Claude `--disallowedTools`, Codex sandbox exclusions, and auto-deny permission guard; `fs.statfs` disk checks (`GET /api/runner/system`, `cli doctor`, Command Board banner) | **Built** |
 | 10 | Remote SSH runners with live CPU/RAM/disk | A runner `host: ssh://box` runs `ssh box -- claude -p …`; box metrics via `/proc` and `df` | Phase 4 (deferred) |
@@ -466,6 +466,24 @@ Phase 4: an optional desktop shell (Tauri or Electron) as a **separate package**
 | 13 | Structured handoff objects | `hub_handoff` MCP tool (`{kind: card\|claim\|verdict, title, severity, payout_range, source_url, files, owner, status}`) rendering `[SEVERITY · payout]` cards with validated `http(s)` links in chat, threads, and Command Board | **Built** |
 | 14 | Notify only when the owner is needed | Opt-in browser/OS notifications (`notifications.js`) firing only when hidden/unfocused for `owner_mention`, approvals, and failed runs without leaking message text; `owner_mention` SSE event | **Built** |
 | 15 | Secrets in the OS keychain; transcript redaction | OS keychain (`src/runners/keychain.mjs`) for BYO keys; `SECRET_PATTERNS` (including `ahub_ag_*`) refused in configs/memory/job args and redacted from replies, diffs, terminal output, and job logs | **Built** |
+
+**Background job output**
+
+On the computer running Utazora, the signed-in owner can open **Board → Background Jobs → Logs** to follow a running attempt for up to 30 seconds. Output changes are grouped over 250 ms. The Board reads the latest tail again when the attempt ends or the watch expires. The tail holds up to 100 chunks and 32 KiB of text and marks earlier attempts separately while it knows the current attempt. Saved output after a hub restart can span multiple attempts. Hide logs or leave the Board to stop watching. Reopen logs to refresh or follow a new attempt. Watching never starts, stops or retries a job.
+
+**Heavy background jobs**
+
+The owner can mark a new supervised job as heavy (`heavy: true` on `POST /api/runner/jobs`). Only one marked job can run in the hub at a time. Ordinary jobs, including all jobs saved before this upgrade, run independently. Mark every competing build. Use foreground commands that wait for their workers. The limit covers direct supervised children through close, including unconfirmed exits. It cannot track detached workers, external builds or jobs on another hub.
+
+A scheduled delay leaves the slot free. Automatic startup, intervals and retries check again when due. If busy, the hub saves the job as **blocked** and cancels further retries. Creating a job still returns 201 with the saved status. Starting or restarting an existing job while busy returns 409. Nothing is queued. After the active job exits or you confirm its exit, choose **Start** on the blocked job. Its interval and restart policy apply again. A job that starts with Utazora tries again at the next launch.
+
+**Background job recovery**
+
+If the Board shows **exit unconfirmed**, a stop timed out or Utazora lost track of a running job. Start, restart and delete stay blocked. Use **Stop** while Utazora still has the child handle. A late close releases the job. Closing the direct child does not prove all its descendants exited.
+
+When the hub starts after a sudden end, it looks at every job that was running. A job is over when its process is gone (on Linux and macOS its whole process group) or when the computer has started again since. It is then **stopped**, and starts by itself if it is set to start with Utazora. A process that is still there leaves the job at **exit unconfirmed**. Check it and its descendants on the host computer. Only once they have all exited, use **Confirm exit** in the local owner’s Board. This records your confirmation without signalling a saved process ID or starting anything. On Windows the hub cannot see descendants that outlive the job’s own process.
+
+Before switching to an older version, stop all jobs, verify their processes have exited and restore a verified backup made before upgrading. Older versions cannot enforce this check on a newer database.
 
 Also from the architecture review notes:
 

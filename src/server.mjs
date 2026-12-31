@@ -5622,6 +5622,18 @@ function createOwnedHubServer(options, config, roomLock) {
 
   // ---------------- Parameterized REST Route Table ----------------
   const regexRoutes = [
+    ['GET', /^\/api\/runner\/jobs\/([A-Za-z0-9_-]+)\/watch$/, withLocalOwner(
+      'Only the owner in the web UI can watch job output',
+      'Watch job output on the computer running Utazora',
+      (c, m) => runner.jobs.watchJob(m[1], c.sp.get('attempt'), Number(c.sp.get('version') ?? NaN), Number(c.sp.get('wait')), c.res),
+    )],
+
+    ['POST', /^\/api\/runner\/jobs\/([A-Za-z0-9_-]+)\/confirm-exit$/, withLocalOwner(
+      'Only the owner in the web UI can confirm a job exited',
+      'Confirm job exit on the computer running Utazora',
+      async (c, m) => ({ job: runner.jobs.confirmExit(m[1], await readJsonObject(c.req)) }),
+    )],
+
     ['POST', /^\/api\/computer\/approvals\/([^/]+)$/, withLocalOwner(
       'Deciding Computer Use approvals is limited to the local owner in the web UI',
       'Computer Use approval decisions are only available directly on the computer running Utazora',

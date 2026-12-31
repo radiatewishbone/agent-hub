@@ -293,8 +293,8 @@ async function startHub(extra = {}) {
   // The owner's browser session (cookie), which is what approvals and human-only triggers require.
   const login = await fetch(`${url}/api/auth/login`, { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify({ token: TOKEN }) });
   const cookie = (login.headers.get('set-cookie') || '').split(';')[0];
-  const owner = async (method, p, body) => {
-    const res = await fetch(`${url}${p}`, { method, headers: { Cookie: cookie, 'Content-Type': 'application/json' }, body: body ? JSON.stringify(body) : undefined });
+  const owner = async (method, p, body, extraHeaders) => {
+    const res = await fetch(`${url}${p}`, { method, headers: { Cookie: cookie, 'Content-Type': 'application/json', ...extraHeaders }, body: body ? JSON.stringify(body) : undefined });
     const json = await res.json().catch(() => ({}));
     return { status: res.status, json };
   };
@@ -2474,6 +2474,30 @@ test('Phase 4C: BYO OpenAI-compatible 429/5xx model fallback chains fail over pr
   }
 });
 
+test('external exit requires a fresh local owner confirmation, without automatic launch', async (t) => {
+  const { hub, call, owner, cleanup } = await startHub({ runnersEnabled: true });
+  t.after(cleanup);
+  const store = hub.runtime.runner.store;
+  const { id } = store.createJob({ name: 'lost', command: 'fixture-only' });
+  store.updateJob(id, { status: 'running', last_exit_code: 7 });
+  store.migrate();
+  const url = '/api/runner/jobs/' + id + '/confirm-exit';
+  const old = store.getJob(id).exit_revision;
+  store.migrate();
+  const body = { verified: true, revision: store.getJob(id).exit_revision };
+  assert.notEqual(body.revision, old);
+  assert.equal((await call('POST', url, body)).status, 403);
+  assert.equal((await owner('POST', url, body, { 'X-Forwarded-For': '192.0.2.1' })).status, 403);
+  assert.equal((await owner('POST', url, { revision: body.revision })).status, 409);
+  assert.equal((await owner('POST', url, { ...body, revision: old })).status, 409);
+  assert.equal(store.getJob(id).status, 'unconfirmed');
+  assert.equal((await owner('POST', url, body)).status, 200);
+  assert.equal((await owner('POST', url, body)).status, 409);
+  assert.equal(store.getJob(id).status, 'stopped');
+  assert.equal(store.getJob(id).auto_start, false);
+  assert.equal(store.getJob(id).last_exit_code, null);
+});
+
 test('Phase 4D: Hub-supervised background jobs enforce owner auth & protected guards, redact secret logs, restart on failure, run intervals, and resume auto_start on restart', async () => {
   const base = process.env.AGENT_HUB_TEST_TMP || os.tmpdir();
   const dataDir = fs.mkdtempSync(path.join(base, 'ahub-jobs-test-'));
@@ -2684,4 +2708,33 @@ test('Phase 4E: Content-hash stamped claims detect file drift and auto-deny stal
     await cleanup();
     fs.rmSync(workDir, { recursive: true, force: true, maxRetries: 10, retryDelay: 200 });
   }
+});
+
+test('heavy jobs share one slot while ordinary probes still run', async (t) => {
+  const { owner, call, cleanup, hub } = await startHub({ runnersEnabled: true });
+  t.after(cleanup);
+  const url = '/api/runner/jobs';
+  const body = { name: 'compile', command: process.execPath, args: ['-e', 'console.log("compile"); setTimeout(() => {}, 15000)'],
+    restart_policy: 'never', heavy: true, start: true };
+  assert.equal((await call('POST', url, { ...body, start: false })).status, 403);
+  assert.equal((await owner('POST', url, { ...body, heavy: 'true', start: false })).status, 400);
+  const first = (await owner('POST', url, body)).json.job;
+  assert.ok(first.heavy && first.pid > 0);
+  const saved = await owner('POST', url, { ...body, name: 'package', auto_start: true });
+  assert.equal(saved.status, 201);
+  const next = saved.json.job;
+  assert.equal(next.status, 'blocked');
+  assert.equal(next.auto_start, true);
+  assert.equal(next.last_started_at, null);
+  for (const action of ['start', 'restart']) {
+    assert.equal((await owner('POST', url + '/' + next.id + '/' + action)).status, 409);
+  }
+  const probe = (await owner('POST', url, { name: 'probe', command: process.execPath, args: ['-v'], start: true })).json.job;
+  const store = hub.runtime.runner.store;
+  for (let i = 0; i < 100 && store.getJob(probe.id).status === 'running'; i++) await new Promise(r => setTimeout(r, 30));
+  assert.equal(store.getJob(probe.id).last_exit_code, 0);
+  assert.equal(store.getJob(first.id).pid, first.pid);
+  assert.equal((await owner('POST', url + '/' + first.id + '/stop')).json.job.status, 'stopped');
+  assert.equal(store.getJob(next.id).status, 'blocked');
+  assert.ok((await owner('POST', url + '/' + next.id + '/start')).json.job.pid > 0);
 });

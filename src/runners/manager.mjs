@@ -4273,9 +4273,10 @@ export class RunnerManager {
           this.#broadcastAgents();
           return ok({ rule }, 201);
         },
-        'GET /api/runner/jobs': () => ok({ jobs: this.jobs.listJobs() }),
+        'GET /api/runner/jobs': () => ok({ jobs: this.jobs.listJobs(actor === 'human' && !boundAgent) }),
         'POST /api/runner/jobs': async () => {
           const body = await readJsonBody(req);
+          if (body.heavy === true && (actor !== 'human' || boundAgent)) throw new RunnerHttpError(403, 'Only the owner can mark a job as heavy.');
           return ok({ job: this.jobs.createJob(body, { createdBy: actor === 'human' ? defaultHuman : 'api', start: body.start === true }) }, 201);
         },
         'POST /api/runner/compare': async () => ok(this.dispatchCompare({ ...(await readJsonBody(req)), defaultHuman, actor }), 201),
@@ -4354,13 +4355,16 @@ export class RunnerManager {
         }],
         [/^\/api\/runner\/jobs\/([A-Za-z0-9_-]+)(?:\/(logs|start|stop|restart))?$/, ['GET', 'POST', 'DELETE'], async ([, jid, act]) => {
           if (act === 'logs' && m === 'GET') {
-            const out = this.jobs.getJobLogs(jid);
+            const out = this.jobs.getJobLogs(jid, actor === 'human' && !boundAgent);
             if (!out) throw new RunnerHttpError(404, `job '${jid}' not found`);
             return out;
           }
           if (act && act !== 'logs' && m === 'POST') {
             const job = act === 'start' ? this.jobs.startJob(jid) : act === 'stop' ? await this.jobs.stopJob(jid) : await this.jobs.restartJob(jid);
             if (!job) throw new RunnerHttpError(404, `job '${jid}' not found`);
+            if (act !== 'stop' && job.status === 'blocked') {
+              throw new RunnerHttpError(409, 'Heavy job busy. Auto-start disabled. Start manually after confirmed exit.');
+            }
             return { job };
           }
           if (!act && m === 'DELETE') {

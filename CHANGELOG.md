@@ -4,6 +4,10 @@ All notable changes to Utazora are documented here. It was called Agent Hub up t
 
 ## [Unreleased]
 
+### Added
+- **Background jobs show their output as it comes**: Open **Logs** on the Board and read along for up to 30 seconds.
+- **One heavy job at a time**: Mark a job as heavy, such as a build, and Utazora never runs two of them together.
+
 ### Changed
 - **A room at rest does less**: On Windows it looked at the computer's memory twice a minute. Now it does so every five minutes, unless an AI is working.
 - **`npx` starts sooner**: The download is 3 MB instead of 12.
@@ -12,6 +16,7 @@ All notable changes to Utazora are documented here. It was called Agent Hub up t
 - **Plan and Build have a shortcut**: Alt+P, or your own keys. Tab in an empty message box moves on again, as everywhere else.
 
 ### Fixed
+- **Background jobs after a crash**: When Utazora ended suddenly and a job is still running, it no longer starts a second copy. The Board asks you to look first. When nothing is left of the job, it comes back by itself as before.
 - **Rewind in two windows**: When you take messages back, they are gone from every open window at once.
 - **A room with an underscore in its name**, as Docker Compose makes them, can be reached from the command line too.
 - **The Edit button under Settings, Safety & Approvals** was broken into pieces in Russian, Chinese and other languages.
