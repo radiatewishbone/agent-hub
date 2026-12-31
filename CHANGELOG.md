@@ -17,6 +17,9 @@ All notable changes to Utazora are documented here. It was called Agent Hub up t
 - **Plan and Build have a shortcut**: Alt+P, or your own keys. Tab in an empty message box moves on again, as everywhere else.
 
 ### Fixed
+- **AIs that take turns**: Codex AIs with the same sign-in work one after the other. When you deleted, removed or turned off the one at work, the next one could start too early or not at all. Now it starts as soon as the other has ended.
+- **Deleting a message that waits**: It is no longer sent to the AI.
+- **Retry**: It sends the text as you edited it in the queue. When the AI has too much to do, it says so, and you can try again.
 - **What Claude costs**: Each answer was booked with everything that the conversation had cost so far, so a spending limit could stop an AI far too early. Now each answer counts once.
 - **Who is in the room**: An AI was also told about others that you had removed from the room.
 - **Handing off to a busy AI**: When its queue is full, the room no longer says that it took over.
