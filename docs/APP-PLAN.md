@@ -475,7 +475,7 @@ On the computer running Utazora, the signed-in owner can open **Board → Backgr
 
 The owner can mark a new supervised job as heavy (`heavy: true` on `POST /api/runner/jobs`). Only one marked job can run in the hub at a time. Ordinary jobs, including all jobs saved before this upgrade, run independently. Mark every competing build. Use foreground commands that wait for their workers. The limit covers direct supervised children through close, including unconfirmed exits. It cannot track detached workers, external builds or jobs on another hub.
 
-A scheduled delay leaves the slot free. Automatic startup, intervals and retries check again when due. If busy, the hub saves the job as **blocked** and cancels further retries. Creating a job still returns 201 with the saved status. Starting or restarting an existing job while busy returns 409. Nothing is queued. After the active job exits or you confirm its exit, choose **Start** on the blocked job. Its interval and restart policy apply again. A job that starts with Utazora tries again at the next launch.
+A scheduled delay leaves the slot free. Automatic startup, intervals and retries check again when due. The restart count increases only when a retry or interval run gets a slot. If busy, the hub saves the job as **blocked** and cancels further retries. Creating a job still returns 201 with the saved status. Starting or restarting an existing job while busy returns 409. Nothing is queued. After the active job exits or you confirm its exit, choose **Start** on the blocked job. Its interval and restart policy apply again. A job that starts with Utazora tries again at the next launch.
 
 **Background job recovery**
 
