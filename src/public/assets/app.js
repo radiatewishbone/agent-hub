@@ -65,7 +65,7 @@ import {
   renderMemoryProfileEditor,
 } from './automations-ui.js';
 import { MAX_SCREENSHOTS, MAX_SCREENSHOT_BYTES, MAX_GALLERY_BYTES } from './chat-images.js';
-import { buildBoardModel, renderBoardView } from './board.js';
+import { buildBoardModel, renderBoardView, renderJobLogs } from './board.js';
 import { bindChannelMenu, createActionMenu } from './channel-menu.js';
 import { openFeedback } from './feedback.js';
 import { prReviewMessage } from './pr-review.js';
@@ -897,6 +897,7 @@ function syncCompanionActions() {
 }
 
 function showAuthDialog() {
+  if (jobView) { closeJobLogs(); renderBoard(); }
   state.diffPrDrafts.clear();
   for (const id of ['compareReviewDialog', 'threadsDialog', 'feedbackDialog', 'changesDialog', 'turnActionDialog', 'workflowsDialog']) $(id)?.close();
   const dlg = $('authDialog');
@@ -1073,6 +1074,7 @@ async function selectWorkspace(nextWsId, { load = true } = {}) {
 
   const valid = state.workspaces.some((w) => w.id === targetId && !w.archived) ? targetId : 'default';
   if (valid !== state.workspaceId) {
+    closeJobLogs();
     routinesRequest++;
     skillsRequest++;
     $('viewAutomations')?.replaceChildren();
@@ -6788,6 +6790,74 @@ function closeKitchenInspector() {
   returnFocus(panelOpeners.details, row);
 }
 
+let jobView;
+
+function closeJobLogs() {
+  jobView?.controller.abort();
+  jobView = null;
+}
+
+function syncWatchedJob() {
+  if (!jobView) return;
+  const job = state.boardJobs?.find(j => j.id === jobView.id && j.attempt === jobView.attempt);
+  if (!job) return closeJobLogs();
+  // A list read started before exit may finish after the last logs response.
+  if (job.status === 'running' && jobView.exit) Object.assign(job, jobView.exit);
+}
+
+async function toggleJobLogs(id) {
+  const hide = jobView?.id === id;
+  closeJobLogs();
+  const job = state.boardJobs?.find(j => j.id === id);
+  if (hide || !job || isTeammateSession()) return renderBoard();
+  const view = jobView = { id, attempt: job.attempt, controller: new AbortController(), message: t('Loading…') };
+  renderBoard();
+  const { signal } = view.controller;
+  const path = `/api/runner/jobs/${encodeURIComponent(id)}`;
+  const deadline = performance.now() + 30000;
+  let watch = state.publicConfig.thisComputer && job.status === 'running' && job.attempt;
+  try {
+    while (true) {
+      const data = await api(path + '/logs', { signal });
+      if (signal.aborted) return;
+      if (data.attempt !== view.attempt) { closeJobLogs(); renderBoard(); return loadBoardData(); }
+      const wait = Math.floor(deadline - performance.now());
+      watch = watch && data.status === 'running' && wait > 0;
+      view.message = watch ? t('Watching output for up to 30 seconds.') : t('Snapshot. Reopen logs to refresh.');
+      view.logs = data.logs;
+      view.version = data.version;
+      if (data.attempt && data.status !== 'running') {
+        view.exit = { status: data.status, pid: null, last_exit_code: data.last_exit_code, auto_start: data.auto_start };
+        syncWatchedJob();
+        renderBoard();
+      }
+      paintJobLogs();
+      if (!watch) return;
+      const params = new URLSearchParams({ attempt: view.attempt, version: data.version, wait });
+      const notice = await api(path + '/watch?' + params, { signal });
+      if (signal.aborted) return;
+      // Always read once after the last notice, including a timeout racing with exit.
+      watch = notice.kind === 'output';
+    }
+  } catch (err) {
+    if (signal.aborted) return;
+    closeJobLogs();
+    renderBoard();
+    if (err.status === 409 || err.status === 404) return loadBoardData();
+    throw err;
+  }
+}
+
+function paintJobLogs() {
+  const box = $('viewBoard').querySelector('.job-logs-box');
+  if (!box || !jobView) return;
+  const top = box.scrollTop;
+  box.innerHTML = renderJobLogs(jobView.logs, jobView.version);
+  box.scrollTop = top;
+  const status = $('viewBoard').querySelector('.job-log-status');
+  if (status.textContent !== jobView.message) status.textContent = jobView.message;
+}
+
 function renderBoard() {
   updateDocumentTitle();
   if (state.view !== 'board') return;
@@ -6803,7 +6873,7 @@ function renderBoard() {
   const html = renderBoardView(model, {
     channelLabel, defaultHuman: state.publicConfig.defaultHuman || 'human', runnersEnabled: snap.enabled, paused: snap.paused,
     usage: state.boardUsage || null, system: state.boardSystem || null, jobs: state.boardJobs || null,
-    owner: !isTeammateSession(), showJobForm: Boolean(state.boardJobFormOpen), selectedJobId: state.boardJobLogsId || null, selectedJobLogs: state.boardJobLogs || null,
+    owner: !isTeammateSession(), localOwner: !isTeammateSession() && state.publicConfig.thisComputer, showJobForm: Boolean(state.boardJobFormOpen), selectedJobId: jobView?.id,
   });
   if (lastHtmlCache.get(board) === html) return;
   const template = document.createElement('template');
@@ -6813,7 +6883,22 @@ function renderBoard() {
   for (const n of template.content.querySelectorAll('details')) n.open = expanded.has(section(n));
   const form = board.querySelector('#boardJobForm'), active = document.activeElement, restoreFocus = form?.contains(active);
   if (form) template.content.querySelector('#boardJobForm')?.replaceWith(form);
+  const oldBox = board.querySelector('.job-logs-box');
+  const top = oldBox?.scrollTop;
+  const jobId = active?.dataset.jobLogs || active?.dataset.jobId;
+  const jobAction = active?.dataset.jobAction;
   board.replaceChildren(template.content);
+  if (jobView) {
+    paintJobLogs();
+    const box = board.querySelector('.job-logs-box');
+    if (box && top) box.scrollTop = top;
+    if (oldBox && oldBox === active) box?.focus({ preventScroll: true });
+  }
+  if (jobId) {
+    const row = board.querySelector(`article[data-job-id="${CSS.escape(jobId)}"]`);
+    const action = jobAction && row?.querySelector(`[data-job-action="${CSS.escape(jobAction)}"]`);
+    (action || row?.querySelector('[data-job-logs]'))?.focus({ preventScroll: true });
+  }
   lastHtmlCache.set(board, html);
   if (restoreFocus && active.isConnected) active.focus({ preventScroll: true });
 }
@@ -6837,7 +6922,10 @@ async function loadBoardData() {
     state.boardFindings = findingsRes.findings || [];
     if (usageRes) state.boardUsage = usageRes;
     if (sysRes) state.boardSystem = sysRes;
-    if (jobsRes) state.boardJobs = jobsRes.jobs || [];
+    if (jobsRes) {
+      state.boardJobs = jobsRes.jobs || [];
+      syncWatchedJob();
+    }
   } catch { /* keep snapshot */ }
   renderBoard();
 }
@@ -7219,6 +7307,7 @@ function flashRow(row) {
 
 function switchView(view) {
   if (view === 'automations' && isTeammateSession()) return;
+  if (view !== 'board' && jobView) { closeJobLogs(); renderBoard(); }
   if (state.view === 'findings' && view !== 'findings') clearRevealedSecrets();
   if (state.view === 'chat' && view !== 'chat') {
     if (state.voice.active) stopVoiceDictation();
@@ -11649,19 +11738,15 @@ function bindEvents() {
       await Promise.all([loadBoardData(), loadOverview()]);
     }),
     '[data-board-toggle-job-form]': (b) => { state.boardJobFormOpen = b.dataset.boardToggleJobForm === '1'; renderBoard(); },
-    '[data-job-logs]': async (b) => {
-      const jid = b.dataset.jobLogs;
-      if (state.boardJobLogsId === jid) { state.boardJobLogsId = state.boardJobLogs = null; return renderBoard(); }
-      await withToast(async () => {
-        const data = await api(`/api/runner/jobs/${encodeURIComponent(jid)}/logs`);
-        state.boardJobLogsId = jid; state.boardJobLogs = data.logs || []; renderBoard();
-      });
-    },
+    '[data-job-logs]': b => withToast(() => toggleJobLogs(b.dataset.jobLogs)),
     '[data-job-action]': (b) => withToast(async () => {
       const { jobAction: act, jobId: jid } = b.dataset;
-      if (act === 'delete') {
+      if (act === 'confirm-exit') {
+        if (!window.confirm(t('Have you checked on this computer that the job and all its child processes have exited? This only marks the job stopped. Automatic startup stays off.'))) return;
+        await postJson(`/api/runner/jobs/${encodeURIComponent(jid)}/confirm-exit`, { revision: b.dataset.revision, verified: true });
+      } else if (act === 'delete') {
         await delJson(`/api/runner/jobs/${encodeURIComponent(jid)}`);
-        if (state.boardJobLogsId === jid) state.boardJobLogsId = state.boardJobLogs = null;
+        if (jobView?.id === jid) closeJobLogs();
         showToast(t('Background job deleted'), 'info');
       } else {
         await postJson(`/api/runner/jobs/${encodeURIComponent(jid)}/${encodeURIComponent(act)}`, {});
@@ -11683,15 +11768,17 @@ function bindEvents() {
     const fd = new FormData(form);
     const argsRaw = String(fd.get('args') || '').trim();
     await withToast(async () => {
-      await postJson('/api/runner/jobs', {
+      const { job } = await postJson('/api/runner/jobs', {
         name: String(fd.get('name') || '').trim(), command: String(fd.get('command') || '').trim(),
         args: argsRaw ? argsRaw.split(/\s+/) : [], cwd: String(fd.get('cwd') || '').trim(),
         restart_policy: String(fd.get('restart_policy') || 'on-failure'), interval_sec: Number(fd.get('interval_sec') || 0),
+        ...(fd.has('heavy') ? { heavy: true } : {}),
         auto_start: form.querySelector('[name="auto_start"]')?.checked === true,
         start: form.querySelector('[name="start"]')?.checked === true,
       });
       state.boardJobFormOpen = false;
-      showToast(t('Background job created'), 'success');
+      if (job.status === 'blocked') showToast(t('Heavy job saved. Start it manually after the other job exits.'), 'info');
+      else showToast(t('Background job created'), 'success');
       await loadBoardData();
     });
   });

@@ -13,9 +13,9 @@ const STATUS_RANK = {
   awaiting_approval: 0, budget_paused: 1, auth_paused: 1, model_unavailable: 1,
   working: 2, running: 2, listening: 3, waiting: 3, online: 4, idle: 5, disabled: 6, offline: 7,
 };
-const JOB_STATUS_CLS = { running: 'st-active', scheduled: 'sev-info', failed: 'sev-high', crashed: 'sev-high', interrupted: 'sev-medium' };
+const JOB_STATUS_CLS = { blocked: 'sev-medium', unconfirmed: 'sev-high', running: 'st-active', scheduled: 'sev-info', failed: 'sev-high', crashed: 'sev-high', interrupted: 'sev-medium' };
 // Stored values, and the words for them. A value we do not know is shown as it is.
-const JOB_STATUS_WORDS = { running: t('running'), scheduled: t('scheduled'), stopped: t('stopped'), failed: t('failed'), crashed: t('crashed'), interrupted: t('interrupted') };
+const JOB_STATUS_WORDS = { blocked: t('start blocked'), unconfirmed: t('exit unconfirmed'), running: t('running'), scheduled: t('scheduled'), stopped: t('stopped'), failed: t('failed'), crashed: t('crashed'), interrupted: t('interrupted') };
 const SEVERITY_WORDS = { critical: t('critical'), high: t('high'), medium: t('medium'), low: t('low'), info: t('info') };
 const JOB_FORM_INPUTS = [
   ['name', t('Job name'), 'field-input compact', 'required maxlength="80"', t('Name, such as Test watcher')],
@@ -152,8 +152,21 @@ export function renderDiskAlert(system) {
   </section>`;
 }
 
+export function renderJobLogs(logs, currentChunks) {
+  // A retry keeps the bounded tail. Each append advances this attempt's version once.
+  if (currentChunks != null && currentChunks < logs?.length) {
+    const start = logs.length - currentChunks;
+    return `<p class="mono-meta">${t('Earlier attempts')}</p>${renderJobLogs(logs.slice(0, start))}
+      <p class="mono-meta">${t('Current attempt')}</p>${renderJobLogs(logs.slice(start))}`;
+  }
+  return logs?.length
+    ? `<pre class="job-logs-pre">${logs.map((l) =>
+        `<span class="job-log-line is-${escHtml(l.stream || 'stdout')}">${escHtml(`[${formatTime(l.at)}] ${l.text}`)}</span>`).join('\n')}</pre>`
+    : `<p class="mono-meta">${t('No output yet.')}</p>`;
+}
+
 /** Render the background jobs panel of the Board (strict CSP). */
-export function renderJobsPanel(jobs = [], { showForm = false, selectedJobId = null, selectedJobLogs = null } = {}) {
+export function renderJobsPanel(jobs = [], { localOwner = false, showForm = false, selectedJobId = null, selectedJobLogs = null } = {}) {
   const list = Array.isArray(jobs) ? jobs : [];
   if (!list.length && !showForm) {
     return `<section class="board-section board-jobs-compact" aria-label="${t('Background jobs')}">
@@ -174,6 +187,8 @@ export function renderJobsPanel(jobs = [], { showForm = false, selectedJobId = n
           <input name="interval_sec" aria-label="${t('Repeat every, in seconds')}" class="field-input compact mono-input"
             type="number" min="1" max="86400" placeholder="${t('Repeat every … seconds (optional)')}" />
         </div>
+        ${localOwner ? `<label class="check-row"><input name="heavy" type="checkbox" aria-describedby="heavyJobHelp" /><span>${t('Heavy job')}</span></label>
+          <span id="heavyJobHelp" class="mono-meta">${t('Run one heavy job at a time across all rooms. If another is running, you’ll need to start this one manually.')}</span>` : ''}
         <div class="board-job-form-foot">
           <label class="check-row"><input name="auto_start" type="checkbox" /><span>${t('Start with Utazora')}</span></label>
           <label class="check-row"><input name="start" type="checkbox" checked /><span>${t('Start now')}</span></label>
@@ -186,33 +201,34 @@ export function renderJobsPanel(jobs = [], { showForm = false, selectedJobId = n
 
   const rowsHtml = list.length
     ? list.map((j) => {
+        const uncertain = j.status === 'unconfirmed';
+        const blocked = j.status === 'blocked';
         const active = j.status === 'running' || j.status === 'scheduled';
         const id = escHtml(j.id);
         const meta = [
+          j.heavy ? t('Heavy job') : '',
           j.interval_sec > 0 ? everyText(j.interval_sec) : RESTART_WORDS[j.restart_policy] || j.restart_policy,
-          j.pid ? `pid ${j.pid}` : '', j.last_exit_code != null ? t('exit {code}', { code: j.last_exit_code }) : '',
+          j.pid ? `pid ${j.pid}` : '', !uncertain && !blocked && j.status !== 'running' && j.last_exit_code != null ? t('exit {code}', { code: j.last_exit_code }) : '',
           !(j.restart_count > 0) ? '' : j.interval_sec > 0 ? tn(j.restart_count, '{n} run', '{n} runs') : tn(j.restart_count, '{n} restart', '{n} restarts'),
-          j.auto_start ? t('starts with Utazora') : '',
+          j.auto_start && !uncertain ? t('starts with Utazora') : '',
         ].filter(Boolean).join(' · ');
         const logsOpen = selectedJobId === j.id;
         const logsBlock = logsOpen
-          ? `<div class="job-logs-box">${selectedJobLogs?.length
-              ? `<pre class="job-logs-pre">${selectedJobLogs.map((l) =>
-                  `<span class="job-log-line is-${escHtml(l.stream || 'stdout')}">${escHtml(`[${formatTime(l.at)}] ${l.text}`)}</span>`).join('\n')}</pre>`
-              : `<p class="mono-meta">${t('No output yet.')}</p>`}</div>`
+          ? `<p class="mono-meta job-log-status" role="status"></p><div class="job-logs-box" tabindex="0">${renderJobLogs(selectedJobLogs)}</div>`
           : '';
         return `<article class="board-job-row" data-job-id="${id}">
           <div class="board-job-main">
             <div class="board-job-head"><strong>${escHtml(j.name)}</strong><span class="tag-pill ${JOB_STATUS_CLS[j.status] || ''}">${escHtml(JOB_STATUS_WORDS[j.status] || j.status)}</span><span class="mono-meta">${escHtml(meta)}</span></div>
+            ${blocked ? `<p class="mono-meta">${t('Another heavy job held the slot. Auto-start is off. Start manually when the other job has exited.')}</p>` : ''}
             <code class="board-job-cmd">${escHtml([j.command, ...(j.args || [])].join(' ').slice(0, 180))}</code>${logsBlock}
           </div>
           <div class="board-job-actions" data-owner-only="1">
-            ${active
-              ? btn('btn-danger btn-xs', `data-job-action="stop" data-job-id="${id}"`, t('Stop')) +
-                btn('btn-secondary btn-xs', `data-job-action="restart" data-job-id="${id}"`, t('Restart'))
-              : btn('btn-primary btn-xs', `data-job-action="start" data-job-id="${id}"`, t('Start'))}
+            ${uncertain && j.exit_revision && localOwner ? btn('btn-secondary btn-xs', `data-job-action="confirm-exit" data-job-id="${id}" data-revision="${escHtml(j.exit_revision)}"`, t('Confirm exit')) : ''}
+            ${active || (uncertain && !j.exit_revision) ? btn('btn-danger btn-xs', `data-job-action="stop" data-job-id="${id}"`, t('Stop')) : ''}
+            ${active ? btn('btn-secondary btn-xs', `data-job-action="restart" data-job-id="${id}"`, t('Restart')) : ''}
+            ${!active && !uncertain ? btn('btn-primary btn-xs', `data-job-action="start" data-job-id="${id}"`, t('Start')) : ''}
             ${btn('btn-secondary btn-xs', `data-job-logs="${id}"`, logsOpen ? t('Hide logs') : t('Logs'))}
-            ${btn('btn-secondary btn-xs', `data-job-action="delete" data-job-id="${id}"`, t('Delete'))}
+            ${uncertain ? '' : btn('btn-secondary btn-xs', `data-job-action="delete" data-job-id="${id}"`, t('Delete'))}
           </div>
         </article>`;
       }).join('')
@@ -239,7 +255,7 @@ const capColumnItems = (items, emptyHtml, limit = 4) => {
 
 export function renderBoardView(model, {
   defaultHuman = 'human', channelLabel = (name) => name, runnersEnabled = false, paused = false,
-  usage = null, system = null, jobs = null, showJobForm = false, selectedJobId = null, selectedJobLogs = null, owner = true,
+  usage = null, system = null, jobs = null, localOwner = false, showJobForm = false, selectedJobId = null, selectedJobLogs = null, owner = true,
 } = {}) {
   const renderTile = ({ agent: a, managed: m, run, status, step, pendingApproval, claimCount, reach }) => {
     const c = m?.config;
@@ -394,5 +410,5 @@ export function renderBoardView(model, {
       ${teamTiles}
     </section>
     ${runnersEnabled && usage ? renderUsagePanel(usage, { paused }) : ''}
-    ${runnersEnabled && Array.isArray(jobs) ? renderJobsPanel(jobs, { showForm: showJobForm, selectedJobId, selectedJobLogs }) : ''}`;
+    ${runnersEnabled && Array.isArray(jobs) ? renderJobsPanel(jobs, { localOwner, showForm: showJobForm, selectedJobId, selectedJobLogs }) : ''}`;
 }

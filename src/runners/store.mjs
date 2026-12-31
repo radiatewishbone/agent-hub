@@ -14,7 +14,7 @@ const RUN_COLS = [
   "CASE WHEN timeline_json != '' THEN 1 ELSE 0 END AS has_timeline",
 ].join('');
 const JOB_COLS =
-  'id, name, command, args_json, cwd, restart_policy, interval_sec, auto_start, status, pid, last_exit_code, restart_count, last_started_at, last_stopped_at, created_by, created_at, updated_at';
+  'id, name, command, args_json, cwd, restart_policy, interval_sec, auto_start, heavy, status, pid, last_exit_code, exit_revision, restart_count, last_started_at, last_stopped_at, created_by, created_at, updated_at';
 const RUN_PATCH_COLS = [
   'reply_seq', 'status', 'session_id', 'cost_usd', 'error', 'ended_at', 'diff_json', 'output_json',
   'input_tokens', 'output_tokens', 'cached_tokens', 'context_used', 'context_window', 'timeline_json',
@@ -40,6 +40,8 @@ const EXTRA_COLUMNS = [
   ['runner_runs', ['outside'], 'INTEGER NOT NULL DEFAULT 0'],
   ['agent_memory', ['owner_uid'], "TEXT NOT NULL DEFAULT ''"],
   ['agent_memory', ['scope'], "TEXT NOT NULL DEFAULT 'private'"],
+  ['runner_jobs', ['heavy'], 'INTEGER NOT NULL DEFAULT 0'],
+  ['runner_jobs', ['exit_revision'], 'TEXT'],
 ];
 
 const SESSIONS_TABLE_DDL = `CREATE TABLE IF NOT EXISTS runner_sessions (
@@ -190,7 +192,11 @@ export class RunnerStore {
     this.#run("UPDATE runner_approvals SET status = 'expired', decided_at = ? WHERE status = 'pending' AND NOT (tool_name = 'AskUserQuestion' AND expires_at = '' AND run_id IN (SELECT id FROM runner_runs WHERE status = 'done'))", ts);
     this.#run("UPDATE runner_runs SET status = 'not_started', ended_at = ?, error = 'hub restarted before it started' WHERE status = 'queued'", ts);
     this.#run("UPDATE runner_runs SET status = 'interrupted', ended_at = ?, error = 'hub restarted mid-run; check its work before retrying' WHERE status IN ('running','awaiting_approval')", ts);
-    this.#run("UPDATE runner_jobs SET status = 'interrupted', pid = NULL, last_stopped_at = ? WHERE status IN ('running','scheduled')", ts);
+    // Scheduled jobs had no child. Older interrupted rows did not distinguish the two cases.
+    this.#run("UPDATE runner_jobs SET status = 'stopped', pid = NULL WHERE status = 'scheduled'");
+    this.#run(`UPDATE runner_jobs SET status = 'unconfirmed', pid = NULL, last_exit_code = NULL,
+      auto_start = 0, last_stopped_at = NULL, exit_revision = lower(hex(randomblob(16)))
+      WHERE status IN ('running','interrupted','unconfirmed')`);
   }
 
   // ---------------- Agent configs & API keys ----------------
@@ -501,12 +507,12 @@ export class RunnerStore {
 
   // ---------------- Supervised background jobs ----------------
 
-  createJob({ name, command, args = [], cwd = '', restart_policy = 'on-failure', interval_sec = 0, auto_start = false, created_by = '' }) {
+  createJob({ name, command, args = [], cwd = '', restart_policy = 'on-failure', interval_sec = 0, auto_start = false, heavy = false, created_by = '' }) {
     const id = `job_${crypto.randomUUID().slice(0, 10)}`;
     const ts = nowIso();
     this.#insert('runner_jobs', {
       id, name, command, args_json: JSON.stringify(args || []), cwd, restart_policy,
-      interval_sec: Number(interval_sec || 0), auto_start: auto_start ? 1 : 0, status: 'stopped',
+      interval_sec: Number(interval_sec || 0), auto_start: auto_start ? 1 : 0, heavy: heavy ? 1 : 0, status: 'stopped',
       created_by: String(created_by || '').slice(0, 80), created_at: ts, updated_at: ts,
     });
     return this.getJob(id);
@@ -527,6 +533,30 @@ export class RunnerStore {
   updateJob(id, patch = {}) {
     this.#patchRow('runner_jobs', String(id), JOB_PATCH_COLS, patch, { touchUpdatedAt: true, mapVal: (k, v) => (k === 'auto_start' ? (v ? 1 : 0) : v) });
     return this.getJob(id);
+  }
+
+  beginJob(id) {
+    const ts = nowIso();
+    // Reserve before spawn, including the window before we know the PID.
+    const started = this.#run(`UPDATE runner_jobs SET status = 'running', pid = NULL, last_exit_code = NULL,
+      last_stopped_at = NULL, last_started_at = ?, updated_at = ?
+      WHERE id = ? AND status NOT IN ('running','unconfirmed','interrupted')
+      AND (heavy = 0 OR NOT EXISTS (
+        SELECT 1 FROM runner_jobs WHERE heavy != 0 AND status IN ('running','unconfirmed','interrupted')
+      ))`, ts, ts, id).changes > 0;
+    if (!started) {
+      // Never overwrite an outstanding reservation, even for the same job.
+      this.#run(`UPDATE runner_jobs SET status = 'blocked', auto_start = 0, updated_at = ?
+        WHERE id = ? AND heavy != 0 AND status NOT IN ('running','unconfirmed','interrupted')`, ts, id);
+    }
+    return started;
+  }
+
+  confirmJobExit(id, revision) {
+    const ts = nowIso();
+    return this.#run(`UPDATE runner_jobs SET status = 'stopped', exit_revision = NULL,
+      last_stopped_at = ?, updated_at = ? WHERE id = ? AND status = 'unconfirmed' AND exit_revision = ?`,
+      ts, ts, id, revision).changes > 0;
   }
 
   deleteJob(id) { return this.#deleteBy('runner_jobs', 'id', String(id)); }
@@ -607,7 +637,7 @@ function hydrateJob(r) {
   const { args_json, ...rest } = r;
   return {
     ...rest, args: parse(args_json, []), cwd: r.cwd || '', restart_policy: r.restart_policy || 'on-failure',
-    interval_sec: Number(r.interval_sec || 0), auto_start: Boolean(r.auto_start), status: r.status || 'stopped',
+    interval_sec: Number(r.interval_sec || 0), auto_start: Boolean(r.auto_start), heavy: Boolean(r.heavy), status: r.status || 'stopped',
     pid: r.pid == null ? null : Number(r.pid), last_exit_code: r.last_exit_code == null ? null : Number(r.last_exit_code),
     restart_count: Number(r.restart_count || 0), last_started_at: r.last_started_at || null,
     last_stopped_at: r.last_stopped_at || null, created_by: r.created_by || '',
