@@ -6,6 +6,7 @@ Room owners can open **Performance** from the command palette or the usage panel
 
 - **Waiting** lists accepted assignments by admission time within a provider. A position can change as accounts, rooms, budgets or memory limits change. Admission confirms receipt. The agent may still be waiting for a turn.
 - **Input** and **output** sum observed model responses. The context meter uses the current input and the window reported or configured for that model. Repeated calls on the same history can consume much more input than fits in the window. Compaction clears the current reading and preserves the peak.
+- **Compactions** count provider boundaries and fresh continuation dispatches. The per-run `restarts` field counts the latter within that total. A stopped preparation adds nothing. A dispatched restart still counts if the provider later fails. Older records may lack the breakdown.
 - **Calls** count distinct response observations. The ledger merges repeated Claude stream events and recognises Codex thread watermarks. A helper can contribute usage only through a matching parent run. Missing helper data, compaction and ambiguous response identities reduce coverage. A transport retry without a response can be invisible.
 - A conflicting breakdown on a repeated response leaves that component unknown. A difference in reasoning tokens does not erase the reported output total. A dispute over cache counts also removes the uncached figure and price estimate. A separate provider charge still stands.
 - **Claude client counters** in the owner’s run detail list up to 32 recognized models. The client reports input, output, cache reads and cache writes separately. These figures can cover more than one turn. They do not fill gaps after compaction or helper calls and do not change pricing or response totals.
@@ -35,3 +36,5 @@ Claude can send multiple blocks for one message. A stable message or result ID a
 Before changing a deployed version, stop the room and save its complete data directory. Restore a matching stopped copy to roll back without mixing writers. A restore omits activity after the snapshot.
 
 For interrupted work, see [Recovering an interrupted dispatch](DISPATCH-HOLDS.md).
+
+See [Continuing a room conversation](CONTEXT-CONTINUATION.md) for capacity checks and owner review.

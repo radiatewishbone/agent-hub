@@ -64,13 +64,14 @@ export function emitUsageEvent(
   { model, usage, pricingOpts = {}, costUsd = estimateTurnCost(model, usage, pricingOpts), contextWindow = 0, contextUsed, contextKind = 'input', additiveCache = false, includeReasoning = false },
 ) {
   if (!usage || typeof usage !== 'object') return;
-  const inputTokens = Number(usage.inputTokens ?? usage.input_tokens ?? usage.prompt_tokens ?? 0);
+  const inputTokens = usage.inputTokens ?? usage.input_tokens ?? usage.prompt_tokens ?? usage.promptTokens;
+  if (contextUsed == null && (!Number.isSafeInteger(inputTokens) || inputTokens < 0)) return;
   const cachedTokens = additiveCache
     ? Number(usage.cache_read_input_tokens || 0) + Number(usage.cache_creation_input_tokens || 0)
     : Number(usage.prompt_tokens_details?.cached_tokens ?? usage.cachedTokens ?? usage.cached_tokens ?? usage.cachedInputTokens ?? 0);
   const outputTokens = Number(usage.outputTokens ?? usage.output_tokens ?? usage.completion_tokens ?? 0) + (includeReasoning ? Number(usage.reasoningOutputTokens ?? 0) : 0);
   emitter.emit('usage', {
-    inputTokens, cachedTokens, outputTokens,
+    inputTokens: inputTokens ?? 0, cachedTokens, outputTokens,
     contextKind, contextUsed: contextUsed ?? (additiveCache ? inputTokens + cachedTokens : inputTokens),
     ...resolveContextWindow(model, pricingOpts, contextWindow),
     costUsd,

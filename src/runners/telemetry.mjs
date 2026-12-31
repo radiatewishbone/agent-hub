@@ -245,7 +245,7 @@ export class Telemetry {
   }
 
   context(run, live) {
-    if (!live.contextUsed) return;
+    if (live.contextUsed == null) return;
     this.add(run, 'context', {
       used: live.contextUsed,
       window: live.contextWindow,
@@ -268,6 +268,7 @@ export class Telemetry {
       families = Object.create(null);
     let tools = 0,
       compactions = 0,
+      restarts = 0,
       current = null,
       peak = null,
       cost = null;
@@ -289,6 +290,7 @@ export class Telemetry {
           break;
         case 'compaction':
           compactions++;
+          if (d.restart) restarts++;
           current = null;
           break;
         case 'context':
@@ -364,6 +366,7 @@ export class Telemetry {
       current,
       peak,
       compactions,
+      restarts,
       source,
       gaps: [...gaps],
       coverage: t.input == null && t.output == null ? 'unknown' : gaps.size ? 'partial' : 'observed',

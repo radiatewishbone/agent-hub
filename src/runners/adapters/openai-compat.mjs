@@ -348,8 +348,8 @@ export class OpenAICompatSession extends EventEmitter {
       return this.emit('turn_end', { ok: false, resultText: '', costUsd: 0, usage: null, sessionId: null, error: `environment variable ${this.config.apiKeyEnv} is not set`, denials: [] });
     }
 
-    const chain = [primaryModel, ...(Array.isArray(this.config.fallbackModels) ? this.config.fallbackModels : [])].filter((m, idx, arr) => Boolean(m) && arr.indexOf(m) === idx);
-    let activeTools = !this.toolsUnsupported && this.toolExecutor && this.tools.length > 0 ? this.tools : [];
+    const chain = [primaryModel, ...(!turnOpts.singleRequest && Array.isArray(this.config.fallbackModels) ? this.config.fallbackModels : [])].filter((m, idx, arr) => Boolean(m) && arr.indexOf(m) === idx);
+    let activeTools = !turnOpts.singleRequest && !this.toolsUnsupported && this.toolExecutor && this.tools.length > 0 ? this.tools : [];
     let full = '';
     let turnThinking = '';
     let lastReason = '';

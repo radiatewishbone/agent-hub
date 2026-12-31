@@ -4458,6 +4458,14 @@ body.is-resizing-panel { user-select: none; cursor: col-resize; }
   transition: background 120ms var(--ease), border-color 120ms var(--ease), color 120ms var(--ease);
 }
 .context-review .form-actions { flex-wrap: wrap; }
+.context-review [data-continuation] { display: grid; gap: 8px; min-width: 0; overflow-wrap: anywhere; font-size: 13px; }
+.recovery-review { display: grid; gap: 8px; min-width: 0; }
+.recovery-review details > div { display: flex; flex-wrap: wrap; gap: 4px; align-items: center; }
+.recovery-review input[hidden] { display: none; }
+.recovery-review input[inputmode] { max-width: 11rem; }
+.context-review [data-continuation] details { max-height: 12rem; overflow: auto; }
+.context-review [data-continuation] summary { cursor: pointer; }
+.context-review [data-source] { max-width: 100%; white-space: normal; margin-block: 2px; }
 .context-details { display: grid; gap: 8px; }
 .context-details progress { margin-bottom: 4px; }
 .context-review [role="status"]:empty { display: none; }

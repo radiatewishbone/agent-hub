@@ -288,7 +288,7 @@ test('Gap 2: RunnerManager prepares background brief at >=78% and auto-rotates c
     kind: 'Last input', label: '82%', pct: 82, tone: 'is-warn',
     detail: 'Last input · 82,000 of 100,000 tokens', previous: true, precompactedReady: true,
   });
-  assert.ok(meterHtml.includes('background summary ready'));
+  assert.ok(meterHtml.includes('source index ready'));
 });
 
 // ---------------- Gap 3: Zero-Setup Web Push (RFC 8291/8292) + Tunnel + QR Pairing ----------------

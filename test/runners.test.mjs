@@ -1217,7 +1217,7 @@ test('isHubEntry spots Utazora entries by name, mcp-stdio.mjs or hub port, not b
 // ---------------- Channel lifecycle: archive (read-only), rename, delete (export, then everything goes) ----------------
 
 test('Channels: archive is read-only and only Unarchive reverses it; a running reply still lands, but starts nothing', async () => {
-  const { call, owner, cleanup } = await startHub({ runnerApiAdmin: false });
+  const { hub, call, owner, cleanup } = await startHub({ runnerApiAdmin: false });
   try {
     await owner('POST', '/api/runner/agents', { id: 'slowpoke', provider: 'claude', command: [process.execPath, FAKE_CLAUDE], hubTools: false, contextMessages: 0 });
     await owner('POST', '/api/runner/agents', { id: 'helper', provider: 'claude', command: [process.execPath, FAKE_CLAUDE], hubTools: false, contextMessages: 0 });
@@ -1230,9 +1230,10 @@ test('Channels: archive is read-only and only Unarchive reverses it; a running r
     await owner('POST', '/api/messages', { channel: 'scratch', sender: 'human', body: '@slowpoke SLOW MENTION: helper' });
     for (let i = 0; i < 40; i++) {
       const r = (await call('GET', '/api/runner/runs?agent=slowpoke')).json.runs[0];
-      if (r?.status === 'running') break;
+      if (r?.status === 'running' && hub.runtime.runner.agents.get('slowpoke').current?.turnSent) break;
       await new Promise((res) => setTimeout(res, 50));
     }
+    assert.ok(hub.runtime.runner.agents.get('slowpoke').current?.turnSent, 'archive after dispatch, not during preparation');
     assert.equal((await owner('PATCH', '/api/channels/scratch', { archived: true })).status, 200);
 
     // Posting there is refused (REST and MCP alike), and "creating" it again does not un-archive it.

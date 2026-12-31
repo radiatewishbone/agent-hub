@@ -994,7 +994,7 @@ test('v3.0 Engine: structured timeline + run_events, live overrides without resp
         s.emit('turn_end', {
           ok: true,
           resultText: '',
-          costUsd: 0.002,
+          costUsd: 0.002, contextUsed:100, contextWindow:200000, contextWindowSource:'provider',
           usage: { input_tokens: 100, output_tokens: 20 },
           model: turnOpts.overrides?.model || 'sonnet',
           sessionId: sessId,
@@ -1156,13 +1156,17 @@ test('v3.0 Engine: structured timeline + run_events, live overrides without resp
     assert.match(afterHoldMsgs[0], /queued_gamma/);
     assert.match(afterHoldMsgs[1], /queued_beta_EDITED/);
 
-    // 5. Session Compaction saves summary memory and clears channel session cleanly
-    const compacted = await owner('POST', '/api/runner/agents/v3bot/compact', { channel: 'general' });
+    // 5. Only a reconstructable session can be replaced with a restart marker.
+    const blocked = await owner('POST', '/api/runner/agents/v3bot/compact', { channel: 'general' });
+    assert.equal(blocked.status, 409);
+    assert.match(blocked.json.error, /historical file/);
+    assert.match(blocked.json.error, /queue edit unavailable/);
+    const compacted = await owner('POST', '/api/runner/agents/v3bot/compact', { channel: 'feature-x' });
     assert.equal(compacted.status, 200, JSON.stringify(compacted.json));
     assert.equal(compacted.json.ok, true);
     assert.ok(compacted.json.memory_id);
-    assert.equal(runner.store.getSession(uid, 'general'), null, '#general session cleared');
-    assert.ok(runner.store.getSession(uid, 'feature-x'), '#feature-x session untouched');
+    assert.equal(runner.store.getSession(uid, 'feature-x'), null, '#feature-x session cleared');
+    assert.equal(runner.store.getSession(uid, 'general').session_id, sessGeneral.session_id, '#general session untouched');
   } finally {
     sse.close();
     await cleanup();
@@ -1564,7 +1568,7 @@ test('Claude context reports follow the active model across live turns and resum
       session.feed({ type: 'system', subtype: 'compact_boundary', compact_metadata: { trigger: 'auto' } });
       assert.ok((await current()).usage_live.autoCompactedAt);
     });
-    assert.equal(compacted.contextUsed, 0, 'turn totals cannot refill a compacted window');
+    assert.equal(compacted.contextUsed, null, 'turn totals cannot refill a compacted window');
     assert.equal(compacted.inputTokens, 223458, 'billing remains intact');
     assert.ok(compacted.autoCompactedAt);
     assert.deepEqual((await current()).usage_live, compacted);
@@ -1583,13 +1587,15 @@ test('A channel restart keeps every session and process if saving a later note f
   const addMemory = store.addMemory;
   const stopped = [];
   const ids = ['writer', 'editor'];
-  const revisions = () => runner.channelContext('general').contexts.map((c) => c.revision);
+  const revisions = () => runner.channelContext('general').contexts.filter(c=>c.has_session).map((c) => c.revision);
   const countNotes = () => hub.db.db.prepare("SELECT count(*) n FROM agent_memory WHERE source = 'compaction'").get().n;
   const restart = () => owner('POST', '/api/channels/general/compact', { summary: 'Keep this decision' });
   try {
     for (const id of ids) {
       const { uid } = runner.createAgent({ id, provider: 'claude', model: 'sonnet', hubTools: false }).config;
       store.setSession(uid, id, 'claude', 'session-' + id, '', 'general');
+      store.finishSessionTurn(uid,'general','session-'+id,store.getSession(uid,'general').context_revision,
+        {usage_live:{model:'sonnet',contextWindow:100000,contextWindowSource:'provider'}});
       runner.agents.get(id).sessionsByChannel.set('general', { session: { stop: () => stopped.push(id) } });
     }
     const before = revisions();
@@ -1631,7 +1637,11 @@ test('Session actions reject stale or missing targets, roll back note failures a
   const countNotes = () => hub.db.db.prepare("SELECT count(*) n FROM agent_memory WHERE source = 'compaction'").get().n;
   try {
     const { uid } = runner.createAgent(config).config;
-    const save = (ownerUid, channel = 'general') => store.setSession(ownerUid, 'writer', 'claude', 'same-id', '', channel);
+    const save = (ownerUid, channel = 'general') => {
+      store.setSession(ownerUid, 'writer', 'claude', 'same-id', '', channel);
+      store.finishSessionTurn(ownerUid,channel,'same-id',store.getSession(ownerUid,channel).context_revision,
+        {usage_live:{model:'sonnet',contextWindow:100000,contextWindowSource:'provider'}});
+    };
     save(uid);
     const stale = { channel: 'general', expected_revision: (await current()).revision };
     runner.deleteAgent('writer');

@@ -151,6 +151,10 @@ function threadIndexRebuildTriggerBody(ref) {
 const BLIND_ROUND_PRED = `deleted_at IS NULL AND instr(meta_json, '"blind_round"') > 0 AND json_valid(meta_json)`;
 const BLIND_REPLY_PRED = `deleted_at IS NULL AND instr(meta_json, '"blind_round_id"') > 0 AND json_valid(meta_json)`;
 const T_STR = "TEXT NOT NULL DEFAULT ''";
+// A partial index keeps old decisions reachable without reading a whole chat.
+export const CONTINUATION_SOURCE = `(pinned OR sender IN ('human','owner','user') OR proposal_status IS NOT NULL
+  OR kind IN ('decision','correction','finding','question','receipt','failure','constraint')
+  OR CASE WHEN json_valid(meta_json) THEN json_extract(meta_json,'$.human') OR json_extract(meta_json,'$.human_teammate') END)`;
 const T_INT0 = 'INTEGER NOT NULL DEFAULT 0';
 const T_ARR = "TEXT NOT NULL DEFAULT '[]'";
 const T_WS = "TEXT NOT NULL DEFAULT 'default'";
@@ -200,7 +204,7 @@ const HUB_SETTINGS_DEFAULTS = {
 const MIGRATION_COLUMNS = [
   ['agents', [['color', T_STR], ['client', T_STR]]],
   ['channels', [
-    ['archived', T_INT0], ['workspace_id', T_WS], ['display_name', T_STR],
+    ['changes_epoch', T_INT0], ['archived', T_INT0], ['workspace_id', T_WS], ['display_name', T_STR],
     ['members_restricted', T_INT0], ['auto_notify', T_INT0], ['relay_mode', "TEXT NOT NULL DEFAULT 'auto'"], ['checker', T_STR],
     ['kind', "TEXT NOT NULL DEFAULT 'main'"], ['parent_channel', T_STR],
     ['merged_into', T_STR], ['merged_seq', 'INTEGER'], ['merged_at', 'TEXT'],
@@ -896,6 +900,19 @@ export class HubDB {
         ['idx_message_deliveries_agent_seq', 'message_deliveries(agent_id, seq)'],
         ['idx_message_deliveries_agent_uid_seq', 'message_deliveries(agent_id, instance_uid, seq)'],
       ])}
+      CREATE TRIGGER IF NOT EXISTS compact_invalidate AFTER UPDATE OF body,subject,deleted_at,meta_json ON messages
+        WHEN OLD.body IS NOT NEW.body OR OLD.subject IS NOT NEW.subject OR OLD.deleted_at IS NOT NEW.deleted_at
+          OR CASE WHEN json_valid(OLD.meta_json) AND json_valid(NEW.meta_json) THEN
+            json_extract(OLD.meta_json,'$.private', '$.managed_notice', '$.blind_sealed', '$.human', '$.human_teammate', '$.intent', '$.revision', '$.attachments', '$.screenshot_count', '$.outside', '$.actor', '$.automation_id', '$.scoped_token', '$.source', '$.managed', '$.overrides', '$.turn_overrides') IS NOT
+            json_extract(NEW.meta_json,'$.private', '$.managed_notice', '$.blind_sealed', '$.human', '$.human_teammate', '$.intent', '$.revision', '$.attachments', '$.screenshot_count', '$.outside', '$.actor', '$.automation_id', '$.scoped_token', '$.source', '$.managed', '$.overrides', '$.turn_overrides') ELSE 1 END
+        BEGIN UPDATE channels SET changes_epoch=changes_epoch+1 WHERE name=NEW.channel; END;
+      CREATE INDEX IF NOT EXISTS continuation_source_v1 ON messages(channel,seq)
+        WHERE deleted_at IS NULL AND ${CONTINUATION_SOURCE};
+      CREATE INDEX IF NOT EXISTS continuation_human ON messages(channel,sender,seq) WHERE deleted_at IS NULL;
+      CREATE TRIGGER IF NOT EXISTS continuation_decision AFTER UPDATE OF pinned, proposal_status, proposal_decision_note ON messages
+        BEGIN UPDATE channels SET changes_epoch=changes_epoch+1 WHERE name=NEW.channel; END;
+      CREATE TRIGGER IF NOT EXISTS compact_delete AFTER DELETE ON messages
+        BEGIN UPDATE channels SET changes_epoch=changes_epoch+1 WHERE name=OLD.channel; END;
       CREATE TABLE IF NOT EXISTS hub_meta (key TEXT PRIMARY KEY, value TEXT NOT NULL);
     `);
     this.ensureMemory();
@@ -1678,7 +1695,7 @@ export class HubDB {
       ['idx_agent_memory_room', 'agent_memory(scope, channel, id)'],
       ['idx_agent_memory_project', 'agent_memory(scope, project_dir, id)'],
     ]));
-    this.memoryFts = this.#ensureFts('agent_memory', 'agent_memory_fts', 'id', ['content', 'tags_json'], { prefix: 'agent_memory', includeUpdate: false });
+    this.memoryFts = this.#ensureFts('agent_memory', 'agent_memory_fts', 'id', ['content', 'tags_json'], { prefix: 'agent_memory', updateCols: 'tags_json' });
   }
 
   #hydrateMemory(r) {
@@ -1710,6 +1727,9 @@ export class HubDB {
       if (!Number.isInteger(supId) || supId <= 0) throw statusError(400, 'supersedes_id must be a positive note id');
       const prevNote = this.getMemoryNote(supId);
       if (!prevNote) throw statusError(404, `superseded memory note #${supId} not found`);
+      if (prevNote.source === 'compaction' && prevNote.tags[0] === 'continuation-v1' && !prevNote.archived) {
+        throw statusError(409, 'Pending restart. Inspect the owner context meter.');
+      }
       if (enforceSupersedeOwner) {
         if (prevNote.scope === 'private' && prevNote.owner_uid !== owner_uid) {
           throw statusError(403, `Cannot supersede private memory note #${supId} owned by another participant`);
@@ -1744,8 +1764,12 @@ export class HubDB {
     return this.#hydrateMemory(this._stmt('SELECT * FROM agent_memory WHERE id = ?').get(Number(id)));
   }
 
-  archiveMemoryNote(id, archived = true) {
-    if (!this.getMemoryNote(id)) return null;
+  archiveMemoryNote(id, archived = true, { consumeRestart = false } = {}) {
+    const note = this.getMemoryNote(id);
+    if (!note) return null;
+    if (!consumeRestart && note.source === 'compaction' && note.tags[0] === 'continuation-v1') {
+      throw statusError(409, 'Restart markers are managed in the owner context meter.');
+    }
     this._stmt('UPDATE agent_memory SET archived_at = ? WHERE id = ?').run(archived ? nowIso() : '', Number(id));
     return this.getMemoryNote(id);
   }
@@ -1776,6 +1800,9 @@ export class HubDB {
         owner_uid, ch, normProject,
       );
     }
+    // Legacy compaction prose has neither source freshness nor a room binding.
+    // Never recover it through the general memory search (including FTS).
+    w.conds.push("m.source != 'compaction' AND m.source NOT LIKE 'compact:%'");
     if (!include_archived) w.conds.push("(m.archived_at IS NULL OR m.archived_at = '')");
     // Questions the owner answered. Only the owner's own count, whatever tags an AI puts on a note.
     if (answers !== null) w.conds.push(`${answers ? '' : 'NOT '}(m.source LIKE 'owner:%' AND m.tags_json LIKE '%"answer"%')`);
@@ -1998,6 +2025,9 @@ export class HubDB {
         if (this.hasTable(t)) this._stmt(`UPDATE ${t} SET channel = ? WHERE channel = ?`).run(b, a);
       }
       if (this.hasTable('agent_memory')) this._stmt("UPDATE agent_memory SET channel = ? WHERE scope = 'room' AND channel = ?").run(b, a);
+      if (this.hasTable('agent_memory')) this._stmt(`UPDATE agent_memory SET tags_json=?
+        WHERE scope='private' AND source='compaction' AND archived_at='' AND tags_json=?`)
+        .run(JSON.stringify(['continuation-v1', b, wsId]), JSON.stringify(['continuation-v1', a, wsId]));
       // Agents removed from the room are listed by its name, and stay out under the new one.
       for (const { id, metadata_json } of this._stmt("SELECT id, metadata_json FROM agents WHERE instr(metadata_json, '\"excluded_channels\"') > 0").all()) {
         const meta = safeJsonParse(metadata_json, {});
@@ -2360,6 +2390,9 @@ export class HubDB {
       for (const t of ['message_reactions', 'message_mentions', 'message_deliveries', 'message_acks']) {
         this._stmt(`DELETE FROM ${t} WHERE seq IN (${seqs})`).run(ch);
       }
+      if (this.hasTable('agent_memory')) this._stmt(`UPDATE agent_memory SET archived_at=?
+        WHERE scope='private' AND source='compaction' AND archived_at='' AND tags_json=?`)
+        .run(nowIso(), JSON.stringify(['continuation-v1', ch, cur.workspace_id || 'default']));
       this._stmt(`DELETE FROM bridge_files WHERE hub_seq IN (${seqs})`).run(ch);
       if (this.hasTable('runner_runs')) {
         if (this.hasTable('runner_approvals')) {

@@ -198,7 +198,7 @@ export const setChannelOverrides = (agentId, channel, overrides) =>
 let contextCache = null;
 
 async function fetchContexts(channel, workspace) {
-  const query = new URLSearchParams({ channel, workspace_id: workspace });
+  const query = new URLSearchParams({ channel, workspace_id: workspace, pending:'1' });
   const data = await api(`/api/runner/context?${query}`, { cache: 'no-store' });
   if (data.channel !== channel || data.workspace_id !== workspace) return new Map();
   return new Map((data.contexts || []).map(row => [row.agent_id, row]));

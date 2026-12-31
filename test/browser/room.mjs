@@ -13,6 +13,7 @@ import { createCheckpoint } from '../../src/git.mjs';
 import { createHubServer } from '../../src/server.mjs';
 import { Keychain, memoryBackend } from '../../src/runners/keychain.mjs';
 import { putCli } from '../fixtures/fake-ai-setup.mjs';
+import './context.mjs';
 import './performance.mjs';
 
 async function withRoom(t, engine, check, mode = 'simple', opts = {}) {
@@ -502,7 +503,7 @@ async function contextMeter({ page, url, db, broadcast }) {
     if (path === '/api/runner/agents/writer/compact') {
       compactions.push(route.request().postDataJSON());
       if (compactions.length === 1) {
-        return route.fulfill({ status: 500, json: { error: 'Could not save the excerpts. The session has been kept.' } });
+        return route.fulfill({ status: 500, json: { error: 'Could not save the restart marker. All sessions have been kept.' } });
       }
       revision = null;
       return route.fulfill({ json: { ok: true, memory_id: 1 } });
@@ -555,7 +556,7 @@ async function contextMeter({ page, url, db, broadcast }) {
   await page.locator('.kitchen-new-session').waitFor();
   await meter.click();
   assert.match(await dialog.innerText(), /Last turn/);
-  const submit = dialog.getByRole('button', { name: 'Save excerpts and restart' });
+  const submit = dialog.getByRole('button', { name: 'Restart session', exact: true });
   await submit.waitFor();
   revision = 'turn-2';
   broadcast('runners_updated', { agents: [{ config, state: { status: 'idle' } }, { config: { ...config, id: 'editor', uid: 'editor-1' }, state: {} }] });
@@ -573,11 +574,15 @@ async function contextMeter({ page, url, db, broadcast }) {
   // Two submits while saving must send a single request. A failed save must
   // leave the session available for a deliberate second attempt.
   await dialog.locator('form').evaluate(form => { form.requestSubmit(); form.requestSubmit(); });
-  await dialog.getByText(/session has been kept/).waitFor();
+  await dialog.getByText(/All sessions have been kept/).waitFor();
+  assert.equal(await submit.count(), 0);
+  assert.equal(revision, 'turn-2');
   const expected = { channel: 'general', expected_revision: 'turn-2' };
   assert.deepEqual(compactions, [expected]);
   await dialog.getByText('Close', { exact: true }).click();
   await meter.click();
+  await submit.waitFor();
+  assert.deepEqual(compactions, [expected]);
   await submit.click();
   await dialog.waitFor({ state: 'hidden' });
   assert.deepEqual(compactions, [expected, expected]);
@@ -1178,7 +1183,10 @@ async function redraws({ page, post, db, url, broadcast }) {
   db.ensureChannel('general');
   db.ensureChannel('design');
   await page.setViewportSize({ width: 1280, height: 850 });
+  // Recovery starts after the initial snapshot is applied. A later snapshot would clear these event-only runs.
+  const recovery = page.waitForRequest('**/api/runner/runs?limit=100');
   await page.goto(url);
+  await recovery;
   await page.locator('#connIndicator.conn-live').waitFor();
   // In one step: a locator finds the field first and uses it later, and it can be drawn again in between.
   const select = (field, from, to) => page.evaluate(([css, a, b]) => document.querySelector(css).setSelectionRange(a, b), [field, from, to]);

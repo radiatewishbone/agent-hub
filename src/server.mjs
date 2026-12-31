@@ -6043,18 +6043,11 @@ function createOwnedHubServer(options, config, roomLock) {
       let note = null;
       if (!compacted.length) {
         if (!summaryText) {
-          const lines = db
-            .readMessages({ channel: ch.name, limit: 16 })
-            .filter((msg) => !msg.meta?.managed_notice && msg.meta?.blind_sealed !== true)
-            .slice(-12)
-            .map((msg) => `@${msg.sender}: ${String(msg.body || '').replace(/\s+/g, ' ').slice(0, 180)}`);
-          summaryText = lines.length
-            ? `Compacted #${ch.name} (${lines.length} recent messages):\n${lines.join('\n')}`
-            : `Compacted #${ch.name} (empty conversation).`;
+          summaryText = `Room history remains in #${ch.name}. Inspect current messages before continuing.`;
         }
         note = db.saveMemory({
           agent_id: config.defaultHuman, owner_uid: '', scope: 'room', channel: ch.name,
-          content: redactSecrets(summaryText).slice(0, 2000), tags: ['compaction'], source: `compact:${ch.name}`,
+          content: redactSecrets(summaryText).slice(0, 2000), tags: ['compaction'], source: requestedSummary ? 'operator-summary' : `compact:${ch.name}`,
         });
       }
       return { ok: true, channel: ch.name, summary: summaryText, compacted, note };

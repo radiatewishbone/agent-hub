@@ -62,10 +62,20 @@ export function channelContext(agent, channel, liveRun, saved) {
   if (!live && (!saved || saved.channel !== channel || saved.agent_id !== agent.id ||
       !agent.uid || saved.instance_uid !== agent.uid || saved.running)) return null;
   const row = live ? liveRun : saved;
+  if (!live && saved.pending_restart && saved.continuation) return {
+    kind:'Restart', label:'Review', detail:'Pending restart · inspect stopped requests', pct:null, tone:'is-warn',
+    previous:true, continuation:true, pending:true, model:saved.model, revision:saved.revision,
+  };
   const usage = row.usage_live;
   const reading = contextReading(usage);
+  if (!reading && !live && saved.continuation && saved.revision) return {
+    kind: t('Context'), label: t('Review'), detail: t('No current input reading. Check capacity before restarting.'),
+    pct: null, tone: 'is-warn', previous: true, continuation: true, model: saved.model, revision: saved.revision,
+    runId: saved.run_id,
+  };
   if (!reading) return null;
   return {
+    pressure: usage.pressure, rotationReason: usage.rotationReason, continuation: saved?.continuation,
     ...reading, previous: !live, model: usage.model || row.model, runId: row.run_id,
     observedAt: usage.observedAt || usage.at || row.observed_at, autoCompactedAt: usage.autoCompactedAt,
     revision: !liveRun && saved?.can_compact ? saved.revision : null,

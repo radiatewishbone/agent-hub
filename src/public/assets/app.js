@@ -6559,9 +6559,123 @@ function contextDetails(context) {
   </dl><div class="modal-desc">${escHtml(context.origin)}</div>` : `<div>${escHtml(context.detail)}</div>`;
   const updated = contextTime(context.observedAt);
   const compacted = contextTime(context.autoCompactedAt);
-  return meter + counts +
-    (updated ? `<div class="modal-desc">${t('Measured {when}', { when: escHtml(updated) })}</div>` : '') +
-    (compacted ? `<div class="modal-desc">${t('Automatically compacted · {when}', { when: escHtml(compacted) })}</div>` : '');
+  const p = context.pressure;
+  const forecast = !p ? '' : `<div>Peak ${escHtml(p.peak?.toLocaleString() || 'unknown')} · Next ${escHtml(p.forecast?.toLocaleString() || 'unknown')} (${escHtml(p.confidence)})</div>`;
+  return meter + counts + forecast +
+    (updated ? `<div class="modal-desc">Measured ${escHtml(updated)}</div>` : '') +
+    (compacted ? `<div class="modal-desc">Automatically compacted · ${escHtml(compacted)} ${escHtml(context.rotationReason || '')}</div>` : '');
+}
+
+function recoveryReview(row) {
+  const r = row.recovery;
+  const locked = r.staged || !!row.draft;
+  const choices = row.draft?.exclusions || r.exclusions;
+  const describe = item => item.by ? `superseded by #${Number(item.by)}` : 'excluded';
+  const refs = row.sources.map(s => {
+    const seq = Number(s.seq);
+    const choice = choices.find(e => e.seq === seq);
+    const link = `<button type="button" class="btn-secondary btn-sm" data-source="${seq}">#${seq} ${escHtml(s.kind)}${s.pinned ? ' · pinned' : ''} · ${Number(s.bytes)} B</button>`;
+    if (locked || !s.optional) return `<div>${link} ${choice ? describe(choice) : 'Keep'}</div>`;
+    return `<div>${link} <select data-choice="${seq}" aria-label="Scope for #${seq}">
+      <option value="keep">Keep</option><option value="excluded">Exclude</option><option value="superseded">Superseded by…</option></select>
+      <input hidden inputmode="numeric" aria-label="Replacement for #${seq}" placeholder="Later source number"></div>`;
+  });
+  const preview = row.draft;
+  const summary = choices.map(e => `#${Number(e.seq)} ${describe(e)}`).join(' · ');
+  const reviewable = row.blockers.length && r.budget && row.sources.length <= 128 && row.claims <= 16;
+  return `<div class="recovery-review">
+    ${row.blockers.length ? `<div>Brief full · ${escHtml(row.blockers.join(' · '))}</div>` : ''}
+    ${locked ? `<strong>${preview ? 'Review before confirming' : r.stale ? 'Plan stale · cancel and inspect again' : 'Plan saved · waiting for a new owner request'}</strong>
+      <div>${summary || 'No exclusions'}. Keep all other listed sources and current leases. ${Number(preview?.bytes ?? r.selectedBytes)} B of history. Expires ${escHtml(new Date(preview?.until || r.until).toLocaleTimeString())}.</div>` :
+      `<div>${r.blockers.length ? 'Restart blocked · '+escHtml(r.blockers.join(' · ')) : row.blockers.length ? 'Exact recovery available on next restart.' : 'Required evidence fits the brief.'}
+      Full critical history: ${Number(r.bytes)} B. Restart envelope: ${Number(r.budget) || 'unknown'} B including system, new request and files. Checked again before sending.</div>`}
+    <details><summary>Review ${refs.length} sources · ${Number(row.claims)} leases</summary>
+      <p>Open a number to inspect the original in chat. Verify requirements, decisions, corrections and unresolved blockers. Task authority stays in Tasks. Other conversation may be omitted.</p>
+      ${refs.join('')}</details>
+    ${preview ? `<label class="check-row"><input type="checkbox" data-consent> I reviewed the originals. This scope preserves every applicable requirement and blocker. I approve only the listed exclusions.</label>
+      <div class="form-actions"><button type="button" class="btn-secondary btn-sm" data-control="inspect">Cancel preview</button>
+      <button type="button" class="btn-primary btn-sm" data-control="confirm" disabled>Confirm scope</button></div>` :
+      r.staged ? '<button class="btn-secondary btn-sm" type="button" data-control="cancel">Cancel plan</button>' :
+      reviewable ? `<div>Exclude only obsolete whole instructions. If unsure, stop. A plan lasts ten minutes and never retries a stopped request.</div>
+      <button class="btn-secondary btn-sm" data-control="preview" type="button">Preview continuation</button>` : ''}
+  </div>`;
+}
+
+// Keep only source choices across a jump to chat. A preview and consent must be renewed.
+let inspectedScope;
+function continuationPanel(form, dialog, target) {
+  const host = form.querySelector('[data-continuation]');
+  if (!host) return;
+  let expected, draft, pending = false;
+  const submit = form.querySelector('[type="submit"]');
+  if (submit) submit.disabled = true;
+  on(host, 'change', event => {
+    const el = event.target;
+    if (el.matches('[data-choice]')) el.nextElementSibling.hidden = el.value !== 'superseded';
+    if (el.matches('[data-consent]')) host.querySelector('[data-control="confirm"]').disabled = !el.checked;
+  });
+  const update = async (action = 'inspect', source) => {
+    if (pending) return;
+    pending = true;
+    host.setAttribute('aria-busy', 'true');
+    const policy = host.querySelector('[data-policy]')?.value;
+    const scope = action === 'preview' || action === 'locate' ? { exclusions: [...host.querySelectorAll('[data-choice]')]
+      .filter(el => el.value !== 'keep').map(el => ({seq:Number(el.dataset.choice),reason:el.value,
+        ...(el.value === 'superseded' ? {by:Number(el.nextElementSibling.value)} : {})})) } :
+      action === 'confirm' ? {...draft, confirm:!!host.querySelector('[data-consent]:checked')} : {};
+    if (submit) submit.disabled = true;
+    try {
+      const row = await postJson('/api/runner/context', { ...target, action, expected, policy, ...scope });
+      if (!dialog.open || !host.isConnected) return;
+      if (action === 'locate') {
+        if (!row.sources.some(s => s.seq === Number(source))) throw new Error('Source changed.');
+        inspectedScope = { expected, choices: draft?.exclusions || scope.exclusions };
+        dialog.close();
+        await jumpToMessageInChannel(Number(source), target.channel);
+        return;
+      }
+      expected = row.expected;
+      const options = ['default', '32k', '64k', '96k', 'adaptive'].map(p =>
+        `<option ${p === row.policy ? 'selected' : ''} value="${p}">${p === 'default' ? 'Default · 78 / 92%' : p}</option>`).join('');
+      const cancelled = !!draft && action === 'inspect';
+      draft = row.draft;
+      if (submit) submit.disabled = !!(draft || row.recovery.staged || row.blockers.length || row.recovery.blockers.length);
+      host.innerHTML = `<strong>Next turn · ${row.armed ? 'restart planned' : row.blocked ? 'restart blocked' : 'restart not armed'}</strong>
+        <div aria-live="polite">${escHtml(row.reason)}. ${row.stale ? 'Stale index. ' : ''}Latest milestone: ${escHtml(contextTime(row.milestone) || 'none')}.</div>
+        <p>Restarts keep applicable instructions, decisions, corrections and pins. Ordinary agent replies may be omitted. Pin essential replies in this room before restarting or applying an earlier limit, then reopen the meter to verify the sources.</p>
+        ${recoveryReview(row)}
+        ${row.recovery.budget ? '' : `<p>To start over, check prior work first. <code>/new @${escHtml(target.agent)}</code> discards session continuity and can lose constraints. Restate all requirements and essential findings in a new request. No automatic retry.</p>`}
+        <div class="form-actions"><label>Policy <select data-policy>${options}</select></label>
+          <button class="btn-secondary btn-sm" data-control="policy" type="button">Apply</button>
+          <button class="btn-secondary btn-sm" data-control="rebuild" type="button">Rebuild index</button>
+          <button class="btn-secondary btn-sm" data-control="discard" type="button">Discard index</button></div>
+        <div class="modal-desc">Rebuild refreshes references only. Discard removes the index, not history or a plan. Experimental limits last until server restart. Default restores normal thresholds. No control sends work.</div>`;
+      if (action === 'inspect' && inspectedScope?.expected === expected) {
+        for (const { seq, reason, by } of inspectedScope.choices) {
+          const choice = host.querySelector(`[data-choice="${seq}"]`);
+          if (!choice) continue;
+          choice.value = reason;
+          choice.nextElementSibling.hidden = reason !== 'superseded';
+          choice.nextElementSibling.value = by || '';
+        }
+      }
+      inspectedScope = null;
+      const focus = draft ? '[data-consent]' : action === 'confirm' ? '[data-control="cancel"]' :
+        ['cancel','inspect'].includes(action) ? '[data-control="preview"]' : `[data-control="${action}"]`;
+      if (action !== 'inspect' || cancelled) host.querySelector(focus)?.focus();
+    } catch (error) {
+      host.textContent = `${error.message} Close and reopen to refresh.`;
+    } finally {
+      pending = false;
+      host.removeAttribute('aria-busy');
+    }
+  };
+  on(host, 'click', event => {
+    const { control, source } = event.target.closest('button')?.dataset || {};
+    if (control) update(control);
+    if (source) update('locate', source);
+  });
+  update();
 }
 
 function openContextDetails(id) {
@@ -6577,12 +6691,13 @@ function openContextDetails(id) {
     desc: description,
     bodyHtml: `<form class="turn-action-form context-review">
       <div class="context-details">${contextDetails(context)}</div>
+      ${revision && context.continuation ? '<section data-continuation>Checking sources…</section>' : ''}
       <p role="status" class="modal-desc">${revision
-        ? t('Restarting saves short excerpts of up to 12 recent messages to agent memory. The next turn starts a fresh session. The room keeps its messages.')
-        : live ? t('You can restart the session when the agent is idle.') : ''}</p>
+        ? context.pending ? 'Restart pending. Stopped requests stay in history. Post a shorter correction without waking the agent, then review supersession here. No automatic retry.' : 'Restart closes the session and rebuilds on the next authorised request. Starting over with /new is different: older constraints can be lost. Neither deletes history.'
+        : live ? 'You can restart the session when the agent is idle.' : ''}</p>
       <div class="form-actions">
-        <button type="button" class="btn-secondary btn-sm" data-cancel-turn-action="1">${t('Close')}</button>
-        ${revision ? `<button type="submit" class="btn-primary btn-sm">${t('Save excerpts and restart')}</button>` : ''}
+        <button type="button" class="btn-secondary btn-sm" data-cancel-turn-action="1">Close</button>
+        ${revision && !context.pending ? '<button type="submit" class="btn-primary btn-sm">Restart session</button>' : ''}
       </div>
     </form>`,
     onSubmit: async (form) => {
@@ -6592,7 +6707,7 @@ function openContextDetails(id) {
       submit.textContent = t('Saving…');
       try {
         await compactAgentSession(id, channel, revision);
-        showToast(t('Saved excerpts for @{name} in #{room}. The next turn starts fresh.', { name: id, room: channelLabel(channel) }), 'success');
+        showToast(`Saved a restart marker for @${id} in #${channelLabel(channel)}. The next turn starts fresh.`, 'success');
         return true;
       } catch (err) {
         submit.remove();
@@ -6604,12 +6719,14 @@ function openContextDetails(id) {
   if (!form) return;
   // Never silently retarget an existing confirmation to a different session.
   const dialog = $('turnActionDialog');
+  continuationPanel(form, dialog, { agent: id, channel, uid: agent.config.uid, workspace: state.workspaceId || 'default', revision });
   const refresh = (agentId, ch, next) => {
     if (!dialog.open || !form.isConnected || form.querySelector('[type="submit"]:disabled')) return;
     if (agentId !== id || ch !== channel || !next || next.runId !== context.runId ||
         next.previous !== context.previous || next.revision !== revision) {
       form.querySelector('[type="submit"]')?.remove();
-      setText('turnActionTitle', t('Context reading expired'));
+      form.querySelector('[data-continuation]')?.remove();
+      setText('turnActionTitle', 'Context reading expired');
       form.querySelector('.context-details').replaceChildren();
       setText(form.querySelector('[role="status"]'), t('This reading has changed or expired. Close and reopen the meter to review the latest context.'));
       refreshContextReview = null;
@@ -7941,7 +8058,7 @@ async function executeSlashCommand(parsed, ch = composerChannel()) {
     if (parsed.agentId) {
       const current = savedContext(parsed.agentId, ch, state.workspaceId || 'default');
       await compactAgentSession(parsed.agentId, ch, current?.revision);
-      showToast(t('Saved excerpts for @{name}. The next turn starts fresh.', { name: parsed.agentId }), 'success');
+      showToast(`Saved a restart marker for @${parsed.agentId}. The next turn starts fresh.`, 'success');
     } else {
       await postJson(`/api/channels/${encodeURIComponent(ch)}/compact`, { summary: parsed.value || undefined, workspace_id: state.workspaceId });
       showToast(t('Compacted context for #{room}', { room: channelLabel(ch) }), 'success');

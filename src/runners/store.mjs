@@ -34,7 +34,7 @@ const USAGE_AGG =
 
 const EXTRA_COLUMNS = [
   ['runner_runs', ['completed_at', 'block_code', 'received_at', 'queued_at', 'eligible_at', 'execution_at', 'dispatched_at', 'waits_json', 'first_response_at', 'published_at', 'source_json', 'accounting_json', 'provider', 'adapter_version', 'executor'], 'TEXT'],
-  ['runner_sessions', ['reported_context_json', 'context_reading_json', 'context_revision'], "TEXT NOT NULL DEFAULT ''"],
+  ['runner_sessions', ['reported_context_json', 'context_reading_json', 'context_revision', 'source_stamp', 'recovery_json', 'review_epoch'], "TEXT NOT NULL DEFAULT ''"],
   ['runner_runs', ['instance_uid', 'diff_json', 'output_json', 'timeline_json', 'checkpoint_before', 'checkpoint_after', 'model', 'error_kind', 'cwd'], "TEXT NOT NULL DEFAULT ''"],
   // A message that came while its agent was busy: what became of it (waiting, handed, read, late), and the run that took it in.
   ['runner_runs', ['followup', 'joined_run'], "TEXT NOT NULL DEFAULT ''"],
@@ -43,6 +43,7 @@ const EXTRA_COLUMNS = [
   ['runner_approvals', ['protected'], 'INTEGER NOT NULL DEFAULT 0'],
   // A turn for somebody on Slack, Discord or GitHub, which has no part in the agent's own conversation in the room.
   ['runner_runs', ['outside'], 'INTEGER NOT NULL DEFAULT 0'],
+  ['agent_memory', ['archived_at', 'restart_window', 'restart_review', 'restart_epoch'], "TEXT NOT NULL DEFAULT ''"],
   ['agent_memory', ['owner_uid'], "TEXT NOT NULL DEFAULT ''"],
   ['agent_memory', ['scope'], "TEXT NOT NULL DEFAULT 'private'"],
 ];
@@ -225,8 +226,30 @@ export class RunnerStore {
     for (const [table, names, def] of EXTRA_COLUMNS) {
       for (const col of names) this.hub.addColumnIfMissing(table, col, def);
     }
+    // A revoke then restore (even within one timestamp) invalidates an
+    // outstanding preview/plan. Don't mutate the task or message epochs.
+    for (const [table, operations, where] of [
+      ['channel_members', ['INSERT','UPDATE','DELETE'], 'channel_id=ROW.channel'],
+      ['channels', ['UPDATE OF members_restricted,archived,workspace_id'], 'channel_id=ROW.name'],
+      ['workspaces', ['UPDATE OF archived'], 'channel_id IN (SELECT name FROM channels WHERE workspace_id=ROW.id)'],
+      ['claims', ['INSERT','UPDATE','DELETE'], 'channel_id IN (SELECT name FROM channels WHERE workspace_id=ROW.workspace_id)'],
+    ]) {
+      if (!this.#get("SELECT 1 FROM sqlite_schema WHERE type='table' AND name=?",table)) continue;
+      for (const op of operations) {
+        const condition = where.replace('ROW.',op === 'DELETE' ? 'OLD.' : 'NEW.');
+        this.db.exec(`CREATE TRIGGER IF NOT EXISTS review_epoch_${table}_${op.split(' ')[0]} AFTER ${op} ON ${table}
+          BEGIN UPDATE runner_sessions SET review_epoch=lower(hex(randomblob(16))) WHERE ${condition}; END`);
+        const markerCondition = condition.replace('channel_id', "json_extract(tags_json,'$[1]')");
+        this.db.exec(`CREATE TRIGGER IF NOT EXISTS restart_epoch_${table}_${op.split(' ')[0]} AFTER ${op} ON ${table}
+          BEGIN UPDATE agent_memory SET restart_epoch=lower(hex(randomblob(16)))
+          WHERE source='compaction' AND archived_at='' AND json_valid(tags_json) AND ${markerCondition}; END`);
+      }
+    }
+    // Existing opaque provider threads cannot prove which edits they saw.
+    this.#run("UPDATE runner_sessions SET source_stamp='legacy' WHERE source_stamp=''");
     this.#run("UPDATE runner_sessions SET context_revision = lower(hex(randomblob(16))) WHERE context_revision = ''");
     this.db.exec(`
+      CREATE INDEX IF NOT EXISTS idx_pending_restart ON agent_memory(owner_uid) WHERE source='compaction' AND archived_at='';
       CREATE INDEX IF NOT EXISTS idx_agent_memory_owner ON agent_memory(owner_uid, id);
       CREATE INDEX IF NOT EXISTS idx_runner_runs_uid ON runner_runs(instance_uid, started_at);
       CREATE INDEX IF NOT EXISTS idx_runner_runs_joined ON runner_runs(joined_run) WHERE joined_run != '';
@@ -292,13 +315,13 @@ export class RunnerStore {
 
   listSessions(uid) { return this.#all('SELECT * FROM runner_sessions WHERE instance_uid = ? ORDER BY updated_at DESC', uid); }
 
-  setSession(uid, agentId, provider, sessionId, promptHash = '', channelId = '', reportedContext = null, revision = crypto.randomUUID()) {
+  setSession(uid, agentId, provider, sessionId, promptHash = '', channelId = '', reportedContext = null, revision = crypto.randomUUID(), sourceStamp = null) {
     this.#insert('runner_sessions', {
       instance_uid: uid, channel_id: String(channelId || ''), agent_id: agentId,
       provider, session_id: sessionId, prompt_hash: promptHash, updated_at: nowIso(),
       reported_context_json: reportedContext?.sessionId === sessionId ? JSON.stringify(reportedContext) : '',
-      context_reading_json: '', context_revision: revision,
-    }, { conflict: 'instance_uid, channel_id', update: ['provider', 'session_id', 'prompt_hash', 'updated_at', 'reported_context_json', 'context_reading_json', 'context_revision'] });
+      context_reading_json: '', context_revision: revision, source_stamp: sourceStamp || '', recovery_json: '',
+    }, { conflict: 'instance_uid, channel_id', update: ['provider', 'session_id', 'prompt_hash', 'updated_at', 'reported_context_json', 'context_reading_json', 'context_revision', 'source_stamp', 'recovery_json'] });
   }
 
   // Rotate before a turn starts, even if it is later cancelled or the process exits.
@@ -307,8 +330,9 @@ export class RunnerStore {
     this.#run(`UPDATE runner_sessions SET context_reading_json = '',
         context_revision = coalesce(?, lower(hex(randomblob(16)))),
         reported_context_json = CASE WHEN ? IS NULL THEN '' ELSE reported_context_json END
-      WHERE instance_uid = ? AND (? IS NULL OR channel_id = ? OR (channel_id = '' AND ? = 'general'))`,
-    turnRevision, turnRevision, uid, channel, channel, channel);
+      WHERE instance_uid = ? AND (? IS NULL OR channel_id = ? OR (channel_id = '' AND ? = 'general'))
+        AND (? IS NULL OR recovery_json='')`,
+    turnRevision, turnRevision, uid, channel, channel, channel, turnRevision);
   }
 
   finishSessionTurn(uid, channel, sessionId, revision, reading) {
@@ -317,24 +341,90 @@ export class RunnerStore {
     JSON.stringify(reading), crypto.randomUUID(), nowIso(), uid, channel, sessionId, revision);
   }
 
+  bindSources(uid, channel, revision, stamp) {
+    this.#run('UPDATE runner_sessions SET source_stamp=? WHERE instance_uid=? AND channel_id=? AND context_revision=?',
+      stamp, uid, channel, revision);
+  }
+
+  stageRecovery(saved, json) {
+    if (saved.marker) {
+      const epoch = json ? saved.review_epoch : crypto.randomUUID();
+      const result = this.#run(`UPDATE agent_memory SET restart_review=?,restart_epoch=? WHERE id=? AND owner_uid=?
+        AND archived_at='' AND restart_review=? AND restart_epoch=?`, json, epoch, saved.marker, saved.instance_uid,
+      saved.recovery_json, saved.review_epoch);
+      if (!result.changes) throw new Error('Restart changed');
+      saved.recovery_json = json;
+      saved.review_epoch = epoch;
+      return;
+    }
+    const result = this.#run(`UPDATE runner_sessions SET recovery_json=? WHERE instance_uid=? AND channel_id=?
+      AND context_revision=? AND recovery_json=?`, json, saved.instance_uid, saved.channel_id, saved.context_revision, saved.recovery_json);
+    if (!result.changes) throw new Error('Session changed');
+    saved.recovery_json = json;
+    if (!json) {
+      saved.review_epoch = crypto.randomUUID();
+      this.#run('UPDATE runner_sessions SET review_epoch=? WHERE instance_uid=? AND channel_id=?',
+        saved.review_epoch, saved.instance_uid, saved.channel_id);
+    }
+  }
+
+  continuation(uid, channel, workspace) {
+    return this.#get(`SELECT id,restart_window,restart_review,restart_epoch FROM agent_memory WHERE owner_uid=? AND scope='private'
+      AND source='compaction' AND tags_json=? AND archived_at='' ORDER BY id DESC LIMIT 1`,
+    uid, JSON.stringify(['continuation-v1', channel, workspace]));
+  }
+
+  // Review identity only. Never create a resumable provider session from a marker.
+  pendingRestart(uid, channel, workspace) {
+    const marker = this.continuation(uid,channel,workspace);
+    if (!marker) return null;
+    return { marker:marker.id, instance_uid:uid, context_revision:`pending:${marker.id}`,
+      reading:{...parse(marker.restart_window,null), usage_live:null}, recovery_json:marker.restart_review, review_epoch:marker.restart_epoch };
+  }
+
+  // Caller owns BEGIN IMMEDIATE and has checked the session revision.
+  commitRestart(channel, memory, window) {
+    const uid = memory.owner_uid;
+    this.#run(`DELETE FROM agent_memory WHERE owner_uid=? AND source='compaction' AND tags_json=?`,
+      uid, JSON.stringify(memory.tags));
+    const note = this.addMemory(memory);
+    if (!note?.id) throw new Error('Could not save the session note');
+    this.#run('UPDATE agent_memory SET restart_window=? WHERE id=?', JSON.stringify(window || null), note.id);
+    this.clearSession(uid, channel);
+    return note;
+  }
+
   // A channel restart is one operation, even when it includes several agents.
   compactSessions(channel, plans) {
     this.db.exec('BEGIN IMMEDIATE');
     try {
       const notes = [];
-      for (const { revision, memory } of plans) {
+      for (const { revision, memory, validate, window } of plans) {
         const uid = memory.owner_uid;
-        if (this.getSession(uid, channel)?.context_revision !== revision) {
+        const current = this.getSession(uid, channel);
+        if (!current?.session_id || current.context_revision !== revision || current.recovery_json || !validate(current)) {
           this.db.exec('ROLLBACK');
           return null;
         }
-        const note = this.addMemory(memory);
-        if (!note?.id) throw new Error('Could not save the session note');
-        this.clearSession(uid, channel);
+        const note = this.commitRestart(channel, memory, window);
         notes.push(note);
       }
       this.db.exec('COMMIT');
       return notes;
+    } catch (error) {
+      this.db.exec('ROLLBACK');
+      throw error;
+    }
+  }
+
+  resetSession(uid, channel) {
+    this.db.exec('BEGIN IMMEDIATE');
+    try {
+      this.clearSession(uid, channel);
+      this.#run(`UPDATE agent_memory SET archived_at=? WHERE owner_uid=? AND scope='private'
+        AND source='compaction' AND archived_at='' AND json_extract(tags_json,'$[0]')='continuation-v1'
+        AND (? IS NULL OR json_extract(tags_json,'$[1]')=?)`, nowIso(), uid, channel, channel);
+      this.db.exec('COMMIT');
     } catch (error) {
       this.db.exec('ROLLBACK');
       throw error;
@@ -460,13 +550,6 @@ export class RunnerStore {
   runSources(id) {
     return this.#all("SELECT source_json, trigger_seq FROM runner_runs WHERE id = ? OR (joined_run = ? AND followup = 'read') ORDER BY rowid", id, id)
       .flatMap(r => parse(r.source_json, null) || [{ seq: r.trigger_seq }]);
-  }
-
-  recentEvidence(uid, messages) {
-    if (!messages.length) return messages;
-    const withheld = new Set(this.#all(`SELECT trigger_seq FROM runner_runs WHERE instance_uid=? AND status<>'done'
-      AND trigger_seq IN (SELECT value FROM json_each(?))`, uid, JSON.stringify(messages.map(m => m.seq))).map(r => r.trigger_seq));
-    return messages.filter(m => !withheld.has(m.seq));
   }
 
   getRun(id) { return this.#get(`SELECT ${RUN_COLS} FROM runner_runs WHERE id = ?`, id) || null; }
@@ -693,19 +776,24 @@ export class RunnerStore {
   listMemory(uid, { query = '', limit = 50 } = {}) {
     const lim = clamp(limit, 1, 200, 50);
     const q = String(query || '').trim();
+    // Filter before LIMIT on both paths. Old compaction prose has no room binding.
+    const visible = `((m.owner_uid = ? AND m.owner_uid != '') OR m.scope = 'shared')
+      AND m.source NOT GLOB 'compact:*' AND (m.source != 'compaction' OR
+        CASE WHEN json_valid(m.tags_json) THEN json_extract(m.tags_json,'$[0]') END = 'continuation-v1')`;
     let rows = null;
     if (q && this.memoryFts) {
       const expr = buildSafeFtsQuery(q.split(/\s+/).slice(0, 6).join(' '));
       try {
         rows = this.#all(
-          "SELECT m.* FROM agent_memory m JOIN agent_memory_fts f ON f.rowid = m.id WHERE ((m.owner_uid = ? AND m.owner_uid != '') OR m.scope = 'shared') AND agent_memory_fts MATCH ? ORDER BY m.id DESC LIMIT ?",
+          `SELECT m.* FROM agent_memory m JOIN agent_memory_fts f ON f.rowid = m.id WHERE ${visible}
+            AND agent_memory_fts MATCH ? ORDER BY m.id DESC LIMIT ?`,
           uid, expr.replace(/ AND /g, ' OR '), lim,
         );
       } catch { rows = null; }
     }
     if (!rows) {
       const { sql, terms } = searchTerms(q, ['content', 'tags_json'], { any: true });
-      rows = this.#all(`SELECT * FROM agent_memory WHERE ((owner_uid = ? AND owner_uid != '') OR scope = 'shared')${q ? ' AND ' + sql : ''} ORDER BY id DESC LIMIT ?`, uid, ...terms, lim);
+      rows = this.#all(`SELECT m.* FROM agent_memory m WHERE ${visible}${q ? ' AND ' + sql : ''} ORDER BY m.id DESC LIMIT ?`, uid, ...terms, lim);
     }
     return rows.map((r) => ({ ...r, tags: parse(r.tags_json, []) }));
   }
