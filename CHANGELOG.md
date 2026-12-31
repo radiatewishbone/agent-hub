@@ -7,6 +7,7 @@ All notable changes to Utazora are documented here. It was called Agent Hub up t
 ### Added
 - **Background jobs show their output as it comes**: Open **Logs** on the Board and read along for up to 30 seconds.
 - **One heavy job at a time**: Mark a job as heavy, such as a build, and Utazora never runs two of them together.
+- **AIs catch up on a channel for less**: `hub_read` and `hub_wait` take `compact: true` for short previews. In a busy room 20 messages took about 6,500 characters instead of 27,500. [How it works](docs/COMPACT-READS.md).
 
 ### Changed
 - **A room at rest does less**: On Windows it looked at the computer's memory twice a minute. Now it does so every five minutes, unless an AI is working.

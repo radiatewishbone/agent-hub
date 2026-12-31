@@ -982,6 +982,13 @@ function createOwnedHubServer(options, config, roomLock) {
   });
 
   function broadcastEvent(event, data, eventId = null, ownerOnly = false, closedTo = null) {
+    if (event === 'message_updated' || event === 'message_deleted') {
+      for (const w of waiters) {
+        if (w.readRevision != null && w.channel === data.channel && w.readRevision !== db.channelReadRevision(w.channel)) {
+          w.resolve({ woke: true });
+        }
+      }
+    }
     let resolvedId = eventId;
     if (resolvedId != null && /^\d+$/.test(String(resolvedId))) {
       const n = Number(resolvedId);
@@ -1153,7 +1160,7 @@ function createOwnedHubServer(options, config, roomLock) {
     });
   }
 
-  function waitForMessages({ agent, since_seq, after_channel_cursor = false, channel = null, mentions_only = true, timeoutMs = 60000, signal = null }) {
+  function waitForMessages({ agent, since_seq, readRevision = null, after_channel_cursor = false, channel = null, mentions_only = true, timeoutMs = 60000, signal = null }) {
     const normAgent = normalizeAgent(agent, config.aliases);
     db.assertAgentAllowed(normAgent, channel);
     db.touchAgent(normAgent, 'waiting');
@@ -1183,7 +1190,7 @@ function createOwnedHubServer(options, config, roomLock) {
         broadcastAgentsAndReachability();
       },
       register: (w) => {
-        Object.assign(w, { agent: normAgent, since_seq, after_channel_cursor, channel, mentions_only });
+        Object.assign(w, { agent: normAgent, since_seq, readRevision, after_channel_cursor, channel, mentions_only });
         waiters.add(w);
         broadcastAgentsAndReachability();
       },
@@ -3332,7 +3339,7 @@ function createOwnedHubServer(options, config, roomLock) {
 
     const stdioIdentity = transportName === 'stdio' && req.headers['x-hub-session-identity'];
     const namedProxy = stdioIdentity === 'selected';
-    const toolAuth = { ...authCtx, selectedAgent: existingSession?.selectedAgent || (namedProxy ? explicitAgent : '') };
+    const toolAuth = { ...authCtx, tokenId: c.auth.tokenId, selectedAgent: existingSession?.selectedAgent || (namedProxy ? explicitAgent : '') };
     const rpcOpts = {
       protocolVersion: headerProtocolVersion || undefined,
       sessionId: sid || '*',
