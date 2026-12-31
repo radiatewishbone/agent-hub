@@ -1,4 +1,5 @@
 // Claude Code adapter: one long-lived `claude -p` process per managed agent speaking stream-json.
+import { CostCounter } from '../telemetry.mjs';
 import crypto from 'node:crypto';
 import { estimateTurnCost, resolveContextWindow } from '../presets.mjs';
 import { planOf, readClaudeEvent, readClaudeUsage } from '../plan-limits.mjs';
@@ -23,6 +24,7 @@ function atLeast(version, wanted) {
   return i < 0 || have[i] > wanted[i];
 }
 
+const hasInputUsage = (u) => u?.input_tokens != null || u?.cache_creation_input_tokens != null || u?.cache_read_input_tokens != null;
 const readUuids = (ev) => (Array.isArray(ev.user_message_uuids) ? ev.user_message_uuids : [ev.user_message_uuid]).filter(Boolean);
 
 export const claudePermissionMode = (approvalMode) => PERMISSION_MODE[approvalMode] || 'default';
@@ -30,6 +32,26 @@ export const claudePermissionMode = (approvalMode) => PERMISSION_MODE[approvalMo
 export function claudeModelArg(config) {
   const model = String(config.model || '').trim();
   return !model ? null : config.context === '1m' && !/\[1m\]$/i.test(model) ? `${model}[1m]` : model;
+}
+
+// Client totals can span turns. Preserve raw token counters separately from response usage.
+function clientModels(usage) {
+  const rows = [];
+  if (!usage || typeof usage !== 'object' || Array.isArray(usage)) return rows;
+  const known = /^(?:anthropic\/)?(?:claude-)?(?:[0-9.-]+-)?(?:haiku|sonnet|opus|fable)(?:-[0-9.-]+)?(?:-latest)?(?:\[1m\])?$/i;
+  for (const model of Object.keys(usage)) {
+    if (model.length > 120 || !known.test(model)) continue;
+    const counters = usage[model];
+    if (!counters || typeof counters !== 'object' || Array.isArray(counters)) continue;
+    const row = { model };
+    for (const field of ['inputTokens', 'outputTokens', 'cacheReadInputTokens', 'cacheCreationInputTokens']) {
+      const value = counters[field];
+      if (Number.isSafeInteger(value) && value >= 0) row[field] = value;
+    }
+    if (Object.keys(row).length > 1) rows.push(row);
+    if (rows.length === 32) break;
+  }
+  return rows;
 }
 
 // modelUsage can also include helper models. Only use an unambiguous match for the active one.
@@ -75,6 +97,9 @@ export function buildClaudeArgs(config, { resumeSessionId = null, fork = false, 
 export class ClaudeSession extends StdioSession {
   constructor(opts) {
     super(opts, ['model', 'approvalMode', 'planMode']);
+    this.acceptEvent = opts.acceptEvent;
+    this.messages = new Set();
+    this.costCounter = new CostCounter(!opts.resumeSessionId);
     this.mcpConfigFile = opts.mcpConfigFile || null;
     this.readOnlyDirs = opts.readOnlyDirs || [];
     this.toolNames = new Map();
@@ -134,6 +159,11 @@ export class ClaudeSession extends StdioSession {
 
   #resetTurn(clearSessionMaps = false) {
     this.resetTurnState();
+    this.messages.clear();
+    this.skipStream = false;
+    this.currentMessageId = null;
+    this.anonymous = false;
+    this.streamingMessage = false;
     this.currentTextBlockKey = null;
     this.startedToolIds.clear();
     this.inThinkingBlock = false;
@@ -249,34 +279,60 @@ export class ClaudeSession extends StdioSession {
       ? report.contextWindow : 0;
   }
 
-  #observeUsage({ model: reportedModel, usage }, delta = false) {
+  #observeUsage({ model: reportedModel, usage, id }, phase = 'assistant') {
     // Claude Code signs its own notices, such as a used-up plan, with this name.
     if (reportedModel && reportedModel !== '<synthetic>' && reportedModel !== this.activeModel) {
       this.activeModel = reportedModel;
       this.lastStepUsage = null;
     }
-    if (!usage) return;
-    // An output-only delta is not a fresh input count.
-    const hasInput = usage.input_tokens != null || usage.cache_creation_input_tokens != null || usage.cache_read_input_tokens != null;
-    if (!hasInput && !this.lastStepUsage) return;
-    this.lastStepUsage = delta || !hasInput ? { ...this.lastStepUsage, ...usage } : { ...usage };
+    if (!usage && (phase !== 'assistant' || this.lastStepUsage)) return;
+    const delta = phase === 'delta';
+    const hasInput = hasInputUsage(usage);
+    const sample = delta || !hasInput ? { ...this.lastStepUsage, ...usage } : { ...usage };
     const model = this.activeModel || this.config.model || '';
+    this.emit('response_usage', { source: 'claude-message', id: id || this.currentMessageId, anonymous: this.anonymous, model, usage: delta ? sample : usage, delta, streaming: phase !== 'assistant' });
+    // An output-only response belongs in the ledger, but cannot establish context size.
+    if (!hasInput && !this.lastStepUsage) return;
+    this.lastStepUsage = sample;
     emitUsageEvent(this, { model, usage: this.lastStepUsage, pricingOpts: { provider: 'claude', context: this.contextMode }, contextWindow: this.#cachedWindow(model), additiveCache: true });
   }
 
   #onEvent(ev) {
     if (this.held) { this.held.push(ev); return; }
-    // Child and nested helper streams share the parent's transport. Keep
-    // permission requests and tool results, but never treat their messages
-    // as parent output, session metadata or billing/context samples.
+    if (this.sessionId && ev.session_id && ev.session_id !== this.sessionId &&
+        ['assistant', 'stream_event', 'result'].includes(ev.type)) return;
+    // Helpers share the transport. Count only final messages tied to a known
+    // tool in this turn. Never use child text or context as parent output.
     const child = ev.parent_tool_use_id || ev.event?.parent_tool_use_id || ev.message?.parent_tool_use_id;
-    if (child && ['stream_event', 'assistant', 'result', 'system'].includes(ev.type)) return;
+    if (child && ['stream_event', 'assistant', 'result', 'system'].includes(ev.type)) {
+      const msg = ev.message;
+      if (this.busy && ev.type === 'assistant' && this.sessionId && ev.session_id === this.sessionId &&
+          ['Agent', 'Task'].includes(this.toolNames.get(child)) && typeof msg?.id === 'string' && msg.id && msg.usage) {
+        this.emit('response_usage', { source: 'claude-message', child, id: msg.id, model: msg.model, usage: msg.usage });
+      }
+      return;
+    }
+    // Reject old output before it can update a draft, tool, steer or cost counter.
+    const session = this.sessionId || ev.session_id;
+    if (ev.type === 'result' && ev.uuid && (this.costCounter.seen.has(ev.uuid) ||
+        (session && this.acceptEvent?.(session, 'result', ev.uuid) === false))) return;
+    const start = ev.type === 'stream_event' && ev.event?.type === 'message_start';
+    if (start || ev.type === 'assistant') {
+      const id = (start ? ev.event : ev).message?.id;
+      const skip = id && session && !this.messages.has(id) && this.acceptEvent?.(session, 'message', id) === false;
+      if (start) this.skipStream = skip;
+      if (skip) return;
+      if (id) this.messages.add(id);
+    }
+    if (this.skipStream && ev.type === 'stream_event') return;
     if (this.adopted && ev.type !== 'control_response') clearTimeout(this.adoptTimer);
     if (this.steers.size) this.#noteRead(ev);
     switch (ev.type) {
       case 'system':
+        if (typeof ev.claude_code_version === 'string' && /^[0-9.]+$/.test(ev.claude_code_version)) this.adapterVersion = ev.claude_code_version;
         if (ev.subtype === 'compact_boundary' && this.busy && (!ev.session_id || ev.session_id === this.sessionId)) {
           this.lastStepUsage = null;
+          this.streamingMessage = false;
           this.emit('context_compacted', { automatic: ev.compact_metadata?.trigger === 'auto' });
         } else if (ev.subtype === 'init') {
           this.sessionId = ev.session_id || this.sessionId;
@@ -298,11 +354,16 @@ export class ClaudeSession extends StdioSession {
       case 'stream_event': {
         const e = ev.event || {};
         if (e.type === 'message_start') {
-          this.currentMessageId = e.message?.id || null;
+          this.lastStepUsage = null;
+          this.streamingMessage = true;
+          this.anonymous = !e.message?.id;
+          this.currentMessageId = e.message?.id || crypto.randomUUID();
           this.currentTextBlockKey = null;
-          this.#observeUsage(e.message || {});
-        } else if (e.type === 'message_delta' && e.usage) {
-          this.#observeUsage(e, true);
+          this.#observeUsage(e.message || {}, 'start');
+        } else if (e.type === 'message_stop') {
+          this.streamingMessage = false;
+        } else if (e.type === 'message_delta' && e.usage && this.streamingMessage) {
+          this.#observeUsage(e, 'delta');
         } else if (e.type === 'content_block_start') {
           const cb = e.content_block || {};
           const blockKey = e.index !== undefined ? `${this.currentMessageId || 'msg'}:${e.index}` : null;
@@ -341,6 +402,13 @@ export class ClaudeSession extends StdioSession {
 
       case 'assistant': {
         const msg = ev.message || {};
+        // An output-only continuation still belongs to the last input sample.
+        if (msg.id ? msg.id !== this.currentMessageId : !this.streamingMessage && hasInputUsage(msg.usage)) {
+          this.streamingMessage = false;
+          this.anonymous = !msg.id;
+          this.currentMessageId = msg.id || crypto.randomUUID();
+          this.lastStepUsage = null;
+        }
         this.#observeUsage(msg);
         for (let idx = 0; idx < (msg.content || []).length; idx++) {
           const block = msg.content[idx];
@@ -396,7 +464,10 @@ export class ClaudeSession extends StdioSession {
           this.reportedContext = { sessionId: this.sessionId, model, context: this.contextMode, contextWindow: window.contextWindow };
           this.emit('session', { sessionId: this.sessionId, model, reportedContext: this.reportedContext });
         }
-        const reportedCost = Number(ev.total_cost_usd || 0);
+        const costCounter = this.costCounter.observe(ev.total_cost_usd, ev.uuid);
+        costCounter.id = ev.uuid;
+        if (costCounter.basis === 'replay') return;
+        const reportedCost = costCounter.delta;
         const lastStepUsage = this.lastStepUsage;
         this.#resetTurn(true);
         const extraErrors = Array.isArray(ev.errors) ? ev.errors.map((e) => (typeof e === 'string' ? e : e?.message || JSON.stringify(e))).filter(Boolean).join('; ') : '';
@@ -405,8 +476,8 @@ export class ClaudeSession extends StdioSession {
         const error = ev.is_error || refused ? [typeof ev.result === 'string' ? ev.result.trim() : '', extraErrors].filter(Boolean).join(' — ') || String(ev.subtype || 'error') : null;
         this.emit('turn_end', {
           ok: !error, limitReached: Boolean(error) && (refused || this.limitReached), resultText: typeof ev.result === 'string' ? ev.result : '',
-          costUsd: reportedCost > 0 ? reportedCost : estimateTurnCost(model, ev.usage, pricingOpts),
-          usage: ev.usage || null, lastStepUsage,
+          costCounter, costUsd: reportedCost ?? estimateTurnCost(model, ev.usage, pricingOpts),
+          usage: ev.usage || null, lastStepUsage, clientModels: clientModels(ev.modelUsage),
           ...window,
           model, sessionId: this.sessionId, error, denials: ev.permission_denials || [], carried,
         });

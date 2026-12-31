@@ -208,7 +208,38 @@ if (argv[0] === 'app-server') {
           out({ method: 'item/agentMessage/delta', params: { threadId, turnId, itemId: `msg_${turnId}`, delta: replyText } });
           out({ method: 'item/completed', params: { threadId, turnId, completedAtMs: Date.now(), item: { id: `msg_${turnId}`, type: 'agentMessage', text: replyText } } });
         }
-        out({
+        if (inputText.includes('HELPER_SAMPLE')) {
+          const emit = (thread, turn, inputTokens, outputTokens, model) => out({ method: 'thread/tokenUsage/updated',
+            params: { threadId: thread, turnId: turn, model, tokenUsage: { last: { inputTokens, outputTokens },
+              total: { totalTokens: inputTokens + outputTokens }, modelContextWindow: 10000 } } });
+          const item = { type: 'collabAgentToolCall', id: 'call', tool: 'spawnAgent', senderThreadId: threadId, receiverThreadIds: ['child'], status: 'completed' };
+          out({ method: 'item/started', params: { threadId, turnId, item: { ...item, status: 'inProgress' } } });
+          out({ method: 'item/completed', params: { threadId, turnId, item } });
+          emit(threadId, turnId, 1003, 5, 'gpt-5.4');
+          emit('unrelated', 'other', 9000, 100, 'unrelated');
+          out({ method: 'item/agentMessage/delta', params: { threadId: 'child', turnId: 'subturn', delta: 'helper-draft' } });
+          emit('child', 'subturn', 3007, 10, 'gpt-5.4-mini');
+          emit('child', 'subturn', 3007, 10, 'gpt-5.4-mini');
+        } else if (inputText.includes('PEAK_SAMPLE')) {
+          for (const inputTokens of [950, 400, 950]) {
+            if (inputTokens === 400) out({ method: 'item/completed', params: { threadId, turnId, item: { id: 'boundary', type: 'contextCompaction' } } });
+            out({ method: 'thread/tokenUsage/updated', params: { threadId, turnId, responseId: `sample${inputTokens}`,
+              tokenUsage: { last: { inputTokens, outputTokens: 0 }, modelContextWindow: 1000 } } });
+          }
+        } else if (inputText.includes('METER_SAMPLE')) {
+          for (const n of [1, 3, 2, 1]) {
+            const last = { inputTokens: 100*n, cachedInputTokens: n*20, outputTokens: 10*n, reasoningOutputTokens: n, totalTokens: 110*n };
+            const total = Object.fromEntries(Object.entries(last).map(([k,v]) => [k, v*(n+1)/2]));
+            const sample = { method: 'thread/tokenUsage/updated', params: { threadId, turnId, tokenUsage: { last, total, modelContextWindow: 1000 } } };
+            out(sample);
+            if (n === 2) out(sample);
+          }
+          for (let i = 0; i < 500; i++) {
+            const item = { type: 'commandExecution', id: `op_${i}`, command: 'echo test' };
+            out({ method: 'item/started', params: { threadId, turnId, item } });
+            out({ method: 'item/completed', params: { threadId, turnId, item: { ...item, exitCode: 0, status: 'completed' } } });
+          }
+        } else out({
           method: 'thread/tokenUsage/updated',
           params: {
             threadId,

@@ -67,6 +67,8 @@ import {
   renderScopedTokensList,
   renderScopesKanban,
   renderSoulProfileEditor,
+  formatRunCost,
+  formatCompactSpend,
   renderSpendBreakdown,
   renderVisualReplyCard,
   renderWorktreesList,
@@ -4311,6 +4313,17 @@ test('An agent with only a lifetime cap gets one meter, and a zero daily limit d
     by_agent: [{ agent_id: 'echo', runs: 1, spent_usd: 1, daily_budget_usd: 0 }],
   });
   assert.doesNotMatch(panel, /\$0\.00 daily cap|<progress/);
+});
+
+test('Known spend labels distinguish missing prices, provider zero and estimates', () => {
+  const usage = { turns: 1, total_cost_usd: 0, by_agent: [{ agent_id: 'a', turns: 1, cost_usd: 0 }] };
+  assert.match(formatCompactSpend(usage), /Known spend \$0\.00/);
+  assert.match(renderSpendBreakdown(usage), /Known spend <strong>\$0\.00/);
+  assert.equal(formatRunCost({ cost_usd: 0, accounting: { cost: { source: 'unknown', usd: null } } }), 'Cost unknown');
+  assert.equal(formatRunCost({ costUsd: null, costSource: 'unknown' }), 'Cost unknown');
+  assert.equal(formatRunCost({ cost_usd: 0, cost_source: 'provider' }), '$0.00');
+  assert.equal(formatRunCost({ cost_usd: 0 }), '');
+  assert.equal(formatRunCost({ costUsd: 0.01, costSource: 'estimate' }), '≈$0.01');
 });
 
 test('Usage separates workspace spend from daily and lifetime limits without inventing global totals', () => {

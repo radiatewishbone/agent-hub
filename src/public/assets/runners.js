@@ -7,7 +7,7 @@ import { t, tn } from './i18n.js';
 import { iconSvg } from './icons.js';
 import { escHtml as esc, renderMarkdown } from './markdown.js';
 import { isTold, qaHead, qaTold, toldKept, wantsHtml } from './open-sessions-ui.js';
-import { agentHueClass, APPROVAL_LABELS, approvalAsk, approvalDeadline, approvalTitle, approvalWants, asksTitle, asksYou, avatar, CHAT_ONLY_TIP, formatRelativeTime, HUB_TOOLS_TIP, joinNames, memoryAuthor, noteText, stepName, PROVIDER_NAMES, renderRoomStage, renderStructuredToolCards, rosterStatusLabel, SEAL, staysOpen, stepLine, waitingLabel } from './views.js';
+import { agentHueClass, APPROVAL_LABELS, approvalAsk, approvalDeadline, approvalTitle, approvalWants, asksTitle, asksYou, avatar, CHAT_ONLY_TIP, formatRelativeTime, formatRunCost, HUB_TOOLS_TIP, joinNames, memoryAuthor, noteText, stepName, PROVIDER_NAMES, renderRoomStage, renderStructuredToolCards, rosterStatusLabel, SEAL, staysOpen, stepLine, waitingLabel } from './views.js';
 import { readyToCall, shortName } from './ux.js';
 import { bindRecentFolders, refreshRecentFolders, rememberWorkingFolder } from './recent-folders.js';
 
@@ -489,7 +489,7 @@ const RUN_EVENT_HANDLERS = {
     if (ev.autoCompactedAt && !run.usage_live?.autoCompactedAt && visibleRuns().includes(run)) {
       showToast(`@${run.agent} · #${run.channel} · ${t('Automatically compacted by provider')}`, 'info', 4500);
     }
-    run.usage_live = { ...ev, costUsd: ev.costUsd ?? ev.cost_usd ?? 0 };
+    run.usage_live = { ...ev, costUsd: ev.costUsd ?? ev.cost_usd ?? null };
     patchCard(ev.run_id);
     notifyRunnerChange();
     return false;
@@ -939,7 +939,7 @@ function cardHtml(run) {
   const context = simple ? null : contextReading(run.usage_live);
   if (context) metaParts.push(`${context.kind} ${context.label}`);
   if (run.usage_live?.autoCompactedAt && !simple) metaParts.push(t('Automatically compacted'));
-  if (run.usage_live?.costUsd >= 0.0001) metaParts.push(`$${Number(run.usage_live.costUsd).toFixed(run.usage_live.costUsd < 0.01 ? 4 : 2)}`);
+  metaParts.push(formatRunCost(run.usage_live));
   const text = run.text ? renderMarkdown(run.text, knownAgents()) : '';
   const step = (run.activity || []).at(-1);
   const now = run.status === 'awaiting_approval' || (run.text && step?.status !== 'running') ? '' : `<p class="run-thinking">${step ? esc(stepLine(step)) : t('Thinking…')}</p>`;

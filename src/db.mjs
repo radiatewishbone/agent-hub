@@ -1062,9 +1062,15 @@ export class HubDB {
     const maxKeep = clampLimit(keep, 500, 5000, 20);
     const maxBlobs = clampLimit(keepBlobs, 100, maxKeep, 10);
     let deleted = 0, trimmed = 0;
+    // HubDB can prune before RunnerStore gets to settle an interrupted run.
+    // Never retire its only observations in the gap between those two opens.
+    const protect = this.hasTable('runner_meter') && this.hasTable('runner_budget_receipts') && this.hasColumn('runner_runs','execution_at')
+      ? `AND NOT (execution_at IS NOT NULL AND (accounting_json IS NOT NULL OR EXISTS
+          (SELECT 1 FROM runner_meter WHERE run_id=runner_runs.id)) AND NOT EXISTS
+          (SELECT 1 FROM runner_budget_receipts WHERE run_id=runner_runs.id))` : '';
     const oldStmt = this.db.prepare(
       `SELECT id FROM runner_runs WHERE status NOT IN ('queued', 'running', 'awaiting_approval')
-        ${this.hasTable('runner_approvals') ? "AND id NOT IN (SELECT run_id FROM runner_approvals WHERE status = 'pending')" : ''} ORDER BY started_at DESC, rowid DESC LIMIT -1 OFFSET ?`,
+        ${protect} ${this.hasTable('runner_approvals') ? "AND id NOT IN (SELECT run_id FROM runner_approvals WHERE status = 'pending')" : ''} ORDER BY started_at DESC, rowid DESC LIMIT -1 OFFSET ?`,
     );
     try {
       const oldIds = oldStmt.all(maxKeep).map((r) => r.id);

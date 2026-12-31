@@ -1,4 +1,5 @@
 // SQLite persistence for managed agents (additive tables only; backward-compatible with older hubs).
+import { Telemetry } from './telemetry.mjs';
 import crypto from 'node:crypto';
 import { nowIso } from '../config.mjs';
 import { buildSafeFtsQuery, searchTerms } from '../db.mjs';
@@ -7,7 +8,8 @@ const MAX_EVENT_BYTES = 128 * 1024;
 const MAX_APPROVAL_BYTES = 2 * 1024 * 1024;
 const RUN_COLS = [
   "id, agent_id, instance_uid, channel, trigger_seq, reply_seq, status, hop, session_id, model, ",
-  "error_kind, cost_usd, input_tokens, output_tokens, cached_tokens, context_used, context_window, ",
+  "error_kind, cost_usd, json_extract(accounting_json, '$.cost.source') AS cost_source, input_tokens, output_tokens, cached_tokens, context_used, context_window, ",
+  "completed_at, block_code, received_at, queued_at, eligible_at, execution_at, first_response_at, published_at, provider, adapter_version, ",
   "checkpoint_before, checkpoint_after, error, started_at, ended_at, followup, joined_run, ",
   "CASE WHEN diff_json != '' THEN 1 ELSE 0 END AS has_diff, ",
   "CASE WHEN output_json != '' THEN 1 ELSE 0 END AS has_output, ",
@@ -16,6 +18,7 @@ const RUN_COLS = [
 const JOB_COLS =
   'id, name, command, args_json, cwd, restart_policy, interval_sec, auto_start, status, pid, last_exit_code, restart_count, last_started_at, last_stopped_at, created_by, created_at, updated_at';
 const RUN_PATCH_COLS = [
+  'completed_at', 'block_code', 'accounting_json', 'eligible_at', 'execution_at', 'first_response_at', 'published_at', 'adapter_version', 'executor',
   'reply_seq', 'status', 'session_id', 'cost_usd', 'error', 'ended_at', 'diff_json', 'output_json',
   'input_tokens', 'output_tokens', 'cached_tokens', 'context_used', 'context_window', 'timeline_json',
   'checkpoint_before', 'checkpoint_after', 'model', 'error_kind', 'cwd', 'followup', 'joined_run',
@@ -29,6 +32,7 @@ const USAGE_AGG =
   'COALESCE(SUM(cost_usd), 0) AS spent_usd, SUM(runs) AS runs, COALESCE(SUM(input_tokens), 0) AS input_tokens, COALESCE(SUM(output_tokens), 0) AS output_tokens';
 
 const EXTRA_COLUMNS = [
+  ['runner_runs', ['completed_at', 'block_code', 'received_at', 'queued_at', 'eligible_at', 'execution_at', 'first_response_at', 'published_at', 'accounting_json', 'provider', 'adapter_version', 'executor'], 'TEXT'],
   ['runner_sessions', ['reported_context_json', 'context_reading_json', 'context_revision'], "TEXT NOT NULL DEFAULT ''"],
   ['runner_runs', ['instance_uid', 'diff_json', 'output_json', 'timeline_json', 'checkpoint_before', 'checkpoint_after', 'model', 'error_kind', 'cwd'], "TEXT NOT NULL DEFAULT ''"],
   // A message that came while its agent was busy: what became of it (waiting, handed, read, late), and the run that took it in.
@@ -128,6 +132,17 @@ export class RunnerStore {
     this.hub = hubDb;
     this.db = hubDb.db;
     this.migrate();
+    this.telemetry = new Telemetry(this.db);
+    this.db.exec(`CREATE INDEX IF NOT EXISTS runs_history ON runner_runs(channel, trigger_seq);
+      CREATE INDEX IF NOT EXISTS runs_agent_history ON runner_runs(agent_id, channel)`);
+    if (!this.hub.recordRunnerUsage) return;
+    // Only recover v2 runs with actual samples. Never infer a historical budget.
+    for (const row of this.#all(`SELECT * FROM runner_runs WHERE execution_at IS NOT NULL AND ended_at IS NOT NULL
+        AND NOT EXISTS (SELECT 1 FROM runner_budget_receipts WHERE run_id=runner_runs.id)
+        AND (accounting_json IS NOT NULL OR EXISTS (SELECT 1 FROM runner_meter WHERE run_id=runner_runs.id))`)) {
+      const summary = row.accounting_json ? JSON.parse(row.accounting_json) : this.telemetry.summary(row.id);
+      this.settle(row, summary, row.status === 'done');
+    }
   }
 
   #get(sql, ...p) { return this.db.prepare(sql).get(...p); }
@@ -344,17 +359,51 @@ export class RunnerStore {
 
   // ---------------- Runs & telemetry ----------------
 
-  createRun({ agent_id, instance_uid = '', channel, trigger_seq, hop, followup = '', outside = false }) {
+  settle(run, summary, ok) {
+    const { id, channel, agent_id, provider, model } = run;
+    const metrics = { input_tokens: summary.input ?? 0, output_tokens: summary.output ?? 0, cost_usd: summary.cost.usd ?? 0 };
+    this.updateRun(id, { ...metrics, cached_tokens: summary.cached ?? 0, accounting_json: JSON.stringify(summary) });
+    return this.hub.recordRunnerUsage?.({ run_id: id, agent_id, provider, model, ...metrics, turn_ok: ok,
+      workspace_id: this.hub.getChannel(channel)?.workspace_id || 'default' });
+  }
+
+  createRun({ agent_id, instance_uid = '', channel, trigger_seq, hop, provider = null, received_at = null, rejected = false, followup = '', outside = false }) {
     const id = `run_${crypto.randomUUID().slice(0, 12)}`;
     this.#insert('runner_runs', {
-      id, agent_id, instance_uid, channel, trigger_seq: trigger_seq ?? null, status: 'queued', hop: hop || 0, started_at: nowIso(), followup, outside: outside ? 1 : 0,
+      id, agent_id, instance_uid, channel, provider, received_at, queued_at: rejected ? null : new Date().toISOString(), trigger_seq: trigger_seq ?? null, status: 'queued', hop: hop || 0, started_at: nowIso(), followup, outside: outside ? 1 : 0,
     });
     return this.getRun(id);
   }
 
   updateRun(id, patch) {
+    if (patch.ended_at) patch.completed_at = new Date().toISOString();
     this.#patchRow('runner_runs', id, RUN_PATCH_COLS, patch);
     return this.getRun(id);
+  }
+
+  history({ agent = '', channel = '', before = Number.MAX_SAFE_INTEGER, trigger = null, limit = 50 } = {}) {
+    const args = [before];
+    let where = 'rowid < ?';
+    if (agent) { where += ' AND agent_id=?'; args.push(agent); }
+    if (channel) { where += ' AND channel=?'; args.push(channel); }
+    if (trigger) { where += ' AND trigger_seq=?'; args.push(trigger); }
+    return this.#all(`SELECT rowid AS cursor, id, agent_id, channel, provider, trigger_seq, reply_seq, status,
+      received_at, queued_at, eligible_at, execution_at, first_response_at, published_at, ended_at, completed_at,
+      block_code, error_kind, model, adapter_version, executor, session_id, input_tokens, output_tokens, cost_usd, accounting_json FROM runner_runs WHERE ${where} ORDER BY rowid DESC LIMIT ?`,
+      ...args, limit).map(({accounting_json, ...r})=>({ ...r, accounting: parse(accounting_json, null) }));
+  }
+
+  totals(bySession = false) {
+    const fields = ['input','output','cached','uncached','created','reasoning','calls','tools','compactions','cost.usd'];
+    const sums = fields.map(k=>`SUM(json_extract(accounting_json,'$.${k}')) AS ${k.split('.').at(-1)}`).join(',');
+    return this.#all(`SELECT agent_id,provider, ${bySession ? 'session_id,' : ''} COUNT(*) runs, COUNT(accounting_json) metered,
+      COUNT(CASE WHEN json_extract(accounting_json,'$.coverage')='observed' THEN 1 END) observed,
+      COUNT(json_extract(accounting_json,'$.cost.usd')) priced,
+      SUM(CASE WHEN json_extract(accounting_json,'$.cost.source')='provider' THEN json_extract(accounting_json,'$.cost.usd') END) reported,
+      SUM(CASE WHEN json_extract(accounting_json,'$.cost.source')='estimate' THEN json_extract(accounting_json,'$.cost.usd') END) estimated,
+      MAX(json_extract(accounting_json,'$.peak.pct')) peak, ${sums}
+      FROM runner_runs WHERE accounting_json IS NOT NULL OR (received_at IS NULL AND queued_at IS NULL AND ended_at IS NOT NULL)
+      GROUP BY agent_id,provider ${bySession ? ',session_id' : ''} ORDER BY agent_id`);
   }
 
   getRun(id) { return this.#get(`SELECT ${RUN_COLS} FROM runner_runs WHERE id = ?`, id) || null; }

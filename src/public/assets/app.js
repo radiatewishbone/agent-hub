@@ -1,3 +1,4 @@
+import { openPerformance, watchPerformance } from './performance.js';
 import { accountApps, createAccountPanel, sunrise } from './accounts.js';
 import { channelContext } from './context-usage.js';
 import {
@@ -937,7 +938,9 @@ function syncActorSession() {
   const actor = currentActor();
   const isTeammate = isTeammateSession();
   document.documentElement.dataset.actorRole = isTeammate ? 'teammate' : 'owner'; // app.css hides [data-owner-only] from teammates
+  for (const btn of document.querySelectorAll('#performanceBtn, #usagePerformanceBtn')) btn.disabled = isTeammate;
   if (isTeammate) {
+    $('performanceDialog')?.close();
     $('changesDialog')?.close();
     $('pullsDialog')?.close();
     if ($('threadsDialog')?.open) { $('compareReviewDialog')?.close(); $('threadsDialog').close(); }
@@ -2347,12 +2350,13 @@ function syncSpendPill() {
   if (!show) return;
   const fmt = (n) => (n >= 100 ? `$${Math.round(n)}` : n >= 10 ? `$${n.toFixed(1)}` : `$${n.toFixed(2)}`);
   const pct = totalCap > 0 ? (todayUsd / totalCap) * 100 : 0;
-  setText('spendPillText', totalCap > 0 ? `${fmt(todayUsd)} / ${fmt(totalCap)}` : fmt(todayUsd));
+  setText('spendPillText', `${t('Known spend')} ${fmt(todayUsd)}${totalCap > 0 ? ` / ${fmt(totalCap)}` : ''}`);
   btn.classList.toggle('is-warn', !anyPaused && pct >= 80 && pct < 100);
   btn.classList.toggle('is-crit', anyPaused || pct >= 100);
   btn.title = totalCap > 0
     ? t('Spent today: {amount} of the {cap} daily cap ({pct}%)', { amount: fmt(todayUsd), cap: fmt(totalCap), pct: Math.round(pct) })
     : t('Spent today: {amount}', { amount: fmt(todayUsd) });
+  btn.title += ' · ' + t('Includes estimates. Excludes unknown costs.');
 }
 
 function syncStopAllPill() {
@@ -7331,6 +7335,7 @@ function connectSSE() {
   const es = new EventSource(query.size ? `/events?${query}` : '/events');
   state.es = es;
   attachRunnerSSE(es);
+  watchPerformance(es, () => state.uiHash);
   talk.listen(es);
 
   const notifyOnce = (key, kind, payload, onOpen) => {
@@ -10047,6 +10052,9 @@ function buildPaletteItems(query) {
       ] : []),
       ...(!isTeammate ? [{ group: 'Tools', icon: 'panelRight', label: t('Diff or terminal beside the chat'), shortcut: formatKeyCombo('mod+\\'), keywords: 'split view two panes', run: () => toggleSplitView() }] : []),
       { group: 'Tools', icon: 'dollar', label: t('Usage'), meta: formatCompactSpend(state.usageData), keywords: 'spend tokens budget cost dollar', run: () => openUsageDialog() },
+      ...(document.documentElement.dataset.actorRole === 'owner' ? [
+        { group: 'Tools', icon: 'dollar', label: t('Performance'), keywords: 'queue model capacity tokens telemetry', run: openPerformance },
+      ] : []),
       ...(!isTeammate ? [
         { group: 'Tools', icon: 'key', label: t('Secrets'), keywords: 'vault api keys keychain credentials', run: () => { switchView('findings'); setLedgerTab('secrets'); } },
         { group: 'Tools', icon: 'activity', label: t('MCP Inspector'), shortcut: formatKeyCombo('mod+shift+l'), keywords: 'tool calls trace latency', run: () => openInspectorDialog() },
@@ -10889,6 +10897,8 @@ function bindEvents() {
     const info = state.aboutInfo || (await loadAboutInfo({ allowHealthFallback: false })) || { version: state.serverVersion };
     await copyToClipboard(buildAboutDiagnosticsMarkdown(info), t('Sanitized diagnostics copied'));
   });
+  onClick('performanceBtn', openPerformance);
+  onClick('usagePerformanceBtn', openPerformance);
   onClick('aboutOpenUsageBtn', () => openUsageDialog());
   onClick('agentsSpendBadge', () => openUsageDialog());
   onClick('spendPillBtn', () => openUsageDialog());

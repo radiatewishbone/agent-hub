@@ -13,6 +13,7 @@
   <link rel="icon" type="image/png" sizes="192x192" href="/assets/app-icon-192.png" />
   <link rel="apple-touch-icon" href="/assets/app-icon-192.png" />
   <link rel="stylesheet" href="/assets/app.css" />
+  <link rel="stylesheet" href="/assets/performance.css" />
   <script src="/assets/looks-boot.js"></script>
 </head>
 <body>
@@ -125,6 +126,7 @@
           <span data-icon="sparkles"></span>
           <span>Workflows</span>
         </button>
+        <button type="button" id="performanceBtn" disabled data-owner-only="1" aria-haspopup="dialog" class="btn-secondary btn-sm full-width workflows-btn"><span data-icon="activity"></span><span>Performance</span></button>
         <button type="button" id="agentsBtn" data-owner-only="1" class="btn-secondary btn-sm full-width agents-btn hidden" title="Run AI assistants inside Utazora">
           <span data-icon="bot"></span>
           <span id="agentsBtnLabel">Agents</span>
@@ -191,7 +193,7 @@
           </button>
 
           <button type="button" id="spendPillBtn" class="topbar-stat-pill spend-pill hidden" title="Spent today. Click for usage and limits." aria-label="Usage and spending limits">
-            <span id="spendPillText">$0.00</span>
+            <span id="spendPillText">—</span>
           </button>
 
           <button type="button" id="ramPillBtn" class="topbar-stat-pill ram-pill hidden" title="Memory use on this computer (/ram)" aria-label="Open RAM Guard">
@@ -1508,7 +1510,7 @@
             <h2 id="agentsTitle">Agents</h2>
             <button type="button" id="agentsSpendBadge" class="spend-summary-pill" title="Usage and spending limits">
               <span data-icon="dollar"></span>
-              <span id="agentsSpendText">$0.00 · 0 tok</span>
+              <span id="agentsSpendText">—</span>
             </button>
           </div>
           <p class="modal-desc tight">These run inside Utazora. @mention one in a room to start it.</p>
@@ -2177,6 +2179,34 @@
   </dialog>
 
   <!-- USAGE AND SPENDING LIMITS (v2.3) -->
+  <dialog id="performanceDialog" aria-labelledby="performanceTitle" data-owner-only="1">
+    <header class="pf-head">
+      <h2 id="performanceTitle">Performance</h2>
+      <span id="pfSync" role="status"></span>
+      <button type="button" class="btn-secondary btn-xs" id="pfRefresh">Refresh</button>
+      <button type="button" class="btn-secondary btn-xs" id="pfClose" autofocus>Close</button>
+    </header>
+    <div class="pf-body">
+      <div id="pfWarning"></div>
+      <section aria-label="Execution capacity" id="pfLive"></section>
+      <section>
+        <div class="pf-controls">
+          <h3>Usage</h3>
+          <select aria-label="Filter by agent" id="pfAgent"><option value="">All agents</option></select>
+          <select aria-label="Group usage by" id="pfGroup"><option value="agent">By agent</option><option value="session">By session</option></select>
+          <select aria-label="Sort usage by" id="pfSort"><option value="input">Most input</option><option value="usd">Highest cost</option><option value="tools">Most tools</option><option value="peak">Highest peak</option></select>
+        </div>
+        <div id="pfUsage"></div>
+      </section>
+      <section>
+        <h3>Execution history</h3>
+        <div id="pfHistory"></div>
+        <button type="button" id="pfOlder" class="btn-secondary btn-xs" hidden>Older runs</button>
+      </section>
+      <details><summary>Runtime &amp; accounting</summary><div id="pfBuild"></div></details>
+    </div>
+  </dialog>
+
   <dialog id="usageDialog" class="modal-dialog modal-wide" aria-labelledby="usageDialogTitle">
     <div class="modal-card usage-dialog-card">
       <div class="modal-head">
@@ -2185,6 +2215,7 @@
           <p class="modal-desc tight">Spending counts the turns in this session. Agent limits apply across all sessions. Plan limits are what each AI’s own tool last reported.</p>
         </div>
         <div class="panel-head-actions">
+          <button type="button" id="usagePerformanceBtn" disabled aria-haspopup="dialog" data-owner-only="1" class="btn-secondary btn-xs">Performance</button>
           <button type="button" id="refreshUsageBtn" class="btn-secondary btn-xs" title="Refresh usage">
             <span data-icon="refresh"></span>
             <span>Refresh</span>
@@ -2194,6 +2225,7 @@
           </button>
         </div>
       </div>
+      <p class="pf-note">Known spend and budget limits include reported costs, estimates and older records. Unpriced usage is excluded.</p>
       <div id="usageDialogBody" class="usage-dialog-body"></div>
     </div>
   </dialog>

@@ -95,7 +95,7 @@ export class AcpSession extends StdioSession {
     const model = this.activeModel || this.config.model || '';
     const opts = this.#pricingOpts();
     return {
-      ok, resultText: this.turnText, costUsd: estimateTurnCost(model, usage, opts), usage,
+      ok, resultText: this.turnText, costUsd: estimateTurnCost(model, usage, opts), usage, usageSource: 'acp-summary',
       lastStepUsage: this.lastUsage,
       ...(includeCtx ? {
         contextUsed: this.windowSample?.used, contextKind: this.windowSample ? 'window' : 'input',

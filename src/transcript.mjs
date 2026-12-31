@@ -30,7 +30,7 @@ function parse(value) {
 
 // Only deliberately selected, portable fields leave the room. Never spread
 // message metadata, tool inputs, private thinking or provider sessions.
-function message(row, includes, outputFor) {
+function message(row, includes, outputFor, meter) {
   const meta = parse(row.meta_json);
   const record = {
     seq: row.seq, sender: row.sender, type: row.kind, subject: row.subject || undefined,
@@ -77,6 +77,25 @@ function message(row, includes, outputFor) {
       cached_tokens: usage.cachedTokens, cost_usd: meta.cost_usd ?? usage.costUsd };
     record.usage = Object.fromEntries(Object.entries(fields).filter(([, v]) => Number.isFinite(v)));
   }
+  if (str(meta.run_id) && (meter || includes.usage)) {
+    const rowData = meter?.get(meta.run_id, row.seq, row.channel, row.sender);
+    if (includes.usage) record.executor = rowData?.executor ?? null;
+    if (rowData?.accounting_json) {
+      const a = parse(rowData.accounting_json);
+      if (includes.tools) record.tool_coverage = { count: a.tools, families: a.families,
+        shown: record.tools.length, truncated: record.tools.length < a.tools };
+      if (includes.usage) {
+        const usage = { ...a };
+        delete usage.clientModels;
+        delete usage.families;
+        delete usage.tools;
+        for (const [field, value] of Object.entries({ input_tokens: a.input, output_tokens: a.output, cached_tokens: a.cached, cost_usd: a.cost?.usd })) {
+          if (value == null) delete record.usage[field];
+        }
+        record.accounting = { ...usage, adapter: rowData.adapter_version };
+      }
+    } else if (record.usage) record.accounting = { coverage: 'legacy-unknown' };
+  }
   return record;
 }
 
@@ -101,6 +120,7 @@ function markdownHeader(h) {
 - Messages: ${h.message_count}
 - Participants: ${h.participants.length}
 - Options: ${enabled}
+- Exporting server: ${inline(h.implementation?.server || "unknown")} · build ${inline(h.implementation?.build || "unknown")} · accounting v${h.implementation?.accounting || "?"}
 
 ## Participants
 
@@ -127,6 +147,9 @@ function markdown(m) {
   for (const tool of m.tools || []) text += '\nTool\n\n' + block([tool.name, tool.status, tool.summary, tool.output].filter(Boolean).join('\n'));
   for (const c of m.command_output || []) text += '\nCommand output\n\n' + block([c.timestamp, c.tool, c.stream, c.text].filter(Boolean).join('\n'));
   if (m.output_truncated) text += '\nCommand output truncated at source.\n';
+  if (m.tool_coverage) text += `- Tool executions: ${m.tool_coverage.count}; shown: ${m.tool_coverage.shown}\n`;
+  if ('executor' in m) text += `- Executor: ${inline(m.executor || 'unknown')}\n`;
+  if (m.accounting) text += `- Coverage: ${m.accounting.coverage}; calls: ${m.accounting.calls ?? 'unknown'}; cost: ${m.accounting.cost?.source ?? 'unknown'}\n`;
   const usage = Object.entries(m.usage || {}).map(([key, value]) => key === 'cost_usd' ? '$' + value + ' USD' : value + ' ' + key.replace('_', ' '));
   if (usage.length) text += '\n**Usage** ' + usage.join(' · ') + '\n';
   return text;
@@ -142,11 +165,11 @@ function markdownReport(report) {
   ].join('\n');
 }
 
-async function* render(header, rows, outputFor, json, privacy) {
+async function* render(header, rows, outputFor, json, privacy, meter) {
   yield json ? JSON.stringify(header).slice(0, -1) + ',"messages":[\n' : markdownHeader(header);
   let count = 0;
   for (const row of rows) {
-    const m = privacy.message(message(row, header.includes, outputFor));
+    const m = privacy.message(message(row, header.includes, outputFor, meter));
     yield json ? (count ? ',\n' : '') + JSON.stringify(m) : markdown(m);
     if (++count % 64 === 0) await setImmediate();
   }
@@ -154,7 +177,7 @@ async function* render(header, rows, outputFor, json, privacy) {
   yield json ? '\n],"redaction":' + JSON.stringify(privacy.report) + '}\n' : markdownReport(privacy.report);
 }
 
-export async function exportTranscript(db, c, headers) {
+export async function exportTranscript(db, c, headers, implementation) {
   const { sp, boundAgent, res } = c;
   const channel = sp.get('channel');
   const format = sp.get('format') ?? 'md';
@@ -186,7 +209,7 @@ export async function exportTranscript(db, c, headers) {
         max(CASE WHEN json_valid(m.meta_json) THEN json_extract(m.meta_json, '$.human_teammate') = 1 END) AS teammate
       FROM messages m WHERE ${where} GROUP BY m.sender ORDER BY min(m.seq)`).all(params);
     const header = {
-      schema: 'agent-hub/channel-transcript/v1', channel, workspace: workspace.name, workspace_id: workspace.id,
+      implementation: { ...implementation, role: 'exporter' }, schema: 'agent-hub/channel-transcript/v1', channel, workspace: workspace.name, workspace_id: workspace.id,
       exported_at: new Date().toISOString(), message_count: people.reduce((n, p) => n + p.n, 0),
       participant_count: people.length,
       participants: people.map(({ sender: id, teammate }) => ({
@@ -210,7 +233,11 @@ export async function exportTranscript(db, c, headers) {
       'Content-Type': (json ? 'application/json' : 'text/markdown') + '; charset=utf-8',
       'Content-Disposition': `attachment; filename="agent-hub-${filename}-${stamp}.${format}"`,
     });
-    await pipeline(render(header, rows.iterate(params), outputFor, json, privacy), res);
+    const columns = (includes.usage || includes.tools) && reader.prepare("PRAGMA table_info('runner_runs')").all().map(c => c.name);
+    const meter = columns && columns.includes('accounting_json')
+      ? reader.prepare(`SELECT accounting_json,adapter_version${columns.includes('executor') ? ',executor' : ''}
+          FROM runner_runs WHERE id=? AND reply_seq=? AND channel=? AND agent_id=?`) : null;
+    await pipeline(render(header, rows.iterate(params), outputFor, json, privacy, meter), res);
   } catch (err) {
     if (!res.headersSent) throw err;
     res.destroy();

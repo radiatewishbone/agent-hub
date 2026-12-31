@@ -1,6 +1,7 @@
 // Codex app-server adapter: one long-lived `codex app-server --stdio` JSON-RPC v2 session.
 import { planOf, readCodexLimits } from '../plan-limits.mjs';
 import { estimateTurnCost, resolveContextWindow } from '../presets.mjs';
+import { usageWatermark } from '../telemetry.mjs';
 import { isInsideDir } from '../workspace.mjs';
 import { StdioSession, codexMcpFlags, emitToolResult, emitUsageEvent, normalizePlanItems, toolDuration } from './shared.mjs';
 import { summarizeToolInput } from './summaries.mjs';
@@ -45,6 +46,8 @@ export class CodexAppServerSession extends StdioSession {
     this.lastTurnDiff = '';
     this.lastUsage = null;
     this.lastStepUsage = null;
+    this.responseIds = new Set();
+    this.watermark = 0;
     this.reportedContext = opts.resumeContext || null;
     this.earlyNotifications = null;
     this.turnReady = false;
@@ -73,7 +76,7 @@ export class CodexAppServerSession extends StdioSession {
     const model = this.activeModel || this.config.model || '';
     return {
       ok, resultText: this.turnText, ...(ok ? this.#answer() : {}), costUsd: estimateTurnCost(model, this.lastUsage, { provider: 'codex' }),
-      usage: this.lastUsage, lastStepUsage: this.lastStepUsage,
+      usage: this.lastUsage, metered: true, lastStepUsage: this.lastStepUsage,
       ...resolveContextWindow(model, { provider: 'codex' }, this.modelContextWindow),
       model, sessionId: this.sessionId, diff: this.lastTurnDiff, error, denials: [],
     };
@@ -105,6 +108,9 @@ export class CodexAppServerSession extends StdioSession {
     this.lastTurnDiff = '';
     this.lastUsage = null;
     this.lastStepUsage = null;
+    this.responseIds.clear();
+    this.watermark = 0;
+    this.childThreads = new Set();
     this.compactionItems = new Set();
     this.legacyCompacted = false;
     this.earlyNotifications = null;
@@ -308,7 +314,8 @@ export class CodexAppServerSession extends StdioSession {
       if (said) this.emit('limits', said);
       return;
     }
-    if ((params.threadId && params.threadId !== this.sessionId) || (params.thread?.id && params.thread.id !== this.sessionId)) return;
+    const other = (params.threadId && params.threadId !== this.sessionId) || (params.thread?.id && params.thread.id !== this.sessionId);
+    if (other && method !== 'thread/tokenUsage/updated') return;
     if (!['warning', 'configWarning', 'error'].includes(method)) {
       if (!this.busy || !this.threadReady) return;
       if (this.earlyNotifications) {
@@ -316,6 +323,17 @@ export class CodexAppServerSession extends StdioSession {
         return;
       }
       if (!this.turnReady) return;
+    }
+    if (other) {
+      // A spawned thread may share this app-server connection. Attribute
+      // numeric samples only while its parent is active, never its context.
+      if (this.activeTurnId && params.turnId && this.childThreads.has(params.threadId) &&
+          (!params.thread?.id || params.thread.id === params.threadId)) {
+        this.emit('response_usage', { source: 'codex-child', child: params.threadId, turn: params.turnId,
+          model: params.model || params.thread?.model || params.tokenUsage?.model, usage: params.tokenUsage?.last,
+          total: params.tokenUsage?.total, id: params.responseId || params.tokenUsage?.responseId });
+      }
+      return;
     }
     if (method === 'turn/started' && !this.activeTurnId) this.activeTurnId = params.turn?.id || params.turnId;
     if ((params.turnId && params.turnId !== this.activeTurnId) || (params.turn?.id && params.turn.id !== this.activeTurnId)) return;
@@ -363,6 +381,7 @@ export class CodexAppServerSession extends StdioSession {
           if (Array.isArray(item.changes)) this.itemFiles.set(item.id, item.changes);
           emitTool('file_change', { paths: (item.changes || []).map((c) => c.path).filter(Boolean) });
         } else if (item.type === 'mcpToolCall') emitTool(item.server ? `mcp__${item.server}__${item.tool}` : String(item.tool || 'mcp'), item.arguments || {});
+        else if (item.type === 'collabAgentToolCall') emitTool(item.tool || 'collab', {});
         else if (item.type === 'webSearch') emitTool('WebSearch', { query: item.query || '' });
         return;
       }
@@ -391,6 +410,12 @@ export class CodexAppServerSession extends StdioSession {
         } else if (item.type === 'mcpToolCall') {
           const resText = String(item.error?.message || '') || (typeof item.result === 'string' ? item.result : item.result ? JSON.stringify(item.result) : '');
           emitToolResult(this, { id: item.id, ok: !item.error && item.status === 'completed', text: resText, durationMs });
+        } else if (item.type === 'collabAgentToolCall') {
+          if (item.tool === 'spawnAgent' && item.status === 'completed' && item.senderThreadId === this.sessionId &&
+              this.activeTurnId && params.turnId === this.activeTurnId && Array.isArray(item.receiverThreadIds)) {
+            for (const id of item.receiverThreadIds) if (typeof id === 'string' && id && id !== this.sessionId) this.childThreads.add(id);
+          }
+          this.emit('tool_result', { id: item.id, ok: item.status === 'completed', summary: item.tool, durationMs });
         } else if (item.type === 'webSearch') {
           this.emit('tool_result', { id: item.id, ok: item.status === 'completed', summary: String(item.query || '').slice(0, 300), durationMs });
         }
@@ -401,10 +426,21 @@ export class CodexAppServerSession extends StdioSession {
         if (this.lastTurnDiff) this.emit('diff', { diff: this.lastTurnDiff, source: 'codex-app-server' });
         return;
       case 'thread/tokenUsage/updated': {
+        if (!this.busy || (this.activeTurnId && params.turnId && params.turnId !== this.activeTurnId)) return;
         const usageModel = params.turn?.model || params.model || params.thread?.model || params.tokenUsage?.model || '';
+        const { last, total } = params.tokenUsage || {};
+        const id = params.responseId || params.tokenUsage?.responseId;
+        this.emit('response_usage', { source: 'codex-last', usage: last, total, id,
+          model: usageModel || this.activeModel || this.config.model, turn: params.turnId || this.activeTurnId });
+        // Late responses still contribute throughput, but cannot rewind context across a compaction.
+        if (typeof id === 'string' && id) {
+          if (this.responseIds.has(id)) return;
+          this.responseIds.add(id);
+        }
+        const counter = usageWatermark(total);
+        if (counter && counter <= this.watermark) return;
+        if (counter) this.watermark = counter;
         this.#setModel(usageModel);
-        // tokenUsage.total is cumulative for the thread. It isn't the last input.
-        const last = params.tokenUsage?.last;
         const input = last?.inputTokens ?? last?.input_tokens;
         if (Number.isSafeInteger(input) && input >= 0) this.lastUsage = this.lastStepUsage = last;
         const ctxWin = params.tokenUsage?.modelContextWindow ?? params.modelContextWindow;
@@ -412,7 +448,7 @@ export class CodexAppServerSession extends StdioSession {
           this.reportedContext = { sessionId: this.sessionId, model: this.activeModel, contextWindow: ctxWin };
           this.emit('session', { sessionId: this.sessionId, model: this.activeModel, reportedContext: this.reportedContext });
         }
-        emitUsageEvent(this, { model: this.activeModel || this.config.model || '', usage: this.lastStepUsage, pricingOpts: { provider: 'codex' }, contextWindow: this.modelContextWindow, includeReasoning: true });
+        emitUsageEvent(this, { model: this.activeModel || this.config.model || '', usage: this.lastStepUsage, pricingOpts: { provider: 'codex' }, contextWindow: this.modelContextWindow, includeReasoning: false });
         return;
       }
       case 'turn/completed':

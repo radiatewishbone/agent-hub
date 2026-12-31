@@ -61,7 +61,7 @@ export function emitToolResult(emitter, { id, ok, text = '', summary = text, dur
 
 export function emitUsageEvent(
   emitter,
-  { model, usage, costUsage = usage, pricingOpts = {}, contextWindow = 0, contextUsed, contextKind = 'input', additiveCache = false, includeReasoning = false },
+  { model, usage, pricingOpts = {}, costUsd = estimateTurnCost(model, usage, pricingOpts), contextWindow = 0, contextUsed, contextKind = 'input', additiveCache = false, includeReasoning = false },
 ) {
   if (!usage || typeof usage !== 'object') return;
   const inputTokens = Number(usage.inputTokens ?? usage.input_tokens ?? usage.prompt_tokens ?? 0);
@@ -73,7 +73,7 @@ export function emitUsageEvent(
     inputTokens, cachedTokens, outputTokens,
     contextKind, contextUsed: contextUsed ?? (additiveCache ? inputTokens + cachedTokens : inputTokens),
     ...resolveContextWindow(model, pricingOpts, contextWindow),
-    costUsd: estimateTurnCost(model, costUsage, pricingOpts),
+    costUsd,
     model,
   });
 }

@@ -135,9 +135,9 @@ export function renderUsagePanel(usage, { paused = false } = {}) {
   return `<details class="board-disclosure board-usage-collapsed" aria-label="${t('Cost and usage')}">
     <summary class="board-disclosure-head">
       <span class="board-disclosure-title">${escHtml(t('Cost & Usage ({n}d)', { n: days }))}</span>
-      <span class="mono-meta">${paused ? `${t('Agents paused')} · ` : ''}${escHtml(fmtUsdVal(totals.spent_usd))} · ${plural(totals.runs, 'run')}</span>
+      <span class="mono-meta">${paused ? `${t('Agents paused')} · ` : ''}${t('Known spend')} ${escHtml(fmtUsdVal(totals.spent_usd))} · ${plural(totals.runs, 'run')}</span>
     </summary>
-    <div class="board-disclosure-body">${kpisHtml}<div class="usage-agents">${agentRows}</div>${daysHtml}<p class="mono-meta">${t('All sessions. Days end at midnight UTC.')}</p></div>
+    <div class="board-disclosure-body">${kpisHtml}<p class="mono-meta">${t('Includes estimates. Excludes unknown costs.')}</p><div class="usage-agents">${agentRows}</div>${daysHtml}<p class="mono-meta">${t('All sessions. Days end at midnight UTC.')}</p></div>
   </details>`;
 }
 

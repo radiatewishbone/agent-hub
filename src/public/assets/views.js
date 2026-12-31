@@ -876,7 +876,9 @@ export function renderRosterList(
     const entry = entryOf(a);
     const { managed: m, reach, avail, managedAgent } = entry;
     const eid = escHtml(a.id);
-    const status = presence(a, m, reach, avail);
+    const current = presence(a, m, reach, avail);
+    const queued = owner && m?.state?.queue > 0 && m.state.status === 'idle' && !m.state.run_id && current !== 'auth_paused' && !BUSY_STATUSES.has(current);
+    const status = queued ? 'queued' : current;
     const authPaused = status === 'auth_paused';
     const removed = isRemovedAgent(a);
     const retired = isRetiredAgent(a);
@@ -886,6 +888,7 @@ export function renderRosterList(
     const pillHtml = removed || retired ? statusPill('offline', removed ? t('Removed') : t('Retired'), seenTip)
       : person ? statusPill(...personStatus(a), seenTip)
       : authPaused ? statusPill('auth_paused', AUTH_PAUSED_LABEL, AUTH_PAUSED_TIP)
+      : queued ? statusPill('queued', t('Queued · {n}', { n: m.state.queue }), t('Waiting for execution. See Performance.'))
       : rb ? statusPill(rb.cls, rb.label, rb.tip)
       : statusPill(status, rosterStatusLabel(status, uiMode),
         status === 'model_unavailable' ? t('The last run couldn’t use this model. Select an available model in Agents and retry.')
@@ -1714,12 +1717,11 @@ function renderCompareTelemetry(meta) {
   if (Number.isFinite(durMs) && durMs > 0) {
     pills.push(`<span class="compare-telemetry-pill is-latency" title="${t('Time taken')}">${iconSvg('clock')}<span>${escHtml(formatDur(durMs))}</span></span>`);
   }
-  const costUsd = Number(meta.cost_usd ?? meta.costUsd ?? 0);
+  const cost = formatRunCost(meta);
   const totalTok = Number(meta.total_tokens ?? (Number(meta.input_tokens ?? meta.usage?.input_tokens ?? 0) + Number(meta.output_tokens ?? meta.usage?.output_tokens ?? 0)));
-  const hasCost = Number.isFinite(costUsd) && costUsd >= 0.0001;
   const hasTok = Number.isFinite(totalTok) && totalTok > 0;
-  if (hasCost || hasTok) {
-    const parts = [hasCost ? `$${costUsd.toFixed(costUsd < 0.01 ? 4 : 2)}` : '', hasTok ? t('{n} tok', { n: fmtSpendTok(totalTok) }) : ''].filter(Boolean);
+  if (cost || hasTok) {
+    const parts = [cost, hasTok ? t('{n} tok', { n: fmtSpendTok(totalTok) }) : ''].filter(Boolean);
     pills.push(`<span class="compare-telemetry-pill is-cost" title="${t('Cost and tokens')}">${iconSvg('dollar')}<span>${escHtml(parts.join(' · '))}</span></span>`);
   }
   const diffAdded = Number(meta.diff_added ?? meta.additions ?? 0);
@@ -1862,13 +1864,15 @@ function renderRunMeta(meta, { uiMode = 'full' } = {}) {
   const timelineArr = Array.isArray(meta.timeline) ? meta.timeline : [];
   const timelineTools = timelineArr.filter((e) => e && (['tool', 'tool_start', 'tool_end'].includes(e.type) || (e.name && (!e.type || !NON_TOOL_TIMELINE_TYPES.has(String(e.type).toLowerCase())))));
   const structuredTools = timelineTools.length ? timelineTools : tools;
-  if (tools.length && !simple) parts.push(plural(tools.length, 'tool'));
+  const toolCount = Number.isSafeInteger(meta.accounting?.tools) ? meta.accounting.tools : structuredTools.length;
+  if (toolCount && !simple) parts.push(plural(toolCount, 'tool') + (toolCount > structuredTools.length ? ` · ${t('{n} shown', { n: structuredTools.length })}` : ''));
   if (meta.approvals && !simple) parts.push(plural(meta.approvals, 'approval'));
   if (meta.taint_guarded) parts.push(t('auto-approval off (not started by you)'));
   const diffLabel = meta.diff_files ? `${plural(meta.diff_files, 'file')} (+${Number(meta.diff_added || 0)} -${Number(meta.diff_deleted || 0)})` : '';
   if (diffLabel) parts.push(meta.diff_shared ? `${diffLabel} ${t('together with another AI')}` : diffLabel);
   if (meta.duration_ms && !(simple && meta.status === 'error')) parts.push(formatDur(meta.duration_ms));
-  if (meta.cost_usd >= 0.0001) parts.push(`$${Number(meta.cost_usd).toFixed(meta.cost_usd < 0.01 ? 4 : 2)}`);
+  const cost = formatRunCost(meta);
+  if (cost) parts.push(cost);
   const context = contextReading(meta);
   if (context && !simple) parts.push(`${context.kind} ${context.label}`);
   if (meta.usage_live?.autoCompactedAt && !simple) parts.push(t('Automatically compacted'));
@@ -2629,6 +2633,15 @@ export function renderWorktreesList({
   return `${emptyManagedCallout}${cards}`;
 }
 
+export function formatRunCost(meta) {
+  const cost = meta?.accounting?.cost;
+  const source = cost?.source ?? meta?.costSource ?? meta?.cost_source;
+  const usd = cost ? cost.usd : meta?.cost_usd ?? meta?.costUsd;
+  if (source === 'unknown' || (source && usd == null)) return t('Cost unknown');
+  if (!Number.isFinite(usd) || usd < 0 || (!source && !usd)) return '';
+  return (source === 'estimate' ? '≈' : '') + (usd > 0 && usd < 0.0001 ? '<$0.0001' : fmtSpendUsd(usd));
+}
+
 function fmtSpendUsd(v) {
   const n = Number(v || 0);
   return Number.isFinite(n) && n >= 0.0001 ? `$${n.toFixed(n < 0.01 ? 4 : 2)}` : '$0.00';
@@ -2641,11 +2654,11 @@ function fmtSpendTok(n) {
 }
 
 export function formatCompactSpend(usage) {
-  if (!usage || typeof usage !== 'object') return `$0.00 · ${t('{n} tok', { n: 0 })}`;
+  if (!usage || typeof usage !== 'object') return '—';
   const usd = Number(usage.total_cost_usd ?? usage.totals?.spent_usd ?? 0);
   const inTok = Number(usage.total_input_tokens ?? usage.totals?.input_tokens ?? 0);
   const outTok = Number(usage.total_output_tokens ?? usage.totals?.output_tokens ?? 0);
-  return `${fmtSpendUsd(usd)} · ${t('{n} tok', { n: fmtSpendTok(inTok + outTok) })}`;
+  return `${t('Known spend')} ${fmtSpendUsd(usd)} · ${t('{n} tok', { n: fmtSpendTok(inTok + outTok) })}`;
 }
 
 function renderAgentLimits(a) {
@@ -2687,7 +2700,7 @@ export function renderSpendBreakdown(usage, periods = null) {
   const byAgent = Array.isArray(usage.by_agent) ? usage.by_agent : [];
   const byModel = Array.isArray(usage.by_model) ? usage.by_model : [];
 
-  const kpisHtml = `<p class="usage-total"><strong>${escHtml(fmtSpendUsd(totalUsd))}</strong> ${tn(turns, '{total} tokens ({in} in, {out} out) in {n} turn', '{total} tokens ({in} in, {out} out) in {n} turns', { total: fmtSpendTok(inTok + outTok), in: fmtSpendTok(inTok), out: fmtSpendTok(outTok) })}</p>`;
+  const kpisHtml = `<p class="usage-total">${t('Known spend')} <strong>${escHtml(fmtSpendUsd(totalUsd))}</strong> ${tn(turns, '{total} tokens ({in} in, {out} out) in {n} turn', '{total} tokens ({in} in, {out} out) in {n} turns', { total: fmtSpendTok(inTok + outTok), in: fmtSpendTok(inTok), out: fmtSpendTok(outTok) })}</p>`;
 
   if (!byAgent.length && !byModel.length && turns === 0 && totalUsd === 0) {
     return emptyBox(t('Nothing used yet'), t('This fills in once an AI finishes a turn in this session.'));
@@ -2696,23 +2709,23 @@ export function renderSpendBreakdown(usage, periods = null) {
   const periodTable = periods
     ? spendTable(
         t('By period'),
-        [[t('Period')], [t('Tokens'), 1], [t('Spend'), 1]],
+        [[t('Period')], [t('Tokens'), 1], [t('Known spend'), 1]],
         USAGE_PERIODS.map(([label, key]) => `<tr>
           <td>${label}</td>
           <td class="mono-meta spend-num" data-label="${t('Tokens')}">${escHtml(fmtSpendTok(periods[key].total_tokens))}</td>
-          <td class="mono-meta spend-num" data-label="${t('Spend')}"><strong>${escHtml(fmtSpendUsd(periods[key].cost_usd))}</strong></td>
+          <td class="mono-meta spend-num" data-label="${t('Known spend')}"><strong>${escHtml(fmtSpendUsd(periods[key].cost_usd))}</strong></td>
         </tr>`).join(''),
       )
     : '';
   const agentTable = byAgent.length
     ? spendTable(
         t('By agent · limits across all sessions'),
-        [[t('Agent')], [t('Turns'), 1], [t('Tokens'), 1], [t('Spend'), 1], [t('Limits')]],
+        [[t('Agent')], [t('Turns'), 1], [t('Tokens'), 1], [t('Known spend'), 1], [t('Limits')]],
         byAgent.map((a) => `<tr>
           <td><strong>@${escHtml(a.agent_id)}</strong></td>
           <td class="mono-meta spend-num" data-label="${t('Turns')}">${Number(a.turns ?? a.runs ?? 0)}</td>
           <td class="mono-meta spend-num" data-label="${t('Tokens')}">${escHtml(fmtSpendTok(Number(a.input_tokens || 0) + Number(a.output_tokens || 0)))}</td>
-          <td class="mono-meta spend-num" data-label="${t('Spend')}"><strong>${escHtml(fmtSpendUsd(a.cost_usd ?? a.spent_usd ?? 0))}</strong></td>
+          <td class="mono-meta spend-num" data-label="${t('Known spend')}"><strong>${escHtml(fmtSpendUsd(a.cost_usd ?? a.spent_usd ?? 0))}</strong></td>
           <td>${renderAgentLimits(a) || `<span class="mono-meta">${t('No cap')}</span>`}</td>
         </tr>`).join(''),
       )
@@ -2720,13 +2733,13 @@ export function renderSpendBreakdown(usage, periods = null) {
   const modelTable = byModel.length
     ? spendTable(
         t('By model'),
-        [[t('Model')], [t('Provider')], [t('Turns'), 1], [t('Tokens'), 1], [t('Spend'), 1]],
+        [[t('Model')], [t('Provider')], [t('Turns'), 1], [t('Tokens'), 1], [t('Known spend'), 1]],
         byModel.map((m) => `<tr>
           <td><code>${escHtml(m.model || t('default'))}</code></td>
           <td class="mono-meta" data-label="${t('Provider')}">${escHtml(PROVIDER_NAMES[m.provider] || m.provider || '—')}</td>
           <td class="mono-meta spend-num" data-label="${t('Turns')}">${Number(m.turns ?? 0)}</td>
           <td class="mono-meta spend-num" data-label="${t('Tokens')}">${escHtml(fmtSpendTok(Number(m.input_tokens || 0) + Number(m.output_tokens || 0)))}</td>
-          <td class="mono-meta spend-num" data-label="${t('Spend')}"><strong>${escHtml(fmtSpendUsd(m.cost_usd ?? 0))}</strong></td>
+          <td class="mono-meta spend-num" data-label="${t('Known spend')}"><strong>${escHtml(fmtSpendUsd(m.cost_usd ?? 0))}</strong></td>
         </tr>`).join(''),
       )
     : '';

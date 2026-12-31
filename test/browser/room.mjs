@@ -13,6 +13,7 @@ import { createCheckpoint } from '../../src/git.mjs';
 import { createHubServer } from '../../src/server.mjs';
 import { Keychain, memoryBackend } from '../../src/runners/keychain.mjs';
 import { putCli } from '../fixtures/fake-ai-setup.mjs';
+import './performance.mjs';
 
 async function withRoom(t, engine, check, mode = 'simple', opts = {}) {
   const root = mkdtempSync(path.join(os.tmpdir(), 'ahub-ui-'));
@@ -825,6 +826,10 @@ async function teammateView({ page, post, db, url }) {
     assert.deepEqual(shown, [], `owner controls in ${view}`);
   }
 
+  await guest.locator('#cmdPaletteBtn').click();
+  await guest.locator('#paletteInput').fill('Performance');
+  assert.equal(await guest.locator('#paletteList').getByText('Performance', { exact: true }).count(), 0);
+  await guest.keyboard.press('Escape');
   const composer = guest.locator('#msgInput');
   await composer.fill('/stop all');
   await composer.press('Escape');

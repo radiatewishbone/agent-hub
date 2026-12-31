@@ -51,6 +51,8 @@ if (flag('--resume') && process.env.FAKE_LOST_SESSION === flag('--resume')) {
 let initSent = false;
 let pending = null; // { requestId, resolve }
 let interrupted = false;
+// A resumed CLI continues the same session. New responses need distinct IDs.
+const instance = crypto.randomUUID();
 let n = 0;
 const version = process.env.FAKE_CLAUDE_VERSION || '';
 let running = false;
@@ -79,7 +81,7 @@ function pickUp() {
 
 async function streamText(text, delayMs = 0) {
   n += 1;
-  const id = `msg_fake_${n}`;
+  const id = `msg_fake_${instance}_${n}`;
   out({ type: 'stream_event', event: { type: 'message_start', message: { id, role: 'assistant', content: [] } }, session_id: sessionId, ...(echo ? named() : {}) });
   echo = false;
   out({ type: 'stream_event', event: { type: 'content_block_start', index: 0, content_block: { type: 'text', text: '' } }, session_id: sessionId });
@@ -117,7 +119,7 @@ async function handleTurn(fullText) {
     if (partial) await streamText(partial);
     say(refuse);
     const text = "You've hit your session limit · resets 3:45pm";
-    out({ type: 'assistant', message: { id: `msg_limit_${(n += 1)}`, model: '<synthetic>', role: 'assistant', content: [{ type: 'text', text }] }, session_id: sessionId });
+    out({ type: 'assistant', message: { id: `msg_limit_${instance}_${(n += 1)}`, model: '<synthetic>', role: 'assistant', content: [{ type: 'text', text }] }, session_id: sessionId });
     out({ type: 'result', subtype: 'success', is_error: true, api_error_status: 429, result: text, session_id: sessionId, total_cost_usd: 0, usage: { input_tokens: 0, output_tokens: 0 }, permission_denials: [] });
     return;
   }
@@ -127,7 +129,7 @@ async function handleTurn(fullText) {
     for (let i = 0; i < steps || held(); i++) {
       n += 1;
       const toolId = `toolu_step_${n}`;
-      out({ type: 'assistant', message: { id: `msg_fake_${n}`, role: 'assistant', content: [{ type: 'tool_use', id: toolId, name: 'Bash', input: { command: `step ${i + 1}` } }] }, session_id: sessionId });
+      out({ type: 'assistant', message: { id: `msg_fake_${instance}_${n}`, role: 'assistant', content: [{ type: 'tool_use', id: toolId, name: 'Bash', input: { command: `step ${i + 1}` } }] }, session_id: sessionId });
       for (let ms = 0; ms < 150 && !interrupted; ms += 15) await sleep(15);
       if (interrupted) return result('Request interrupted by user', true);
       out({ type: 'user', message: { role: 'user', content: [{ type: 'tool_result', tool_use_id: toolId, content: 'ok', is_error: false }] }, session_id: sessionId });
@@ -138,13 +140,63 @@ async function handleTurn(fullText) {
     return result('ok');
   }
   const lastLine = text.split(/\r?\n/).filter(Boolean).slice(-1)[0] || '';
+  if (text.includes('ANONYMOUS_SAMPLE')) {
+    const usage = { input_tokens: 100, output_tokens: 10 };
+    out({ type: 'stream_event', event: { type: 'message_start', message: { id: 'first', usage } } });
+    out({ type: 'assistant', message: { usage } });
+    out({ type: 'stream_event', event: { type: 'message_stop' } });
+    out({ type: 'assistant', message: { usage: { ...usage, input_tokens: 300 } } });
+    return result('Measured');
+  }
+  if (text.includes('HELPER_SAMPLE')) {
+    const message = { id: 'parent', model: 'claude-sonnet-4-6', usage: { input_tokens: 1003, output_tokens: 5 },
+      content: [{ type: 'tool_use', name: 'Agent', id: 'helper', input: {} }, { type: 'tool_use', name: 'Read', id: 'read', input: {} }] };
+    out({ type: 'assistant', session_id: sessionId, message });
+    const child = { type: 'assistant', parent_tool_use_id: 'helper', session_id: sessionId,
+      message: { id: 'child', model: 'claude-haiku-4-5', usage: { input_tokens: 3007, output_tokens: 10 }, content: [{type:'text',text:'helper-draft'}] } };
+    if (text.includes('MISSING_CHILD')) delete child.message.usage;
+    out({ ...child, parent_tool_use_id: 'unrelated' });
+    out({ ...child, session_id: 'unrelated', message: { ...child.message, id: 'foreign' } });
+    out({ ...child, parent_tool_use_id: 'read', message: { ...child.message, id: 'not-helper' } });
+    out({ ...child, parent_tool_use_id: null, session_id: 'foreign', message: { ...child.message, id: 'wrong-session' } });
+    out(child);
+    out(child);
+    let modelUsage;
+    if (text.includes('COMPACT')) {
+      out({ type: 'system', subtype: 'compact_boundary', session_id: sessionId, compact_metadata: { trigger: 'auto' } });
+      if (text.includes('MODELS')) {
+        modelUsage = {
+          [message.model]: { inputTokens: 1003, outputTokens: 5, cacheReadInputTokens: 0, cacheCreationInputTokens: 0 },
+          [child.message.model]: { inputTokens: 3007, outputTokens: 10, cacheReadInputTokens: 0, cacheCreationInputTokens: 0 },
+        };
+        if (text.includes('INCOMPLETE')) {
+          modelUsage[child.message.model] = { inputTokens: 9999, outputTokens: -1, cacheReadInputTokens: '3',
+            cacheCreationInputTokens: 1.5, costUSD: 25, nested: { text: 'discard' } };
+          modelUsage['claude-opus'] = { inputTokens: 1e20 };
+          modelUsage['<bad>'] = { outputTokens: 8 };
+        }
+      }
+    }
+    out({ type: 'result', uuid: 'end', result: 'Measured', session_id: sessionId, usage: message.usage, modelUsage });
+    return;
+  }
+  const cost = /COST_SAMPLE ([0-9.]+)/.exec(text);
+  if (cost) {
+    const id = `msg_${instance}_${++n}`;
+    const usage = { input_tokens: 10, output_tokens: 3, cache_read_input_tokens: 8, cache_creation_input_tokens: 2 };
+    out({ type: 'stream_event', event: { type: 'message_start', message: { id, usage: { ...usage, output_tokens: 1 } } } });
+    out({ type: 'stream_event', event: { type: 'message_delta', usage: { output_tokens: 3 } } });
+    out({ type: 'assistant', message: { id, usage, content: [] } });
+    out({ type: 'result', uuid: id, result: 'Measured', session_id: sessionId, usage, total_cost_usd: Number(cost[1]) });
+    return;
+  }
   const editFile = /EDIT_FILE:\s*(\S+)/i.exec(text);
   if (editFile) {
     n += 1;
     const toolId = `toolu_edit_${n}`;
     const filePath = editFile[1].trim();
     const input = { file_path: filePath, old_string: 'a', new_string: 'b' };
-    out({ type: 'assistant', message: { id: `msg_fake_${n}`, role: 'assistant', content: [{ type: 'tool_use', id: toolId, name: 'Edit', input }] }, session_id: sessionId });
+    out({ type: 'assistant', message: { id: `msg_fake_${instance}_${n}`, role: 'assistant', content: [{ type: 'tool_use', id: toolId, name: 'Edit', input }] }, session_id: sessionId });
     const requestId = crypto.randomUUID();
     const decision = await new Promise((resolve) => {
       pending = { requestId, resolve };
@@ -176,7 +228,7 @@ async function handleTurn(fullText) {
     n += 1;
     const toolId = `toolu_fake_${n}`;
     const input = { command: approval[1].trim(), description: 'fake command' };
-    out({ type: 'assistant', message: { id: `msg_fake_${n}`, role: 'assistant', content: [{ type: 'tool_use', id: toolId, name: 'Bash', input }] }, session_id: sessionId });
+    out({ type: 'assistant', message: { id: `msg_fake_${instance}_${n}`, role: 'assistant', content: [{ type: 'tool_use', id: toolId, name: 'Bash', input }] }, session_id: sessionId });
     const requestId = crypto.randomUUID();
     const decision = await new Promise((resolve) => {
       pending = { requestId, resolve };

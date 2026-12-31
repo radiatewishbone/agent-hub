@@ -1,4 +1,5 @@
 // RunnerManager: spawns and drives managed agents inside Utazora.
+import { execution, receipt } from './execution.mjs';
 import { spawn } from 'node:child_process';
 import crypto from 'node:crypto';
 import fs from 'node:fs';
@@ -1055,6 +1056,25 @@ export class RunnerManager {
     return { ...this.#agentView(this.agents.get(config.id)), warning };
   }
 
+  execution(channel = '', viewer = '') {
+    // Use the scheduler's cached decision. A read must not spawn a login probe.
+    return execution(this, channel, viewer);
+  }
+
+  receipts(channel, trigger, viewer) {
+    return this.store.history({ channel, trigger, limit: 50 }).filter(r => {
+      if (!viewer) return true;
+      return [r.trigger_seq, r.reply_seq].filter(Boolean).every(seq => {
+        const m = this.db.getMessage(seq);
+        return m && !m.deleted_at && m.channel === channel && !this.db.isMessageHiddenForViewer(m, viewer);
+      });
+    }).map(r => {
+      const a = r.accounting;
+      return { ...receipt(r), ...(a ? { usage: { input: a.input, output: a.output, cached: a.cached, calls: a.calls,
+        tools: a.tools, coverage: a.coverage, usd: a.cost.usd, source: a.cost.source } } : {}) };
+    });
+  }
+
   /** True while another agent uses the same Codex sign-in, which allows one turn at a time. */
   #codexBusy(st) {
     if (st.config.provider !== 'codex') return false;
@@ -1468,7 +1488,11 @@ export class RunnerManager {
         .slice(-12)
         .map((m) => `- @${m.sender} (#${m.seq}): ${String(m.body || '').replace(/\s+/g, ' ').trim().slice(0, 180)}`);
       const recentRuns = this.store.listRuns({ agent: agentId, limit: 5 }).filter((r) => r.instance_uid === st.config.uid && r.channel === ch);
-      const runLine = recentRuns.length ? `Recent runs: ${recentRuns.map((r) => `${r.id} (${r.status}, $${Number(r.cost_usd || 0).toFixed(4)})`).join(', ')}.` : '';
+      const runLine = recentRuns.length ? `Recent runs: ${recentRuns.map((r) => {
+        const unknown = r.cost_source === 'unknown' || (!r.cost_source && !r.cost_usd);
+        const price = unknown ? 'cost unknown' : `${r.cost_source === 'estimate' ? '≈' : ''}$${r.cost_usd.toFixed(4)}`;
+        return `${r.id} (${r.status}, ${price})`;
+      }).join(', ')}.` : '';
       compactSummary = redactSecrets(
         [`Session compacted in #${ch} at ${nowIso()}.`, runLine, ...(lines.length ? ['Key recent context:', ...lines] : [])].filter(Boolean).join('\n'),
       ).slice(0, 3500);
@@ -2257,8 +2281,8 @@ export class RunnerManager {
         else if (reason === 'budget_paused') {
           const spent = typeof this.db.getAgentTotalSpend === 'function' ? this.db.getAgentTotalSpend(c.id).cost_usd : 0;
           const errText = st.budgetPausedReason || `budget cap reached ($${spent.toFixed(4)} / ${c.maxBudgetUsd != null ? `$${c.maxBudgetUsd.toFixed(2)}` : 'configured cap'})`;
-          const run = this.store.createRun({ agent_id: c.id, instance_uid: c.uid, channel: msg.channel, trigger_seq: msg.seq, hop });
-          this.store.updateRun(run.id, { status: 'not_started', error: errText, ended_at: nowIso() });
+          const run = this.store.createRun({ agent_id: c.id, instance_uid: c.uid, provider: c.provider, received_at: msg.created_at, channel: msg.channel, trigger_seq: msg.seq, hop, rejected: true });
+          this.store.updateRun(run.id, { status: 'not_started', block_code: reason, error: errText, ended_at: nowIso() });
           this.#notice(msg, `\`${c.id}\` is budget-paused: ${errText}. Raise or clear its spending cap in Agents to resume.`, `${c.id}:maxbudget`);
           deliveries.push({ agent: c.id, status: 'blocked', reason: 'budget_paused', via: 'managed' });
         } else if (reason !== 'self_mention') {
@@ -2310,6 +2334,15 @@ export class RunnerManager {
           : { agent: st.config.id, status: 'blocked', reason: res?.reason || 'enqueue_rejected', via: 'managed' },
       );
     }
+    for (const d of deliveries) {
+      // Sign-in already holds the newest question. A second retryable run would duplicate it.
+      if (d.status !== 'blocked' || !['rate_limited', 'queue_full', 'runner_disabled', 'max_hops_reached'].includes(d.reason)) continue;
+      const c = this.agents.get(d.agent)?.config;
+      if (!c || !this.db.isAgentAllowedInChannel(msg.channel, c.id)) continue;
+      const run = this.store.createRun({ agent_id: c.id, instance_uid: c.uid, provider: c.provider, received_at: msg.created_at,
+        channel: msg.channel, trigger_seq: msg.seq, hop, rejected: true });
+      this.store.updateRun(run.id, { status: 'not_started', block_code: d.reason, ended_at: nowIso() });
+    }
     return deliveries;
   }
 
@@ -2345,7 +2378,7 @@ export class RunnerManager {
     st.recentRuns.push(Date.now());
     this.hopPauses.delete(`${msg.channel}:${st.config.id}`);
     const followup = (st.current || st.ending) && msg.seq && this.#isHumanSender(msg) ? 'waiting' : '';
-    const run = this.store.createRun({ agent_id: st.config.id, instance_uid: st.config.uid, channel: msg.channel, trigger_seq: msg.seq, hop, followup, outside: Boolean(this.#outside(msg)) });
+    const run = this.store.createRun({ agent_id: st.config.id, instance_uid: st.config.uid, provider: st.config.provider, received_at: msg.created_at, channel: msg.channel, trigger_seq: msg.seq, hop, followup, outside: Boolean(this.#outside(msg)) });
     const rawOv = msg.meta?.overrides || msg.meta?.turn_overrides || null;
     const item = {
       id: `q_${crypto.randomUUID().slice(0, 10)}`, msg, hop, run,
@@ -2379,6 +2412,10 @@ export class RunnerManager {
   }
 
   #followup(item, patch) {
+    if (patch.status === 'running') {
+      const runtime = this.runtime.provenance?.();
+      patch.executor = runtime?.build ? `${runtime.server}+${runtime.build}` : null;
+    }
     this.store.updateRun(item.run.id, patch);
     if (patch.followup !== undefined) item.run.followup = patch.followup;
     this.#tellFollowup(item);
@@ -2415,7 +2452,7 @@ export class RunnerManager {
     }
     if (c.approvalMode === 'yolo' && c.yoloExpiresAt && Date.parse(c.yoloExpiresAt) <= Date.now()) return false;
 
-    const running = Number(ctx.usageLive?.costUsd || 0);
+    const running = Number(ctx.steeringCostUsd || 0);
     if (c.maxBudgetUsd > 0 && (this.db.getAgentTotalSpend?.(c.id).cost_usd || 0) + running >= c.maxBudgetUsd) return false;
     return c.dailyBudgetUsd == null || this.store.agentDailySpend(c.id, todayUtcIso()).spent_usd + running < c.dailyBudgetUsd;
   }
@@ -2674,6 +2711,7 @@ export class RunnerManager {
       tool: (t) => this.#onTool(st, t),
       tool_result: (r) => this.#onToolResult(st, r),
       plan: (p) => this.#onPlan(st, p),
+      response_usage: (event) => this.store.telemetry.response(st.current.run_id, c, { ...event, session: session.sessionId || '' }, st.current.measured ||= {}),
       usage: (u) => this.#onUsage(st, u),
       context_compacted: (event) => this.#onCompaction(st, event),
       output: (o) => this.#onOutput(st, o),
@@ -2692,7 +2730,12 @@ export class RunnerManager {
     };
     for (const [ev, fn] of Object.entries(listeners)) {
       session.on(ev, (event) => {
-        if (ev === 'exit' || ev === 'log' || ev === 'limits' || st.current?.session === session) fn(event);
+        const ctx = st.current;
+        if (ctx?.session === session && !ctx.firstResponse && ['response_usage', 'tool', 'text', 'thinking_delta'].includes(ev)) {
+          ctx.firstResponse = new Date().toISOString();
+          this.store.updateRun(ctx.run_id, { first_response_at: ctx.firstResponse });
+        }
+        if (ev === 'exit' || ev === 'log' || ev === 'limits' || ctx?.session === session) fn(event);
       });
     }
     for (const text of st.mcpPlan?.warnings || []) st.logs.push({ at: nowIso(), stream: 'warning', text });
@@ -2874,7 +2917,9 @@ export class RunnerManager {
     }
     if (cwd && !fs.existsSync(cwd)) throw new Error(`working folder does not exist: ${cwd}`);
     const common = { config: c, command, cwd, env, resumeSessionId: resumeId, systemPrompt };
-    if (c.provider === 'claude') return new ClaudeSession({ ...common, mcpConfigFile, readOnlyDirs, resumeContext, fork });
+    if (c.provider === 'claude') return new ClaudeSession({ ...common, mcpConfigFile, readOnlyDirs, resumeContext, fork,
+      acceptEvent: (session, kind, id) => this.store.telemetry.acceptClaudeEvent(c, session, kind, id),
+    });
     if (c.provider === 'codex') {
       return c.transport === 'exec'
         ? new PerTurnSession({ ...common, kind: 'codex', codexMcp })
@@ -3171,6 +3216,7 @@ export class RunnerManager {
     if (this.#codexBusy(st)) return;
     const item = st.queue.shift();
     const { msg, hop, run, overrides: queuedOverrides } = item;
+    this.store.updateRun(run.id, { eligible_at: new Date().toISOString() });
     this.#broadcastQueue(st);
     const skipRun = (error, extra = {}) => {
       this.store.updateRun(run.id, { status: 'not_started', error, ...extra, ended_at: nowIso() });
@@ -3183,12 +3229,12 @@ export class RunnerManager {
       let handedOff = false;
       try { handedOff = Boolean(this.#tryQuotaFailover(st, msg, hop)); } catch { /* fall through */ }
       if (!handedOff) this.#notice(msg, noticeBody, noticeKey);
-      return skipRun(errText, { error_kind: 'budget' });
+      return skipRun(errText, { error_kind: 'budget', block_code: 'budget_paused' });
     };
 
-    if (this.db.getChannel(msg.channel)?.archived) return skipRun(`#${msg.channel} was archived before this run started`);
+    if (this.db.getChannel(msg.channel)?.archived) return skipRun(`#${msg.channel} was archived before this run started`, { block_code: 'archived' });
     if (!this.#isAllowedByChannelRoster(st, msg.channel, { isBroadcastAll: Boolean(msg.meta?.mention_all) })) {
-      return skipRun(`Removed from #${msg.channel} before this run started`);
+      return skipRun(`Removed from #${msg.channel} before this run started`, { block_code: 'roster_changed' });
     }
     if (st.budgetPaused || (st.config.maxBudgetUsd != null && st.config.maxBudgetUsd > 0)) {
       const spent = typeof this.db.getAgentTotalSpend === 'function' ? this.db.getAgentTotalSpend(st.config.id).cost_usd : 0;
@@ -3202,7 +3248,7 @@ export class RunnerManager {
     }
     if (st.authPaused) {
       this.#syncAgentRow(st.config, 'offline', st);
-      return skipRun(st.authPausedReason || 'paused after login/auth error');
+      return skipRun(st.authPausedReason || 'paused after login/auth error', { block_code: 'auth_paused' });
     }
     if (st.config.dailyBudgetUsd != null) {
       const { spent_usd } = this.store.agentDailySpend(st.config.id, todayUtcIso());
@@ -3245,7 +3291,7 @@ export class RunnerManager {
             st.precompacting = false;
           }
           if (this.closed || this.paused || this.memoryPaused || st.deleted) {
-            return skipRun('hub paused or stopped during auto-compaction');
+            return skipRun('hub paused or stopped during auto-compaction', { block_code: 'paused_or_stopped' });
           }
         }
       }
@@ -3280,7 +3326,8 @@ export class RunnerManager {
       ...this.#hearing(st, ctx), own_folder: ctx.askedCwd !== (st.channelOverrides?.get(msg.channel)?.worktreeCwd || ''),
     };
     this.live.set(run.id, view);
-    this.#followup(item, { status: 'running', ...(run.followup === 'waiting' ? { followup: '' } : {}) });
+    this.#followup(item, { status: 'running', execution_at: new Date(ctx.started).toISOString(), model: turnModel, ...(run.followup === 'waiting' ? { followup: '' } : {}) });
+    if (autoCompactedAt) this.store.telemetry.add(run.id, 'compaction', { automatic: true });
     this.db.touchAgent(c.id, 'working');
     this.#broadcast('run_started', { run: view });
     this.#broadcastAgents();
@@ -3393,7 +3440,7 @@ export class RunnerManager {
       : resolveContextWindow(model, pricingOpts);
     const win = window.contextWindow;
     const used = Number.isSafeInteger(contextUsed) && contextUsed > 0 ? contextUsed : 0;
-    const contextPct = win > 0 && used <= win ? Number(((used / win) * 100).toFixed(1)) : null;
+    const contextPct = win > 0 && used > 0 && used <= win ? Number(((used / win) * 100).toFixed(1)) : null;
     const turnCost = Number(costUsd) > 0
       ? roundUsd(costUsd)
       : estimateTurnCost(model, usage || { input_tokens: inputTokens, cached_tokens: cachedTokens, output_tokens: outputTokens }, pricingOpts);
@@ -3449,9 +3496,11 @@ export class RunnerManager {
     const ctx = st.current;
     if (!ctx) return;
     const id = String(t.id || crypto.randomUUID().slice(0, 8));
+    if (!t.id) (ctx.anonymousTools ||= []).push(id);
     const name = redactSecrets(String(t.name || 'tool')).slice(0, 240);
     const summary = redactSecrets(String(t.summary || '')).slice(0, 240);
     const inputPreview = safePreview(t.input, 1000);
+    this.store.telemetry.tool(ctx.run_id, id, name);
     const existingAct = ctx.activity.find((a) => a.id === id);
     if (t.update && existingAct) { if (summary) existingAct.summary = summary; }
     else if (!existingAct) pushBounded(ctx.activity, { id, name, summary, status: 'running' }, LIMITS.activity);
@@ -3473,7 +3522,7 @@ export class RunnerManager {
   #onToolResult(st, r) {
     const ctx = st.current;
     if (!ctx) return;
-    const id = String(r.id || '');
+    const id = String(r.id || ctx.anonymousTools?.shift() || crypto.randomUUID());
     const ok = Boolean(r.ok);
     const item = ctx.activity.find((a) => a.id === id);
     if (item) item.status = ok ? 'ok' : 'error';
@@ -3481,6 +3530,7 @@ export class RunnerManager {
     const durationMs = typeof r.durationMs === 'number' && Number.isFinite(r.durationMs)
       ? Math.max(0, Math.round(r.durationMs))
       : tl?.startedAt ? Math.max(0, Date.now() - tl.startedAt) : 0;
+    this.store.telemetry.tool(ctx.run_id, id, tl?.name || item?.name || 'tool', { ...r, durationMs: tl || r.durationMs != null ? durationMs : null });
     const outputPreview = safePreview(r.output ?? r.summary ?? '', 1500);
     const summary = redactSecrets(String(r.summary || '')).slice(0, 240);
     const fileEdit = r.fileEdit || null;
@@ -3518,6 +3568,7 @@ export class RunnerManager {
     // A boundary makes the last input obsolete. Keep the provider event even
     // when there is no post-compaction token count.
     if (automatic) ctx.autoCompactedAt = nowIso();
+    this.store.telemetry.add(ctx.run_id, 'compaction', { automatic: Boolean(automatic) });
     this.#recordRunEvent(st, 'context_compacted', { automatic: Boolean(automatic) });
     this.#onUsage(st, { model: ctx.usageLive?.model, contextUsed: 0 });
   }
@@ -3533,6 +3584,18 @@ export class RunnerManager {
       contextWindow: u.contextWindow, contextWindowSource: u.contextWindowSource, costUsd: u.costUsd,
     });
     if (ctx.autoCompactedAt) payload.autoCompactedAt = ctx.autoCompactedAt;
+    const measured = ctx.measured;
+    // Keep the adapter fallback for steering checks only. It can use a generic rate for an unlisted model.
+    ctx.steeringCostUsd = measured?.calls ? measured.usd : payload.costUsd;
+    const priorSpend = payload.dailyCostUsd - payload.costUsd;
+    if (measured?.calls) {
+      payload.calls = measured.calls;
+      payload.throughput = { input: measured.input, output: measured.output };
+    }
+    payload.costUsd = measured?.calls ? measured.usd : null;
+    payload.costSource = payload.costUsd == null ? 'unknown' : 'estimate';
+    payload.dailyCostUsd = roundUsd(priorSpend + (payload.costUsd ?? 0));
+    this.store.telemetry.context(ctx.run_id, payload);
     ctx.usageLive = payload;
     this.#setLive(ctx, { usage_live: payload });
     this.#recordRunEvent(st, 'usage_live', payload);
@@ -3699,6 +3762,10 @@ export class RunnerManager {
   #closeOutRun(st, ctx, reason) {
     this.#expireRunApprovals(ctx, reason, { swallow: true });
     try {
+      const row = this.store.getRun(ctx.run_id);
+      if (row && !row.ended_at) this.store.settle(row, this.store.telemetry.summary(row.id, st.config), false);
+    } catch { /* recovered on next launch if the DB is closing */ }
+    try {
       this.store.updateRun(ctx.run_id, { status: 'interrupted', error: reason, ended_at: nowIso() });
       this.#settleSteers(st, ctx);
       this.#finishSteers(ctx);
@@ -3844,7 +3911,14 @@ export class RunnerManager {
       const fatalAuth = !r.ok && !ctx.interrupted && errInfo?.kind === 'auth' && !ctx.startedAs; // else it says nothing about the sign-in it has now
       const turnModel = r.model || ctx.usageLive?.model || ctx.turnModel || c.model || '';
 
+      const meter = this.store.telemetry;
+      if (r.costCounter) meter.providerCost(ctx.run_id, c, r.sessionId, r.costCounter);
+      else if (!r.metered && !r.usageSource && Number.isFinite(r.costUsd) && r.costUsd > 0) {
+        meter.add(ctx.run_id, 'cost', { delta: r.costUsd, basis: 'adapter' });
+      }
+      const accounting = meter.summary(ctx.run_id, c, r);
       const failRecord = (logText) => {
+        this.store.settle({ id: ctx.run_id, channel: ctx.channel, agent_id: c.id, provider: c.provider, model: turnModel }, accounting, false);
         this.store.updateRun(ctx.run_id, { status: 'error', model: turnModel, error_kind: errInfo.kind, error: errStr, ended_at: nowIso() });
         this.live.delete(ctx.run_id);
         this.#pushLog(st, 'fallback', logText);
@@ -3972,12 +4046,12 @@ export class RunnerManager {
         body = written(partial, asks, signInMessage(c, { watched: signedOut }));
       }
 
-      const tokens = extractTokenCounts(r.usage);
+      const tokens = { input_tokens: accounting.input ?? 0, cached_tokens: accounting.cached ?? 0, output_tokens: accounting.output ?? 0 };
       // Provider totals bill a whole turn, sometimes many model calls. An
       // explicit null lastStepUsage means there was no current input sample.
       const live = ctx.usageLive?.model === turnModel ? ctx.usageLive : null;
       const lastInput = r.lastStepUsage ? extractTokenCounts(r.lastStepUsage).input_tokens : null;
-      const contextUsed = r.contextUsed ?? lastInput ?? live?.contextUsed ?? (r.lastStepUsage === undefined ? tokens.input_tokens : 0);
+      const contextUsed = r.contextUsed ?? lastInput ?? live?.contextUsed ?? 0;
       const finalUsageLive = this.#buildUsageLive(c, turnModel, {
         inputTokens: tokens.input_tokens, cachedTokens: tokens.cached_tokens, outputTokens: tokens.output_tokens,
         contextUsed, contextKind: r.contextKind || live?.contextKind,
@@ -3985,6 +4059,15 @@ export class RunnerManager {
         contextWindowSource: r.contextWindow ? r.contextWindowSource : live?.contextWindowSource,
         costUsd: r.costUsd, usage: r.usage,
       });
+      finalUsageLive.calls = accounting.calls;
+      finalUsageLive.throughput = { input: accounting.input, output: accounting.output };
+      finalUsageLive.costUsd = accounting.cost.usd;
+      finalUsageLive.costSource = accounting.cost.source;
+      finalUsageLive.dailyCostUsd = roundUsd((this.store.agentDailySpend(c.id, todayUtcIso()).spent_usd || 0) + (finalUsageLive.costUsd ?? 0));
+      if (contextUsed && (!accounting.current || accounting.current.used !== contextUsed || accounting.current.window !== finalUsageLive.contextWindow)) {
+        meter.context(ctx.run_id, finalUsageLive);
+        Object.assign(accounting, meter.summary(ctx.run_id, c, r));
+      }
       if (live && live.contextUsed === contextUsed) finalUsageLive.observedAt = live.observedAt;
       if (ctx.autoCompactedAt) finalUsageLive.autoCompactedAt = ctx.autoCompactedAt;
       const sessionId = r.sessionId || ctx.session_id || ctx.session?.sessionId;
@@ -4065,7 +4148,8 @@ export class RunnerManager {
               ...(activeBlindRoundId ? { blind_round_id: activeBlindRoundId } : {}),
               provider: c.provider, model: turnModel, status, duration_ms: Date.now() - ctx.started,
               ...(ctx.turnModel && ctx.turnModel !== turnModel ? { requested_model: ctx.turnModel } : {}),
-              cost_usd: finalUsageLive.costUsd, usage: r.usage || null, usage_live: finalUsageLive,
+              cost_usd: finalUsageLive.costUsd, usage: tokens, usage_live: finalUsageLive,
+              accounting: { ...accounting, clientModels: undefined },
               tools: ctx.activity.slice(-20).map((a) => ({ name: a.name, summary: a.summary.slice(0, 120), status: a.status })),
               timeline: timelineCompact,
               ...(thinkingClean ? { thinking_summary: thinkingClean.replace(/\s+/g, ' ').slice(0, 240), thinking: thinkingClean.slice(0, LIMITS.thoughtsKept) } : {}),
@@ -4084,8 +4168,11 @@ export class RunnerManager {
       const replySeq = posted?.seq ?? linkedHubPost?.seq ?? null;
       const turnWorkspaceId = this.db.getChannel(ctx.msg.channel)?.workspace_id || 'default';
       this.store.updateRun(ctx.run_id, {
-        status, reply_seq: replySeq, session_id: r.sessionId || ctx.session_id || '', model: turnModel,
-        error_kind: cancelled ? 'cancelled' : r.ok ? '' : errInfo?.kind || 'unknown', cost_usd: finalUsageLive.costUsd,
+        status, reply_seq: replySeq, accounting_json: JSON.stringify(accounting),
+        published_at: posted?.created_at ?? linkedHubPost?.created_at ?? null,
+        adapter_version: ctx.session?.adapterVersion || st.inventory?.version || null,
+        session_id: r.sessionId || ctx.session_id || '', model: turnModel,
+        error_kind: cancelled ? 'cancelled' : r.ok ? '' : errInfo?.kind || 'unknown', cost_usd: finalUsageLive.costUsd ?? 0,
         input_tokens: tokens.input_tokens, output_tokens: tokens.output_tokens, cached_tokens: tokens.cached_tokens,
         context_used: finalUsageLive.contextUsed, context_window: finalUsageLive.contextWindow,
         timeline_json: timelineCompact.length ? JSON.stringify(timelineCompact) : '',
@@ -4264,6 +4351,18 @@ export class RunnerManager {
           workspaceId: sp.get('workspace_id'), boundAgent,
           canManage: !boundAgent && (actor === 'human' || (actor !== 'teammate' && this.config.runners?.apiAdmin)),
         })),
+        'GET /api/runner/performance': () => {
+          if (actor !== 'human' || boundAgent) throw new RunnerHttpError(403, 'owner browser only');
+          const requested = Number(sp.get('before'));
+          const before = Number.isSafeInteger(requested) && requested > 0 ? requested : Number.MAX_SAFE_INTEGER;
+          const id = sp.get('run');
+          if (id) return ok({ events: this.store.telemetry.page(id, before) });
+          const history = this.store.history({ before, agent: sp.get('agent'), channel: sp.get('channel') }).map(r => ({
+            ...receipt(r), cursor: r.cursor, model: r.model, adapter: r.adapter_version, executor: r.executor, session: r.session_id,
+            accounting: r.accounting, legacy: !r.queued_at && !r.received_at ? { input: r.input_tokens, output: r.output_tokens, usd: r.cost_usd } : null,
+          }));
+          return ok({ execution: this.execution(), history, totals: this.store.totals(sp.get('group') === 'session'), runtime: this.runtime.provenance?.(sp.get('verify') === '1') });
+        },
         'GET /api/runner/runs': () => ok({ runs: this.store.listRuns({ agent: sp.get('agent'), limit: sp.get('limit') }) }),
         'GET /api/runner/approvals': () => ok({ approvals: this.store.listApprovals({ status: sp.get('status') || 'pending', agent: sp.get('agent') }) }),
         'GET /api/runner/rules': () => ok({ rules: this.store.listApprovalRules({ agent: sp.get('agent') }) }),

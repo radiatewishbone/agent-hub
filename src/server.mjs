@@ -31,6 +31,7 @@ import {
   normalizeChannel, nowIso, parseAllowedOrigins, resolveDefaultDataDir, roomInstanceId, timingSafeTokenEqual,
 } from './config.mjs';
 import { createRoomStop, removeOwnedPidFile } from './room-stop.mjs';
+import { loadedRuntime } from './provenance.mjs';
 import { exportTranscript } from './transcript.mjs';
 import { DEFAULT_FILE_LEASE_TTL_MINUTES, HubDB, extractReplayCsp } from './db.mjs';
 import { createFolder, listFolders } from './folders.mjs';
@@ -709,7 +710,7 @@ async function listWorktreesToReview(repoHint, gitDir, opts, { refresh = false, 
 }
 
 function computeUiBuildHashCached(publicDir) {
-  const rels = ['index.html', 'assets/app.js', 'assets/app.css'];
+  const rels = ['index.html', 'assets/app.js', 'assets/app.css', 'assets/performance.js', 'assets/performance.css', 'assets/views.js', 'assets/runners.js'];
   const key = [String(VERSION), ...rels.map((rel) => statMtime(path.join(publicDir, rel), 'missing'))].join('|');
   const cached = UI_BUILD_HASH_CACHE.get(publicDir);
   if (cached && cached.key === key) return cached.hash;
@@ -1496,6 +1497,7 @@ function createOwnedHubServer(options, config, roomLock) {
       }),
     ];
     const delivery = { delivered, undelivered, warnings };
+    if (runnerDeliveries.length) delivery.execution = runnerDeliveries.map(({agent,status,reason})=>({ agent,status,reason,seq:message.seq }));
     if (!deferDelivery && ['human', 'outside'].includes(message.meta?.actor) && (delivered.length || undelivered.length || warnings.length)) {
       broadcastEvent('mention_delivery', { seq: message.seq, channel: message.channel, delivery }, null, true);
     }
@@ -1680,6 +1682,7 @@ function createOwnedHubServer(options, config, roomLock) {
   }
 
   const runtime = {
+    provenance: verify => loadedRuntime(startedAt, uiBuildHash, verify),
     db, config, bridge, terminalManager, browserCdp, computerUse, automationEngine, telegramBridge, autoWake,
     skillStorage, skillsHomeDir: options.skillsHomeDir, includeExternalSkills: options.includeExternalSkills !== false,
     postAndBroadcast, broadcastPostedMessage, waitForMessages, waitForProposalDecision, decideProposalAndNotify, broadcastAttention,
@@ -1790,7 +1793,7 @@ function createOwnedHubServer(options, config, roomLock) {
         const chRow = channel ? db.getChannel(channel) : null;
         fireAutomationHook('on_turn_done', {
           agentId, runId, channel: channel || 'general', workspaceId: chRow?.workspace_id || 'default',
-          cwd: cwd || '', status, ok: Boolean(ok), costUsd: Number(costUsd || 0),
+          cwd: cwd || '', status, ok: Boolean(ok), costUsd: costUsd ?? null,
           checkpointBefore: checkpointBefore || '', checkpointAfter,
         });
         runnerTurnCounter += 1;
@@ -5561,7 +5564,7 @@ function createOwnedHubServer(options, config, roomLock) {
       return c.created({ finding, projects: db.listProjects() });
     },
 
-    'GET /api/transcript': c => exportTranscript(db, c, BASE_SECURITY_HEADERS),
+    'GET /api/transcript': c => exportTranscript(db, c, BASE_SECURITY_HEADERS, runtime.provenance()),
 
     'GET /api/export': (c) => {
       const format = (c.sp.get('format') || 'md').toLowerCase();

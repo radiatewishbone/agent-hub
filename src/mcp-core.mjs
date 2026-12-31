@@ -214,9 +214,11 @@ export const MCP_TOOLS = [
     {
       agent: CALLER_AGENT,
       recent_limit: intProp('Recent messages (default 15, max 50).'),
+      execution_channel: strProp('Opt in to visible managed workload and provider slots for one channel.'),
+      execution_seq: intProp('With execution_channel, inspect assignments for this message sequence.'),
     },
     'hub_name latest_seq:int total_messages:int you:strNull your_cursor:int ' +
-      'unread_mentions_count:int unread_mentions:arr agents:arr away_agents:strArr channels:arr active_claims:arr recent_messages:arr',
+      'unread_mentions_count:int unread_mentions:arr agents:arr away_agents:strArr channels:arr active_claims:arr recent_messages:arr execution:obj',
     { ui: true },
   ),
   toolDef('hub_session_start', 'Start Agent Session', RO_IDEM,
@@ -1491,6 +1493,17 @@ const TOOL_HANDLERS = {
     const unreadMentions = me
       ? db.filterMessagesForViewer(db.readUnreadMentions(me, { limit: 50, excludedChannels: excluded }), me)
       : [];
+    let execution;
+    if (args.execution_channel && runtime.runner) {
+      const ch = String(args.execution_channel);
+      if (!me || !/^[a-z0-9_-]{1,64}$/.test(ch) || ch === 'all') throw statusError(403, 'select an agent and one channel');
+      db.assertAgentAllowed(me, ch);
+      if (!db.isAgentAllowedInChannel(ch, me)) throw statusError(403, 'channel access denied');
+      execution = runtime.runner.execution(ch, me);
+      if (Number.isSafeInteger(args.execution_seq) && args.execution_seq > 0) {
+        execution.receipts = runtime.runner.receipts(ch, args.execution_seq, me);
+      }
+    }
     const recentLimit = Math.max(1, Math.min(Number(args.recent_limit) || 15, 50));
     const recent = db.readMessages({ limit: recentLimit, exclude_channels: excluded, viewer: me });
     attachLightweightScreenshotMeta(db, unreadMentions);
@@ -1519,6 +1532,7 @@ const TOOL_HANDLERS = {
         last_error_kind: a.last_error_kind || '',
       }));
     return {
+      ...(execution ? { execution } : {}),
       hub_name: config.hubName,
       preset: config.preset,
       latest_seq: db.getLatestSeq(),

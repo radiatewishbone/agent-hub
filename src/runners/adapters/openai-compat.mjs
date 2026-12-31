@@ -2,7 +2,8 @@
 // tool calling, model fallback chains, and automatic chat-only / stream_options fallbacks.
 import { EventEmitter } from 'node:events';
 import { leanResult } from '../../mcp-lean.mjs';
-import { estimateTurnCost, resolveContextWindow } from '../presets.mjs';
+import { estimateUsage, normalizeUsage } from '../telemetry.mjs';
+import { resolveContextWindow } from '../presets.mjs';
 import { redactSecrets } from '../schema.mjs';
 import { emitToolResult, emitUsageEvent, extractTextContent } from './shared.mjs';
 import { summarizeToolInput } from './summaries.mjs';
@@ -122,6 +123,11 @@ function summarizeToolResult(result) {
   try { return redactSecrets(JSON.stringify(result)).slice(0, 300); } catch { return 'ok'; }
 }
 
+function reportedModel(value) {
+  if (value == null || value === '') return null;
+  return typeof value === 'string' && value.length <= 160 && !/[\s\p{Cc}]/u.test(value) ? value : 'unknown';
+}
+
 function mergeUsage(acc, next) {
   if (!next || typeof next !== 'object') return acc;
   if (!acc) return { ...next };
@@ -158,7 +164,7 @@ async function parseJsonCompletion(res, type, { onDelta, onThinking }) {
     : choice?.message?.function_call?.name
       ? normalizeCompleteToolCalls([{ id: `call_0_${Date.now().toString(36)}`, type: 'function', function: choice.message.function_call }])
       : [];
-  return { text, thinking, toolCalls, usage: j.usage || null, finishReason: choice?.finish_reason || null };
+  return { text, thinking, toolCalls, responseId: j.id, model: reportedModel(j.model), usage: j.usage || null, finishReason: choice?.finish_reason || null };
 }
 
 async function parseSseCompletion(body, { onDelta, onThinking, onToolStart }) {
@@ -166,7 +172,7 @@ async function parseSseCompletion(body, { onDelta, onThinking, onToolStart }) {
   let buf = '';
   let text = '';
   let thinking = '';
-  let usage = null;
+  let usage = null, responseId = null, model = null;
   let finishReason = null;
   let streamError = null;
   const slots = new Map();
@@ -210,6 +216,8 @@ async function parseSseCompletion(body, { onDelta, onThinking, onToolStart }) {
     else if (choice?.delta?.function_call) ingestToolDelta({ index: 0, function: choice.delta.function_call }, 0);
     else if (Array.isArray(choice?.message?.tool_calls) && slots.size === 0) choice.message.tool_calls.forEach((tc, i) => ingestToolDelta(tc, i));
     if (choice?.finish_reason) finishReason = choice.finish_reason;
+    if (j.id) responseId = j.id;
+    model = reportedModel(j.model) || model;
     if (j.usage) usage = j.usage;
     return true;
   };
@@ -232,7 +240,7 @@ async function parseSseCompletion(body, { onDelta, onThinking, onToolStart }) {
     const name = acc.function.name.trim();
     if (name) toolCalls.push({ id: acc.id || `call_${toolCalls.length}_${Date.now().toString(36)}`, type: 'function', function: { name, arguments: acc.function.arguments } });
   }
-  return { text, thinking, toolCalls, usage, finishReason };
+  return { text, thinking, toolCalls, responseId, model, usage, finishReason };
 }
 
 export class OpenAICompatSession extends EventEmitter {
@@ -298,10 +306,12 @@ export class OpenAICompatSession extends EventEmitter {
     const parsed = type.includes('event-stream')
       ? await parseSseCompletion(res.body, { onDelta, onThinking, onToolStart })
       : await parseJsonCompletion(res, type, { onDelta, onThinking });
+    const model = parsed.model || reqModel;
+    this.emit('response_usage', { source: 'chat-completion', usage: parsed.usage, id: parsed.responseId, model });
     if (!parsed.text.trim() && parsed.toolCalls.length === 0) {
       throw new Error(`The model sent an empty reply${parsed.finishReason ? ` (finish_reason: ${parsed.finishReason})` : ''}. Check the model id and the account's quota.`);
     }
-    return { ...parsed, model: reqModel };
+    return { ...parsed, model };
   }
 
   #content(text, given) {
@@ -345,6 +355,7 @@ export class OpenAICompatSession extends EventEmitter {
     let lastReason = '';
     let usedIdx = 0;
     let totalUsage = null;
+    let costUsd = 0;
     let lastRoundUsage = null;
     let lastModel = chain[0] || primaryModel;
     let needParagraphBreak = false;
@@ -364,7 +375,9 @@ export class OpenAICompatSession extends EventEmitter {
       totalUsage = mergeUsage(totalUsage, r.usage);
       lastRoundUsage = r.usage || lastRoundUsage;
       lastModel = r.model;
-      emitUsageEvent(this, { model: lastModel, usage: r.usage, costUsage: totalUsage || r.usage, pricingOpts });
+      const price = estimateUsage(normalizeUsage(r.usage, pricingOpts.provider), lastModel, pricingOpts);
+      costUsd = price == null || costUsd == null ? null : costUsd + price;
+      emitUsageEvent(this, { model: lastModel, usage: r.usage, costUsd, pricingOpts });
     };
     const runReq = (modelOverride, tools, onFirstDelta = null) =>
       this.request(messages, {
@@ -393,8 +406,8 @@ export class OpenAICompatSession extends EventEmitter {
     const emitTurnEnd = (ok, resultText, error, extra = null) => {
       this.busy = false;
       this.emit('turn_end', {
-        ok, resultText, costUsd: estimateTurnCost(lastModel, totalUsage, pricingOpts),
-        usage: totalUsage, lastStepUsage: lastRoundUsage || totalUsage,
+        ok, resultText, costUsd,
+        usage: totalUsage, metered: true, lastStepUsage: lastRoundUsage || totalUsage,
         ...resolveContextWindow(lastModel, pricingOpts), model: lastModel, sessionId: null, error, denials: [], ...(extra || {}),
       });
     };
@@ -463,18 +476,18 @@ export class OpenAICompatSession extends EventEmitter {
         const nextTools = round < this.maxToolRounds ? activeTools : null;
         let roundDelta = false;
         const onDelta = () => { roundDelta = true; noteRead(); };
-        try { r = await runReq(lastModel, nextTools, onDelta); noteRead(); }
+        try { r = await runReq(chain[usedIdx], nextTools, onDelta); noteRead(); }
         catch (roundErr) {
           const refused = steers.length && !ac.signal.aborted;
           if (refused && !calls) break; // The answer is complete. What the provider did not take gets its own turn.
           if (refused && (roundErr?.httpStatus === 400 || roundErr?.httpStatus === 422)) {
             messages.length = beforeSteers;
             steers.length = 0;
-            r = await runReq(lastModel, nextTools);
+            r = await runReq(chain[usedIdx], nextTools);
           } else if (!ac.signal.aborted && !roundDelta && isFallbackRetryableStatus(roundErr?.httpStatus)) {
             this.emit('log', { stream: 'retry', text: `Transient HTTP ${roundErr.httpStatus} on tool round ${round}; retrying once` });
             await sleepAbortable(roundErr.retryAfterMs ?? Math.max(this.fallbackDelayMs, 250), ac.signal);
-            r = await runReq(lastModel, nextTools, onDelta);
+            r = await runReq(chain[usedIdx], nextTools, onDelta);
             noteRead();
           } else throw roundErr;
         }

@@ -269,7 +269,7 @@ export class PerTurnSession extends EventEmitter {
       const exitReason = code !== 0 ? `${this.kind} exited with code ${code}` : `${this.kind} exited without a reply`;
       this.emit('turn_end', {
         ok: !failed, resultText: state.resultText, costUsd: estimateTurnCost(model, state.usage, { provider: this.kind }),
-        usage: state.usage, lastStepUsage: state.usage, ...resolveContextWindow(model, { provider: this.kind }),
+        usage: state.usage, usageSource: `${this.kind}-result`, lastStepUsage: null, ...resolveContextWindow(model, { provider: this.kind }),
         model, sessionId: this.sessionId,
         error: failed ? (this.interrupted ? 'Interrupted by the human.' : errMsg || state.error || `${exitReason}${stderrSnippet ? `: ${stderrSnippet}` : ''}`) : null,
         denials: [],

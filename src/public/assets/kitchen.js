@@ -7,7 +7,7 @@ import { t, tn } from './i18n.js';
 import { iconSvg } from './icons.js';
 import { escHtml, previewText } from './markdown.js';
 import { mentionPattern, mentionText } from './mentions.js';
-import { agentBadges, agentHueClass, APPROVAL_LABELS, avatar, formatDur, formatRelativeTime, formatTime, plural, presence, PROVIDER_NAMES, statusBadge, statusText } from './views.js';
+import { agentBadges, agentHueClass, APPROVAL_LABELS, avatar, formatDur, formatRelativeTime, formatRunCost, formatTime, plural, presence, PROVIDER_NAMES, statusBadge, statusText } from './views.js';
 import { isActiveClaim } from './ux.js';
 
 const EFFORT_SHORT = { '': t('Default effort'), minimal: t('Minimal'), low: t('Low'), medium: t('Medium'), high: t('High'), xhigh: t('Extra high'), ultra: t('Ultra'), max: t('Max') };
@@ -378,9 +378,9 @@ function buildInspectorSpecs(agent, c, s, status, kitchenTitle, runs, usage) {
     arr(c.readOnlyDirs).length && [t('Read-only folders'), c.readOnlyDirs.join(', ')],
     status === 'model_unavailable' && [t('Last run'), t('This model could not be used. Choose another one with Edit, then retry.')],
     c.maxBudgetUsd > 0 && [t('Total cap'), `$${Number(c.maxBudgetUsd).toFixed(2)}`],
-    au && (au.daily_budget_usd != null || au.today_usd != null) && [t('Today'), `${au.daily_budget_usd != null
+    au && (au.daily_budget_usd != null || au.today_usd != null) && [t('Today'), `${t('Known spend')} ${au.daily_budget_usd != null
       ? t('{spent} of the {cap} daily cap', { spent: fmtUsd(au.today_usd) || '$0.00', cap: `$${Number(au.daily_budget_usd).toFixed(2)}` }) : fmtUsd(au.today_usd) || '$0.00'} · ${plural(Number(au.today_runs || 0), 'run')}`],
-    au && (tokTotal > 0 || runCount > 0) && [usage.days ? tn(usage.days, 'Last {n} day', 'Last {n} days') : t('All time'), `${fmtUsd(au.spent_usd ?? au.cost_usd ?? 0) || '$0.00'} · ${plural(runCount, 'run')}${tokTotal > 0 ? ` · ${t('{n} tokens', { n: fmtTokens(tokTotal) })}` : ''}`],
+    au && (tokTotal > 0 || runCount > 0) && [usage.days ? tn(usage.days, 'Last {n} day', 'Last {n} days') : t('All time'), `${t('Known spend')} ${fmtUsd(au.spent_usd ?? au.cost_usd ?? 0) || '$0.00'} · ${plural(runCount, 'run')}${tokTotal > 0 ? ` · ${t('{n} tokens', { n: fmtTokens(tokTotal) })}` : ''}`],
   ].filter(Boolean);
 }
 
@@ -483,7 +483,7 @@ export function renderKitchenInspector({
   const historySection = c
     ? kitchenSection(t('Recent turns'), kitchenList(runs.slice(0, 10).map((r) => {
         const toks = fmtTokens(Number(r.input_tokens || 0) + Number(r.output_tokens || 0));
-        const meta = [r.channel ? `#${r.channel}` : '', fmtDuration(r.started_at, r.ended_at), fmtUsd(r.cost_usd), toks ? t('{n} tokens', { n: toks }) : '', formatRelativeTime(r.started_at || r.created_at)].filter(Boolean).join(' · ');
+        const meta = [r.channel ? `#${r.channel}` : '', fmtDuration(r.started_at, r.ended_at), formatRunCost(r), toks ? t('{n} tokens', { n: toks }) : '', formatRelativeTime(r.started_at || r.created_at)].filter(Boolean).join(' · ');
         const jump = r.reply_seq ? tagBtn({ 'data-jump-seq': Number(r.reply_seq) }, `#${Number(r.reply_seq)}`)
           : r.trigger_seq ? tagBtn({ 'data-jump-seq': Number(r.trigger_seq) }, `↳ #${Number(r.trigger_seq)}`) : '';
         return listItem(
