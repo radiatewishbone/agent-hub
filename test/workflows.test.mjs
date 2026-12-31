@@ -591,20 +591,31 @@ test('LLM Council runs independent answers, anonymous reviews and one synthesis 
 test('Council scores only complete rankings and preserves critiques when a ballot is invalid', async () => {
   const ballot = 'A is weak.\nFINAL RANKING:\n1. Response B\n2. Response A';
   assert.deepEqual(parseBallot(ballot, ['A', 'B']), ['B', 'A']);
+  assert.deepEqual(parseBallot('1. **Response B**\n2) Response A\n', ['A', 'B']), ['B', 'A'], 'some AIs send the list alone');
   for (const text of ['Response B beats Response A', ballot.replace('2.', '1.'), ballot.replace('B', 'A'), ballot + '\n3. Response C', ballot.slice(0, -14)]) {
     assert.equal(parseBallot(text, ['A', 'B']), null);
   }
   const updates = [];
   await runCouncil(['one', 'two', 'three'], 'Q', async (id, stage, prompt) => {
     if (stage === 'Independent answer') return id === 'three' ? null : 'opinion';
-    if (stage === 'Peer review') return id === 'three' ? 'No preference' : ballot;
+    if (stage === 'Peer review') return id === 'two' ? 'No preference' : ballot;
     assert.equal(id, 'one');
     assert.match(prompt, /1\.00/);
     assert.match(prompt, /No preference/);
     return 'joint answer';
   }, (body) => updates.push(body));
   assert.equal(updates.length, 1);
-  assert.match(updates[0], /2\/3 valid ballots · 2\/3 answers/);
+  assert.match(updates[0], /1\/2 valid ballots · 2\/3 answers/);
+});
+
+test('A council goes on without a chair that did not answer', async () => {
+  const turns = [];
+  const final = await runCouncil(['one', 'two', 'three'], 'Q', async (id, stage) => {
+    turns.push(`${id} ${stage}`);
+    return id === 'one' ? null : stage === 'Final answer' ? 'joint answer' : 'opinion';
+  }, () => {});
+  assert.equal(final, 'joint answer');
+  assert.deepEqual(turns.slice(3), ['two Peer review', 'three Peer review', 'two Final answer']);
 });
 
 test('Council stops before review if only one agent answers', async () => {

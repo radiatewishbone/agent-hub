@@ -106,6 +106,7 @@ const SCHEMA_SQL = `
     lead_uid TEXT NOT NULL, channel TEXT NOT NULL, council_channel TEXT NOT NULL, members_json TEXT NOT NULL,
     PRIMARY KEY (lead_uid, channel)
   );
+  CREATE TABLE IF NOT EXISTS runner_council_rounds (seq INTEGER PRIMARY KEY, request_seq INTEGER);
   CREATE TABLE IF NOT EXISTS runner_workflows (
     id TEXT PRIMARY KEY, spec_json TEXT NOT NULL, created_at TEXT NOT NULL, updated_at TEXT NOT NULL
   );
@@ -595,6 +596,11 @@ export class RunnerStore {
   unlinkCouncil(leadUid, channel) {
     this.#run('DELETE FROM runner_councils WHERE lead_uid = ? AND channel = ?', leadUid, channel);
   }
+
+  /** A council at work: its question, and the lead's message that asked for it. Whatever is left here at a start was cut off. */
+  openCouncil(seq, requestSeq) { this.#run('INSERT OR REPLACE INTO runner_council_rounds (seq, request_seq) VALUES (?, ?)', seq, requestSeq); }
+  closeCouncil(seq) { this.#run('DELETE FROM runner_council_rounds WHERE seq = ?', seq); }
+  openCouncils() { return this.#all('SELECT seq, request_seq FROM runner_council_rounds ORDER BY seq'); }
 
   listWorkflows() {
     return this.#all('SELECT id, spec_json, created_at, updated_at FROM runner_workflows ORDER BY updated_at DESC, id ASC')

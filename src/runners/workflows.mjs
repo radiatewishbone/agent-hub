@@ -231,7 +231,7 @@ const role = (spec) => Object.freeze({
 
 const councilMember = {
   tier: 'reasoning', approvalMode: 'read-only',
-  promptTemplate: 'Follow the current council stage independently. Do not edit files, identify yourself, contact other agents or consult room history. Give your response directly to the human and stop.',
+  promptTemplate: 'You sit on a council. During a council do only what the current stage asks: do not identify yourself, contact other agents or look up the room history. Do not edit files. Give your response directly to the human and stop.',
 };
 
 export const WORKFLOW_TEMPLATES = Object.freeze([
@@ -445,8 +445,8 @@ export const WORKFLOW_TEMPLATES = Object.freeze([
     summary: 'The agents rank anonymous answers before the chair synthesizes a recommendation.',
     name: 'LLM Council',
     tagline: 'Three independent answers, anonymous peer review and one final answer.',
-    howItWorks: 'Three agents answer independently. Each provider receives all answers without author labels for review and ranking. The chair weighs the reviews and writes the final answer. All seven turns appear in one thread.',
-    whenToUse: 'Use for difficult decisions where you want a recommendation and the arguments behind it.',
+    howItWorks: 'Three agents answer on their own. Then each ranks all the answers without seeing who wrote them. The chair weighs the reviews and writes the final answer. That makes seven turns, all in one thread.',
+    whenToUse: 'Hard decisions where you want one recommendation and the arguments behind it.',
     kickoffPlaceholder: 'What should the council decide?',
     roles: Object.freeze([
       role({ key: 'chair', label: 'Chair', defaultHandle: 'chair', roleHint: 'Answers, reviews and writes the final answer', ...councilMember }),

@@ -98,10 +98,6 @@ npx github:utazora/utazora start --open
 
 Everyday chat stays in **Simple**. Switch to **Full** for diffs, pull requests, terminals, worktrees, the board and Radar.
 
-For a joint recommendation, open **Workflows → LLM Council**, choose three agents and enter a question. Each provider receives all answers without author labels and ranks them, including its own. The first agent chairs the council and writes the final answer. Open the question thread to inspect all seven turns and the average ranks. Incomplete ballots are excluded. Start a new workflow for each question.
-
-To let a managed lead consult on demand, open **Workflows → LLM Council** in the lead’s room. Choose the lead, configure the three members and click **Connect Council**. Then tell the lead, for example, “When you’re torn between designs, consult the council and continue with its recommendation.” The lead sends a self-contained question by replying with `/council` followed by the question. Each consultation uses fresh sessions in a separate thread in the council room. The chair’s answer returns to the original thread and the lead resumes there, subject to room relay settings. Open the same preset to disconnect.
-
 ## Install
 
 **Desktop app.** [Download it](https://utazora.com/#download) for Windows, macOS or Linux, or get the files and checksums from [version 0.7.3](https://github.com/utazora/utazora/releases/tag/v0.7.3). If the first start is stopped, press **More info** and then **Run anyway** on Windows, or **Open Anyway** in System Settings, under Privacy & Security, on a Mac. If Edge holds the file back, press **…** beside it and **Keep**, then the arrow beside Delete and **Keep anyway**. The Linux AppImage needs `chmod +x` first; on Ubuntu and Debian, the DEB puts Utazora in your app menu.

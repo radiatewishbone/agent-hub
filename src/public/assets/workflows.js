@@ -46,8 +46,8 @@ export const TEMPLATE_WORDS = {
   'llm-council': {
     name: t('LLM Council'),
     tagline: t('Three independent answers, anonymous peer review and one final answer.'),
-    howItWorks: t('Three agents answer independently. Each provider receives all answers without author labels for review and ranking. The chair weighs the reviews and writes the final answer. All seven turns appear in one thread.'),
-    whenToUse: t('Use for difficult decisions where you want a recommendation and the arguments behind it.'),
+    howItWorks: t('Three agents answer on their own. Then each ranks all the answers without seeing who wrote them. The chair weighs the reviews and writes the final answer. That makes seven turns, all in one thread.'),
+    whenToUse: t('Hard decisions where you want one recommendation and the arguments behind it.'),
     kickoffPlaceholder: t('What should the council decide?'),
     roles: {
       chair: [t('Chair'), t('Answers, reviews and writes the final answer')],
@@ -553,14 +553,14 @@ function launchLabel() {
   return wf.taskPrompt.trim() ? t('Start') : t('Set Up Team');
 }
 
-function councilOptions(here) {
+function councilOptions() {
   if (!wf.councilLeads.length) return '';
   const choices = wf.councilLeads.filter((a) => !a.council).map(({ id }) =>
     `<option value="${esc(id)}"${wf.councilLead === id ? ' selected' : ''}>@${esc(id)}</option>`).join('');
   const links = wf.councilLeads.filter((a) => a.council).map(({ id, council }) =>
     `<p class="field-hint">@${esc(id)} → #${esc(roomLabel(council))} <button type="button" class="btn-secondary btn-xs" data-wf-unlink="${esc(id)}">${t('Disconnect')}</button></p>`).join('');
-  return links + (choices ? field(t('Connect a lead in #{room}', { room: here }),
-    `<select id="wfCouncilLead" class="field-select compact"><option value="">${t('Ask a question now')}</option>${choices}</select>`) : '');
+  return links + (choices ? field(t('Who asks the council'),
+    `<select id="wfCouncilLead" class="field-select compact"><option value="">${t('Me, now')}</option>${choices}</select>`) : '');
 }
 
 function adviceSlot() {
@@ -579,9 +579,9 @@ function templateHtml(tpl) {
     + `<div class="wf-detail-head"><h3 class="wf-detail-title">${esc(textOf(tpl, 'name'))}</h3><div class="wf-detail-actions">${actions}</div></div>`
     + `<p class="wf-flow-bar">${renderFlow()}</p>`
     + `<dl class="wf-explain-grid"><div><dt>${t('How it works')}</dt><dd>${esc(textOf(tpl, 'howItWorks'))}</dd></div><div><dt>${t('When to use it')}</dt><dd>${esc(textOf(tpl, 'whenToUse'))}</dd></div></dl>`
-    + (tpl.id === 'llm-council' ? councilOptions(here) : '')
-    + (linked ? `<p class="field-hint">${t('Tell the lead when to consult. Each question goes to a fresh council thread in a new room. Only the final answer returns here and the lead resumes.')}</p>` : `<label class="wf-field wf-task"><span class="wf-section-label">${t('Task')}</span><textarea id="wfTaskPrompt" class="field-textarea" rows="3" placeholder="${esc(textOf(tpl, 'kickoffPlaceholder'))}">${esc(wf.taskPrompt)}</textarea></label>`
-    + `<p class="field-hint">${tpl.id === 'llm-council' ? t('Enter a question to start the council.') : t('Without a task the team is set up and waits for your first message in the room.')}</p>`)
+    + (tpl.id === 'llm-council' ? councilOptions() : '')
+    + (linked ? `<p class="field-hint">${t('Tell @{lead} when to ask the council. Each question gets its own thread in the council’s room. The final answer comes back here, and @{lead} goes on.', { lead: esc(wf.councilLead) })}</p>` : `<label class="wf-field wf-task"><span class="wf-section-label">${t('Task')}</span><textarea id="wfTaskPrompt" class="field-textarea" rows="3" placeholder="${esc(textOf(tpl, 'kickoffPlaceholder'))}">${esc(wf.taskPrompt)}</textarea></label>`
+    + (tpl.id === 'llm-council' ? '' : `<p class="field-hint">${t('Without a task the team is set up and waits for your first message in the room.')}</p>`))
     + adviceSlot()
     + `<div class="wf-roles-head-row"><h4 class="wf-section-label">${t('Agents')}</h4><button type="button" class="btn-secondary btn-xs${wf.changed.has(tpl.id) ? '' : ' hidden'}" id="wfResetBtn">${t('Undo Changes')}</button></div>`
     + `<div class="wf-roles-list">${agentsOf(tpl).map(renderAgent).join('')}</div>`

@@ -395,6 +395,7 @@ export class RunnerManager {
     this.live = new Map();
     this.pendingApprovals = new Map();
     this.hopPauses = new Map();
+    this.councils = new Set(); // those at work
     this.pendingGit = new Set(); // git work in an agent's folder; close() waits for it
     this.folderRecords = new Set(); // runs that just ended and are still recording what they changed
     this.precompacted = new Map();
@@ -455,6 +456,7 @@ export class RunnerManager {
     this.autoUpdateTimer = setInterval(() => this.maybeRunAutoUpdates().catch(() => {}), 30 * 60_000);
     this.autoUpdateTimer.unref?.();
     this.jobs.startAutoJobs();
+    setImmediate(() => this.#endLostCouncils());
   }
 
   #newState(config) {
@@ -1105,9 +1107,17 @@ export class RunnerManager {
   onChannelRenamed(from, to) {
     this.store.renameSessionChannel(from, to);
     for (const st of this.agents.values()) {
-      if (st.sessionsByChannel?.has(from)) {
-        st.sessionsByChannel.set(to, st.sessionsByChannel.get(from));
-        st.sessionsByChannel.delete(from);
+      for (const [was, now] of [[from, to], [outsideSession(from), outsideSession(to)]]) {
+        if (!st.sessionsByChannel?.has(was)) continue;
+        st.sessionsByChannel.set(now, st.sessionsByChannel.get(was));
+        st.sessionsByChannel.delete(was);
+      }
+      // The answer at work belongs in the room under its new name. Posted under the old one it would bring that room back.
+      for (const ctx of [st.current, st.ending]) {
+        if (ctx?.channel !== from) continue;
+        ctx.channel = ctx.msg.channel = to;
+        const view = this.live.get(ctx.run_id);
+        if (view) view.channel = to;
       }
       if (st.toldPorts.has(from)) {
         st.toldPorts.set(to, st.toldPorts.get(from));
@@ -1650,6 +1660,7 @@ export class RunnerManager {
     this.paused = true;
     let interrupted = 0;
     if (interruptRunning) {
+      this.#stopCouncils();
       for (const st of this.agents.values()) {
         if (st.current) { this.interrupt(st.config.id); interrupted++; }
       }
@@ -1660,6 +1671,7 @@ export class RunnerManager {
 
   stopAll({ pause = false } = {}) {
     if (pause) this.paused = true;
+    this.#stopCouncils();
     let interrupted = 0;
     let dropped = 0;
     const affected = [];
@@ -2356,7 +2368,7 @@ export class RunnerManager {
     st.recentRuns.push(Date.now());
     this.hopPauses.delete(`${msg.channel}:${st.config.id}`);
     const followup = (st.current || st.ending) && msg.seq && this.#isHumanSender(msg) ? 'waiting' : '';
-    const run = this.store.createRun({ agent_id: st.config.id, instance_uid: st.config.uid, channel: msg.channel, trigger_seq: msg.seq, hop, followup, outside: Boolean(this.#outside(msg)) });
+    const run = this.store.createRun({ agent_id: st.config.id, instance_uid: st.config.uid, channel: msg.channel, trigger_seq: msg.seq, hop, followup, outside: Boolean(council || this.#outside(msg)) });
     const rawOv = msg.meta?.overrides || msg.meta?.turn_overrides || null;
     const item = {
       id: `q_${crypto.randomUUID().slice(0, 10)}`, msg, hop, run, council,
@@ -3040,7 +3052,7 @@ export class RunnerManager {
       const root = link && msg.reply_to && msg.meta?.managed ? this.db.getMessage(msg.reply_to) : null;
       if (link && (!st.current.untrustedTrigger || (root?.meta?.actor === 'human' && this.#isHumanSender(root)))) {
         st.current.councilLink = link;
-        parts.push(`If the owner wants you to consult the LLM Council and a decision needs it, reply with ONLY "/council " followed by a self-contained question, options and constraints for #${link.channel}. Omit secrets. Stop there. You will resume in this thread with the chair's answer.`);
+        parts.push(`If the owner wants you to consult the LLM Council and a decision needs it, reply with ONLY "/council " followed by a self-contained question, options and constraints for #${this.#roomLabel(link.channel)}. Omit secrets. Stop there. You will resume in this thread with the chair's answer.`);
       }
     }
     const everyone = blindRound ? '' : this.#calledTogether(msg, c);
@@ -3088,9 +3100,11 @@ export class RunnerManager {
       const since = this.store.lastFinishedRunSeq(c.uid, msg.channel);
       const history = this.db.readMessages({ channel: msg.channel, before_seq: msg.seq, limit: Math.min(200, c.contextMessages * 3) });
       // What people outside ask is not part of the room's talk, unless this message is about it.
-      const apart = (m) => this.#outside(m) && (m.reply_to ?? m.seq) !== msg.reply_to;
-      const recent = this.db.filterMessagesForViewer(history, c.id).filter((m) => m.seq > since && m.sender !== c.id && !m.meta?.managed_notice && !(origin && m.meta?.imported) && !apart(m)).slice(-c.contextMessages);
-      if (recent.length) parts.push(`Recent messages in #${msg.channel} since your last reply:\n${recent.map((m) => fmt(m, 1200)).join('\n')}`);
+      // Nor is what a council said in another thread. Its members spoke there in sessions of their own, so each needs to read itself too.
+      const inCouncil = (m) => Boolean(m.meta?.council_stage);
+      const apart = (m) => (this.#outside(m) || (inCouncil(m) && msg.reply_to)) && (m.reply_to ?? m.seq) !== msg.reply_to;
+      const recent = this.db.filterMessagesForViewer(history, c.id).filter((m) => m.seq > since && (m.sender !== c.id || inCouncil(m)) && !m.meta?.managed_notice && !(origin && m.meta?.imported) && !apart(m)).slice(-c.contextMessages);
+      if (recent.length) parts.push(`Recent messages in #${msg.channel} since your last reply:\n${recent.map((m) => fmt(m, m.meta?.council_stage === 'Final answer' ? 8000 : 1200)).join('\n')}`);
     }
     if (msg.reply_to && !portableHandoff) {
       const root = this.db.getMessage(msg.reply_to);
@@ -4095,7 +4109,7 @@ export class RunnerManager {
           posted = this.runtime.postAndBroadcast({
             channel: ctx.msg.channel, sender: c.id, reply_to: ctx.msg.reply_to ?? ctx.msg.seq,
             kind: status === 'error' && !limit ? 'alert' : 'chat', client: 'agent-hub', allowArchived: true,
-            body: consultation ? `**Consulting the LLM Council**\n\n${consultation}` : council ? `**${council.stage}**\n\n${body}` : body,
+            body: consultation ? `**Consulting the LLM Council in #${this.#roomLabel(ctx.councilLink.channel)}**\n\n${consultation}` : council ? `**${council.stage}**\n\n${body}` : body,
             wake: !council && !consultation,
             meta: {
               managed: true, run_id: ctx.run_id, trigger_seq: ctx.msg?.seq ?? null, channel: ctx.channel, hop: ctx.hop + 1,
@@ -4722,67 +4736,97 @@ export class RunnerManager {
     return { ok: true, id: clean };
   }
 
-  async #consultCouncil(lead, link, request, question) {
-    const { channel, reply_to, seq } = request;
-    const stillLinked = () => {
-      if (this.closed || lead.deleted || this.db.getChannel(channel)?.archived !== false) return false;
-      const source = this.db.getMessage(seq);
-      const root = this.db.getMessage(reply_to);
-      if (!root || root.deleted_at || root.channel !== channel) return false;
-      const current = this.store.councilFor(lead.config.uid, channel);
-      return source && !source.deleted_at && source.channel === channel && current?.channel === link.channel &&
-        current.members.every((uid, i) => uid === link.members[i]) && this.#isAllowedByChannelRoster(lead, channel);
+  #roomLabel(name) { return this.db.getChannel(name)?.display_name || name; }
+
+  /** A lead asked its council. The answer comes back into the lead's thread, and the lead goes on there. */
+  async #consultCouncil(lead, link, { seq }, question) {
+    // The lead's message as it is now, since its room can be renamed meanwhile. Null when nobody waits for the answer any more.
+    const waiting = () => {
+      const asked = !this.closed && !lead.deleted && this.db.getMessage(seq);
+      const root = asked && this.db.getMessage(asked.reply_to);
+      if (!root || asked.deleted_at || root.deleted_at || root.channel !== asked.channel || this.db.getChannel(asked.channel)?.archived !== false) return null;
+      const linked = this.store.councilFor(lead.config.uid, asked.channel)?.members.join();
+      return linked === link.members.join() && this.#isAllowedByChannelRoster(lead, asked.channel) ? asked : null;
     };
-    if (!stillLinked()) return;
-    let final, councilSeq;
+    const request = waiting();
+    if (!request) return;
+    let round = null, councilSeq;
     try {
       const target = this.#requireOpenChannel(link.channel);
       const members = link.members.map((uid) => [...this.agents.values()].find((st) => st.config.uid === uid)?.config.id);
-      if (members.every(Boolean) && target.workspace_id === this.db.getChannel(channel).workspace_id && question.length <= 16000) {
+      if (members.every(Boolean) && target.workspace_id === this.db.getChannel(request.channel).workspace_id && question.length <= 16000) {
         const { message } = this.runtime.postAndBroadcast({
           channel: link.channel, sender: 'system', kind: 'chat', subject: 'LLM Council', body: question,
           meta: { council_request: seq }, wake: false,
         });
         councilSeq = message.seq;
-        final = await this.#startCouncil(message, members);
+        round = await this.#startCouncil(message, members, seq);
       }
     } catch (err) {
       this.#pushLog(lead, 'council', redactSecrets(err.message));
     }
-    if (!stillLinked()) return;
+    const asked = waiting();
+    if (!asked) return;
+    if (round?.stopped) return this.#notice(asked, `The council was stopped, so \`${lead.config.id}\` did not go on. Mention it to continue.`, lead.config.id);
+    const final = round?.final;
     const { message } = this.runtime.postAndBroadcast({
-      channel, reply_to, sender: 'system', to: [lead.config.id], kind: final ? 'chat' : 'alert',
+      channel: asked.channel, reply_to: asked.reply_to, sender: 'system', to: [lead.config.id], kind: final ? 'chat' : 'alert',
       body: final ? `**LLM Council · Final answer**\n\n${final}` : 'The LLM Council could not reach a final answer. Continue with the available evidence or ask the owner.',
-      meta: { council_result: seq, council_seq: councilSeq, hop: request.meta.hop }, delivery_mode: 'queue', wake: false,
+      meta: { council_result: seq, council_seq: councilSeq, hop: asked.meta.hop }, delivery_mode: 'queue', wake: false,
     });
     // Target just the caller, even when the chair quoted other handles. Respect relay review and hop limits.
     const delivery = this.wakeAgent(lead.config.id, message);
     if (!delivery.ok) this.#notice(message, `@${lead.config.id} could not resume automatically (${delivery.reason}). Mention the lead to continue.`, lead.config.id);
   }
 
-  #startCouncil(root, members) {
+  async #startCouncil(root, members, requestSeq = null) {
     const roster = new Map(members.map((id) => [id, this.agents.get(id)]));
-    const active = () => {
-      if (this.closed) return false;
-      const message = this.db.getMessage(root.seq);
-      return message && !message.deleted_at && !this.db.getChannel(root.channel)?.archived;
+    const round = { stopped: false, final: '' };
+    this.councils.add(round);
+    this.store.openCouncil(root.seq, requestSeq);
+    // Read again for every turn: its room can be renamed or archived, and the question deleted.
+    const asked = () => {
+      const message = this.closed ? null : this.db.getMessage(root.seq);
+      return message && !message.deleted_at && !this.db.getChannel(message.channel)?.archived ? message : null;
     };
     const announce = (body) => {
-      if (active()) this.runtime.postAndBroadcast({
-        channel: root.channel, reply_to: root.seq, sender: 'system', kind: 'status', body, wake: false,
+      const message = asked();
+      if (message) this.runtime.postAndBroadcast({
+        channel: message.channel, reply_to: message.seq, sender: 'system', kind: 'status', body, wake: false,
       });
     };
     const turn = (id, stage, prompt) => new Promise((resolve) => {
-      const st = roster.get(id);
-      if (!active() || st.deleted || this.#blockReasonFor(st, root)) return resolve();
+      const st = roster.get(id), message = asked();
+      if (round.stopped || !message || st.deleted || this.#blockReasonFor(st, message)) return resolve();
       // Keep stage instructions internal. Only the original question is a room trigger.
-      const council = { stage, prompt, resolve, sessionKey: `${root.channel} (council ${root.seq})` };
-      if (!this.#enqueue(st, root, 0, { council }).queued) resolve();
+      const council = { stage, prompt, resolve, sessionKey: `council ${root.seq}` };
+      if (!this.#enqueue(st, message, 0, { council }).queued) resolve();
     });
-    return runCouncil(members, root.body, turn, announce).catch((err) => {
+    try {
+      round.final = await runCouncil(members, root.body, turn, announce, () => !round.stopped);
+      if (round.stopped) announce('Council stopped. What it has written so far stays in this thread.');
+    } catch (err) {
       this.#pushLog(roster.get(members[0]), 'council', redactSecrets(err.message));
       announce('Council stopped before completion. Check the runner logs.');
-    });
+    } finally {
+      this.councils.delete(round);
+      if (!this.closed) this.store.closeCouncil(root.seq);
+    }
+    return round;
+  }
+
+  /** Stopping everyone also ends their councils. Otherwise the next stage would start all of them again. */
+  #stopCouncils() { for (const round of this.councils) round.stopped = true; }
+
+  /** A council lives in memory. After a restart its thread and the lead that asked are told that it is over. */
+  #endLostCouncils() {
+    if (this.closed) return;
+    for (const { seq, request_seq } of this.store.openCouncils()) {
+      this.store.closeCouncil(seq);
+      const question = this.db.getMessage(seq), request = request_seq && this.db.getMessage(request_seq);
+      if (question && !question.deleted_at) this.#notice(question, 'Council stopped because Utazora restarted. What it has written so far stays in this thread.');
+      if (request && !request.deleted_at) this.#notice(request, `The council ended when Utazora restarted, so \`${request.sender}\` did not go on. Mention it to continue.`, request.sender);
+    }
   }
 
   async applyWorkflow(body = {}, { defaultHuman = 'human', actor = 'human' } = {}) {
@@ -4979,7 +5023,7 @@ export class RunnerManager {
         to: [],
         kind: 'system',
         subject: `Workflow ready: ${tpl.name}`,
-        body: lead ? `LLM Council ready for @${lead.config.id} in #${source.name}. Each consultation starts a fresh thread.` : `Agents: ${teamSummary}\nMention ${entryHandles.map((h) => `@${h}`).join(' and ')} to start.`,
+        body: lead ? `LLM Council ready for @${lead.config.id} in #${this.#roomLabel(source.name)}. Each consultation starts a fresh thread.` : `Agents: ${teamSummary}\nMention ${entryHandles.map((h) => `@${h}`).join(' and ')} to start.`,
         meta: { workflow: { id: tpl.id, name: tpl.name, agents: planned.map((p) => p.id) } },
         wake: false,
         client: 'web',
