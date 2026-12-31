@@ -2327,15 +2327,15 @@ async function heavyJob({ page, url, runner }) {
   assert.ok(await form.evaluate(el => el.scrollWidth <= el.clientWidth + 1));
   await form.getByRole('button', { name: 'Create Job' }).press('Enter');
   const row = page.locator('article[data-job-id]').filter({ hasText: 'Package' });
-  await row.getByText(/Start manually/).waitFor();
+  await row.getByText(/held the slot/).waitFor();
   const job = runner.jobs.listJobs().find(j => j.name === 'Package');
-  assert.deepEqual([job.heavy, job.status, job.auto_start, job.pid], [true, 'blocked', false, null]);
+  assert.deepEqual([job.heavy, job.status, job.auto_start, job.pid], [true, 'blocked', true, null]);
   assert.ok(await row.evaluate(el => el.scrollWidth <= el.clientWidth + 1));
   await page.locator(`article[data-job-id="${current.id}"] [data-job-action=stop]`).press('Enter');
   await page.locator(`article[data-job-id="${current.id}"] [data-job-action=start]`).waitFor();
   await row.locator('[data-job-action=start]').press('Enter');
   await row.getByText(/exit 0/).waitFor();
-  assert.equal(await row.getByText(/Start manually/).count(), 0);
+  assert.equal(await row.getByText(/held the slot/).count(), 0);
 }
 
 for (const engine of [chromium, webkit].filter((e) => !process.env.ROOM_BROWSER || e.name() === process.env.ROOM_BROWSER)) {

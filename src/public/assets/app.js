@@ -11742,7 +11742,7 @@ function bindEvents() {
     '[data-job-action]': (b) => withToast(async () => {
       const { jobAction: act, jobId: jid } = b.dataset;
       if (act === 'confirm-exit') {
-        if (!window.confirm(t('Have you checked on this computer that the job and all its child processes have exited? This only marks the job stopped. Automatic startup stays off.'))) return;
+        if (!window.confirm(t('Have you checked on this computer that the job and all its child processes have exited? This only marks the job stopped.'))) return;
         await postJson(`/api/runner/jobs/${encodeURIComponent(jid)}/confirm-exit`, { revision: b.dataset.revision, verified: true });
       } else if (act === 'delete') {
         await delJson(`/api/runner/jobs/${encodeURIComponent(jid)}`);

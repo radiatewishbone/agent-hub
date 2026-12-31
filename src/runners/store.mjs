@@ -1,7 +1,9 @@
 // SQLite persistence for managed agents (additive tables only; backward-compatible with older hubs).
 import crypto from 'node:crypto';
+import os from 'node:os';
 import { nowIso } from '../config.mjs';
 import { buildSafeFtsQuery, searchTerms } from '../db.mjs';
+import { stillRuns } from './env.mjs';
 
 const MAX_EVENT_BYTES = 128 * 1024;
 const MAX_APPROVAL_BYTES = 2 * 1024 * 1024;
@@ -192,11 +194,17 @@ export class RunnerStore {
     this.#run("UPDATE runner_approvals SET status = 'expired', decided_at = ? WHERE status = 'pending' AND NOT (tool_name = 'AskUserQuestion' AND expires_at = '' AND run_id IN (SELECT id FROM runner_runs WHERE status = 'done'))", ts);
     this.#run("UPDATE runner_runs SET status = 'not_started', ended_at = ?, error = 'hub restarted before it started' WHERE status = 'queued'", ts);
     this.#run("UPDATE runner_runs SET status = 'interrupted', ended_at = ?, error = 'hub restarted mid-run; check its work before retrying' WHERE status IN ('running','awaiting_approval')", ts);
-    // Scheduled jobs had no child. Older interrupted rows did not distinguish the two cases.
-    this.#run("UPDATE runner_jobs SET status = 'stopped', pid = NULL WHERE status = 'scheduled'");
-    this.#run(`UPDATE runner_jobs SET status = 'unconfirmed', pid = NULL, last_exit_code = NULL,
-      auto_start = 0, last_stopped_at = NULL, exit_revision = lower(hex(randomblob(16)))
-      WHERE status IN ('running','interrupted','unconfirmed')`);
+    // Scheduled jobs had no child. Up to 0.7.2 every job of an earlier start was 'interrupted' and could be started again.
+    this.#run("UPDATE runner_jobs SET status = 'stopped', pid = NULL WHERE status IN ('scheduled','interrupted')");
+    // After a sudden end of the room a job may still run. It is over when its process is gone or the computer has started
+    // again since, and then it comes back as after any other end. Otherwise a person has to look.
+    const booted = Date.now() - os.uptime() * 1000;
+    for (const { id, pid, last_started_at } of this.#all("SELECT id, pid, last_started_at FROM runner_jobs WHERE status IN ('running','unconfirmed')")) {
+      const over = Date.parse(last_started_at) < booted || (pid > 1 && !stillRuns(pid));
+      this.#run(`UPDATE runner_jobs SET last_exit_code = NULL, ${over
+        ? "status = 'stopped', pid = NULL, exit_revision = NULL"
+        : "status = 'unconfirmed', last_stopped_at = NULL, exit_revision = lower(hex(randomblob(16)))"} WHERE id = ?`, id);
+    }
   }
 
   // ---------------- Agent configs & API keys ----------------
@@ -546,7 +554,7 @@ export class RunnerStore {
       ))`, ts, ts, id).changes > 0;
     if (!started) {
       // Never overwrite an outstanding reservation, even for the same job.
-      this.#run(`UPDATE runner_jobs SET status = 'blocked', auto_start = 0, updated_at = ?
+      this.#run(`UPDATE runner_jobs SET status = 'blocked', updated_at = ?
         WHERE id = ? AND heavy != 0 AND status NOT IN ('running','unconfirmed','interrupted')`, ts, id);
     }
     return started;
@@ -554,7 +562,7 @@ export class RunnerStore {
 
   confirmJobExit(id, revision) {
     const ts = nowIso();
-    return this.#run(`UPDATE runner_jobs SET status = 'stopped', exit_revision = NULL,
+    return this.#run(`UPDATE runner_jobs SET status = 'stopped', pid = NULL, exit_revision = NULL,
       last_stopped_at = ?, updated_at = ? WHERE id = ? AND status = 'unconfirmed' AND exit_revision = ?`,
       ts, ts, id, revision).changes > 0;
   }

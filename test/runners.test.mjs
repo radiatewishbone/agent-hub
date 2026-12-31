@@ -2479,7 +2479,7 @@ test('external exit requires a fresh local owner confirmation, without automatic
   t.after(cleanup);
   const store = hub.runtime.runner.store;
   const { id } = store.createJob({ name: 'lost', command: 'fixture-only' });
-  store.updateJob(id, { status: 'interrupted', last_exit_code: 7 });
+  store.updateJob(id, { status: 'running', last_exit_code: 7 });
   store.migrate();
   const url = '/api/runner/jobs/' + id + '/confirm-exit';
   const old = store.getJob(id).exit_revision;
@@ -2724,7 +2724,7 @@ test('heavy jobs share one slot while ordinary probes still run', async (t) => {
   assert.equal(saved.status, 201);
   const next = saved.json.job;
   assert.equal(next.status, 'blocked');
-  assert.equal(next.auto_start, false);
+  assert.equal(next.auto_start, true);
   assert.equal(next.last_started_at, null);
   for (const action of ['start', 'restart']) {
     assert.equal((await owner('POST', url + '/' + next.id + '/' + action)).status, 409);

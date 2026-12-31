@@ -210,7 +210,7 @@ export function renderJobsPanel(jobs = [], { localOwner = false, showForm = fals
           j.interval_sec > 0 ? everyText(j.interval_sec) : RESTART_WORDS[j.restart_policy] || j.restart_policy,
           j.pid ? `pid ${j.pid}` : '', !uncertain && !blocked && j.status !== 'running' && j.last_exit_code != null ? t('exit {code}', { code: j.last_exit_code }) : '',
           !(j.restart_count > 0) ? '' : j.interval_sec > 0 ? tn(j.restart_count, '{n} run', '{n} runs') : tn(j.restart_count, '{n} restart', '{n} restarts'),
-          j.auto_start && !uncertain ? t('starts with Utazora') : '',
+          j.auto_start ? t('starts with Utazora') : '',
         ].filter(Boolean).join(' · ');
         const logsOpen = selectedJobId === j.id;
         const logsBlock = logsOpen
@@ -219,7 +219,7 @@ export function renderJobsPanel(jobs = [], { localOwner = false, showForm = fals
         return `<article class="board-job-row" data-job-id="${id}">
           <div class="board-job-main">
             <div class="board-job-head"><strong>${escHtml(j.name)}</strong><span class="tag-pill ${JOB_STATUS_CLS[j.status] || ''}">${escHtml(JOB_STATUS_WORDS[j.status] || j.status)}</span><span class="mono-meta">${escHtml(meta)}</span></div>
-            ${blocked ? `<p class="mono-meta">${t('Another heavy job held the slot. Auto-start is off. Start manually when the other job has exited.')}</p>` : ''}
+            ${blocked ? `<p class="mono-meta">${t('Another heavy job held the slot. Start this one when the other has exited.')}</p>` : ''}
             <code class="board-job-cmd">${escHtml([j.command, ...(j.args || [])].join(' ').slice(0, 180))}</code>${logsBlock}
           </div>
           <div class="board-job-actions" data-owner-only="1">

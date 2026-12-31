@@ -192,7 +192,7 @@ export class JobSupervisor {
             child.off('close', done);
             rt.wait = null;
             this.#flushLogs(id, rt);
-            this.#setState(id, { status: 'unconfirmed', pid: null, auto_start: false });
+            this.#setState(id, { status: 'unconfirmed' }); // With its PID, so that the next start can see whether it is gone.
             reject(unconfirmed());
           }, 2500);
           const done = () => { clearTimeout(timeout); resolve(this.store.getJob(id)); };

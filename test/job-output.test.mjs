@@ -42,7 +42,7 @@ test('a stop timeout keeps the child fenced until close, including concurrent co
   assert.equal((await jobs.watchJob(id, attempt, 2, 30000, new EventEmitter())).kind, 'state');
   for (const r of await stops) assert.equal(r.status, 'rejected');
   assert.equal(store.getJob(id).status, 'unconfirmed');
-  assert.equal(store.getJob(id).auto_start, false);
+  assert.equal(store.getJob(id).auto_start, true, 'as the owner set it');
   assert.equal(store.getJobLogs(id).at(-1).text, 'still live');
   assert.throws(() => jobs.startJob(id), /unconfirmed/);
   const retry = jobs.stopJob(id);
@@ -96,7 +96,8 @@ test('shutdown and recovery never signal or restart an unresolved child', async 
   const { jobs, store, children, create, db } = fixture(t);
   const id = create({ auto_start: true });
   const legacy = create();
-  store.updateJob(legacy, { status: 'running', pid: 1234, auto_start: true, last_exit_code: 7 });
+  store.updateJob(legacy, { status: 'running', pid: 1234, auto_start: true, last_exit_code: 7, last_started_at: new Date().toISOString() });
+  const kill = t.mock.method(process, 'kill', () => true); // 1234 still runs.
   t.mock.timers.enable({ apis: ['setTimeout'] });
   const closing = jobs.close();
   t.mock.timers.tick(2500);
@@ -108,11 +109,44 @@ test('shutdown and recovery never signal or restart an unresolved child', async 
   for (const key of [id, legacy]) {
     const row = store.getJob(key);
     assert.equal(row.status, 'unconfirmed');
-    assert.equal(row.pid, null);
+    assert.equal(row.pid, key === legacy ? 1234 : null);
+    assert.equal(row.auto_start, true);
     assert.equal(row.last_exit_code, null);
     await assert.rejects(fresh.restartJob(key), /unconfirmed/);
     await assert.rejects(fresh.deleteJob(key), /unconfirmed/);
   }
+  assert.ok(kill.mock.calls.every((call) => call.arguments[1] === 0), 'it only looks');
+});
+
+test('after a sudden end a job comes back by itself, unless its process may still be there', (t) => {
+  const { store, children, create, db } = fixture(t);
+  const left = new Set();
+  t.mock.method(process, 'kill', (pid) => {
+    if (left.has(Math.abs(pid))) return true;
+    throw Object.assign(new Error('no such process'), { code: 'ESRCH' });
+  });
+  const uptime = t.mock.method(os, 'uptime', () => 86_400);
+  const id = create({ auto_start: true });
+  const next = (started, pid) => {
+    store.updateJob(id, { status: 'running', pid, last_started_at: new Date(Date.now() - started).toISOString() });
+    const before = children.length;
+    new JobSupervisor(new RunnerStore(db)).startAutoJobs();
+    const { status, auto_start } = store.getJob(id);
+    return [status, auto_start, children.length - before];
+  };
+  left.add(4242);
+  assert.deepEqual(next(60_000, 4242), ['unconfirmed', true, 0], 'its process is still there');
+  assert.deepEqual(next(60_000, null), ['unconfirmed', true, 0], 'the room ended before it knew the process');
+  assert.deepEqual(next(60_000, 4343), ['running', true, 1], 'its process is gone');
+  uptime.mock.mockImplementation(() => 30);
+  assert.deepEqual(next(60_000, 4242), ['running', true, 1], 'the computer has started again, 4242 is another program');
+
+  // The process that was still there ends later. The next start sees that.
+  uptime.mock.mockImplementation(() => 86_400);
+  assert.equal(next(60_000, 4242)[0], 'unconfirmed');
+  left.clear();
+  new JobSupervisor(new RunnerStore(db)).startAutoJobs();
+  assert.equal(store.getJob(id).status, 'running');
 });
 
 test('a concurrent stop cancels restart and the old child cannot write into a later run', async (t) => {
@@ -141,9 +175,12 @@ test('legacy scheduled jobs resume and oversized legacy logs shrink before new o
   const id = create();
   const logs = Array.from({ length: 100 }, () => ({ text: '界'.repeat(4096) }));
   store.updateJob(id, { status: 'scheduled', auto_start: true, logs_json: JSON.stringify(logs) });
+  const earlier = create();
+  store.updateJob(earlier, { status: 'interrupted' });
   db.db.exec('ALTER TABLE runner_jobs DROP COLUMN exit_revision');
   const fresh = new JobSupervisor(new RunnerStore(db));
   assert.equal(fresh.getJobLogs(id).logs.length, 2);
+  assert.equal(store.getJob(earlier).status, 'stopped', 'it could be started before the update, and still can');
   fresh.startAutoJobs();
   assert.equal(children.length, 1);
   children[0].emit('close', 0);
@@ -240,13 +277,13 @@ test('heavy retries and intervals need free capacity or a later manual start', (
   assert.equal(children.length, 3);
   for (const id of [retry, interval]) {
     assert.equal(store.getJob(id).status, 'blocked');
-    assert.equal(store.getJob(id).auto_start, false);
+    assert.equal(store.getJob(id).auto_start, true);
   }
   assert.equal(store.getJob(retry).last_exit_code, 2);
   assert.equal(store.getJobLogs(retry)[0].text, 'first');
   assert.equal(store.getJob(hold).status, 'running');
   children[2].emit('close', 0);
-  store.updateJob(hold, { auto_start: false });
+  for (const id of [hold, retry, interval]) store.updateJob(id, { auto_start: false });
   jobs.startAutoJobs();
   t.mock.timers.tick(60000);
   assert.equal(children.length, 3);
