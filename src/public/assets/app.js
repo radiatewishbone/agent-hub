@@ -10988,6 +10988,7 @@ function bindEvents() {
     }
     // A search in use stays on screen.
     if (search.classList.contains('is-folded') !== wasFolded) setSearchOpen(!wasFolded && Boolean(box.value || document.activeElement === box));
+    syncOverflowMenu();
     topbarChanges.takeRecords();
   }
   topbarChanges.observe(topbar, { subtree: true, childList: true, characterData: true, attributeFilter: ['class'] });
@@ -11008,12 +11009,20 @@ function bindEvents() {
     const willOpen = menu.classList.contains('hidden');
     menu.classList.toggle('hidden', !willOpen);
     $('mobileMoreBtn')?.setAttribute('aria-expanded', String(willOpen));
+    if (willOpen) syncOverflowMenu(true);
+  });
+  function syncOverflowMenu(opening = false) {
+    const menu = $('mobileOverflowMenu');
+    if (!menu || menu.classList.contains('hidden')) return;
+    const focused = document.activeElement;
     for (const proxy of menu.querySelectorAll('[data-mobile-proxy]')) {
       const src = $(proxy.dataset.mobileProxy);
       proxy.classList.toggle('hidden', !src || src.classList.contains('hidden') || src.offsetWidth > 0 || (proxy.classList.contains('chat-only') && state.view !== 'chat'));
     }
-    if (willOpen) [...menu.querySelectorAll('button')].find((b) => b.offsetWidth && !b.disabled)?.focus();
-  });
+    if (opening || (menu.contains(focused) && !focused.offsetWidth)) {
+      [...menu.querySelectorAll('button')].find((b) => b.offsetWidth && !b.disabled)?.focus();
+    }
+  }
   on('mobileOverflowMenu', 'keydown', (e) => {
     if (e.key === 'Escape') { e.stopPropagation(); closeMobileOverflowMenu(); $('mobileMoreBtn').focus(); return; }
     if (!['ArrowUp', 'ArrowDown', 'Home', 'End'].includes(e.key)) return;

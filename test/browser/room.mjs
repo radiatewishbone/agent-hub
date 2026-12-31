@@ -1411,6 +1411,28 @@ async function topBar({ page, post, db, url }) {
   if (!(await people.isVisible())) await page.locator('#rosterToggleBtn').click();
   await people.waitFor();
 
+  // Keep Browser reachable while More stays open across a resize.
+  const more = page.locator('#mobileMoreBtn');
+  const browser = page.locator('#browserDrawerBtn');
+  const proxy = page.locator('#mobileBrowserBtn');
+  await page.setViewportSize({ width: 1920, height: 800 });
+  await browser.waitFor();
+  await more.press('Enter');
+  assert.equal(await proxy.isVisible(), false);
+  await page.setViewportSize({ width: 390, height: 800 });
+  await settleLayout(page);
+  assert.equal(await browser.isVisible(), false);
+  assert.equal(await page.locator('#mobileOverflowMenu').isVisible(), true);
+  assert.equal(await proxy.isVisible(), true);
+  await proxy.focus();
+  await page.setViewportSize({ width: 1920, height: 800 });
+  await browser.waitFor();
+  await settleLayout(page);
+  assert.equal(await proxy.isVisible(), false);
+  assert.equal(await page.locator('#mobileOverflowMenu button:focus').isVisible(), true);
+  await page.keyboard.press('Escape');
+  assert.equal(await more.evaluate(el => el === document.activeElement), true);
+
   const pills = { stopAllText: 'Stop all · 2', spendPillText: '$0.00 / $20.0', ramPillText: 'RAM 95%', updateAvailableText: 'Update ready · Reload' };
   for (const shown of [{}, pills]) {
     await page.evaluate((shown) => {
