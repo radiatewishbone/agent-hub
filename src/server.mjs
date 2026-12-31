@@ -1487,6 +1487,8 @@ function createOwnedHubServer(options, config, roomLock) {
     const undelivered = [...undeliveredMap.entries()].map(([agent, reason]) => ({ agent, reason }));
     const unresolvedList = Array.isArray(message.meta?.unresolved_mentions) ? message.meta.unresolved_mentions : [];
     const warnings = [
+      ...runnerDeliveries.filter(d => d.waiting_on === 'your_turn').map(d =>
+        `@${d.agent} accepted this but cannot start until your current turn ends. Waiting here holds its place. Continue without it${d.elsewhere ? ', or ask an agent that does not share your login' : ''}. If you end your turn, the hub does not promise to bring you back.`),
       ...(unresolvedList.length ? [`Unresolved qualified mention(s): ${unresolvedList.map((u) => `@${u}`).join(', ')}`] : []),
       ...pausedQueued.map((a) => `@${a} is queued. It starts when the agents are resumed in Settings, under Safety & Approvals`),
       ...undelivered.map((u) => {
@@ -1497,7 +1499,7 @@ function createOwnedHubServer(options, config, roomLock) {
       }),
     ];
     const delivery = { delivered, undelivered, warnings };
-    if (runnerDeliveries.length) delivery.execution = runnerDeliveries.map(({agent,status,reason})=>({ agent,status,reason,seq:message.seq }));
+    if (runnerDeliveries.length) delivery.execution = runnerDeliveries.map(({agent,status,reason,start,waiting_on,holder})=>({ agent,status,reason,start,waiting_on,holder,seq:message.seq }));
     if (!deferDelivery && ['human', 'outside'].includes(message.meta?.actor) && (delivered.length || undelivered.length || warnings.length)) {
       broadcastEvent('mention_delivery', { seq: message.seq, channel: message.channel, delivery }, null, true);
     }

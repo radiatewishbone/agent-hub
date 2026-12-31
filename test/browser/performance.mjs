@@ -77,6 +77,7 @@ for (const engine of [chromium, webkit])
     const row = page.locator('#pfHistory details').filter({ hasText: '500 tools' }).first();
     assert.ok((await row.locator('summary').innerText()).includes(r.hub.runtime.provenance().build));
     await row.locator('summary').click();
+    await row.locator('li.pf-set').filter({ hasText: 'Sent' }).waitFor();
     await row.locator('[data-inspect]').click();
     await row.locator('.pf-events table').waitFor();
     await page.locator('#pfHistory').evaluate((el) => el.scrollIntoView());

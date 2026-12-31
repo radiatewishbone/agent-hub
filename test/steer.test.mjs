@@ -138,6 +138,11 @@ suite('a message to an agent that is working', { concurrency: 5 }, () => {
     await r.ended(first);
     await r.ended(second);
     assert.equal(r.row(second).reply_seq, r.row(first).reply_seq, 'one answer for both');
+    const [receipt] = r.runner.receipts('general', second, 'cc');
+    assert.equal(receipt.start, 'joined');
+    assert.equal(receipt.followup, 'read');
+    assert.ok(receipt.eligible_at);
+    assert.equal(receipt.dispatched_at, null, 'the follow-up did not start another provider turn');
     const replies = r.replies();
     assert.equal(replies.length, 1);
     assert.match(replies[0], /Heard: .*use the blue one/);

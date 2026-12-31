@@ -1,4 +1,5 @@
 // SQLite persistence for managed agents (additive tables only; backward-compatible with older hubs).
+import { initialWait } from './execution.mjs';
 import { Telemetry } from './telemetry.mjs';
 import crypto from 'node:crypto';
 import { nowIso } from '../config.mjs';
@@ -9,7 +10,7 @@ const MAX_APPROVAL_BYTES = 2 * 1024 * 1024;
 const RUN_COLS = [
   "id, agent_id, instance_uid, channel, trigger_seq, reply_seq, status, hop, session_id, model, ",
   "error_kind, cost_usd, json_extract(accounting_json, '$.cost.source') AS cost_source, input_tokens, output_tokens, cached_tokens, context_used, context_window, ",
-  "completed_at, block_code, received_at, queued_at, eligible_at, execution_at, first_response_at, published_at, provider, adapter_version, ",
+  "completed_at, block_code, received_at, queued_at, eligible_at, execution_at, dispatched_at, first_response_at, published_at, provider, adapter_version, ",
   "checkpoint_before, checkpoint_after, error, started_at, ended_at, followup, joined_run, ",
   "CASE WHEN diff_json != '' THEN 1 ELSE 0 END AS has_diff, ",
   "CASE WHEN output_json != '' THEN 1 ELSE 0 END AS has_output, ",
@@ -18,7 +19,7 @@ const RUN_COLS = [
 const JOB_COLS =
   'id, name, command, args_json, cwd, restart_policy, interval_sec, auto_start, status, pid, last_exit_code, restart_count, last_started_at, last_stopped_at, created_by, created_at, updated_at';
 const RUN_PATCH_COLS = [
-  'completed_at', 'block_code', 'source_json', 'accounting_json', 'eligible_at', 'execution_at', 'first_response_at', 'published_at', 'adapter_version', 'executor',
+  'completed_at', 'block_code', 'source_json', 'accounting_json', 'eligible_at', 'execution_at', 'dispatched_at', 'waits_json', 'first_response_at', 'published_at', 'adapter_version', 'executor',
   'reply_seq', 'status', 'session_id', 'cost_usd', 'error', 'ended_at', 'diff_json', 'output_json',
   'input_tokens', 'output_tokens', 'cached_tokens', 'context_used', 'context_window', 'timeline_json',
   'checkpoint_before', 'checkpoint_after', 'model', 'error_kind', 'cwd', 'followup', 'joined_run',
@@ -32,7 +33,7 @@ const USAGE_AGG =
   'COALESCE(SUM(cost_usd), 0) AS spent_usd, SUM(runs) AS runs, COALESCE(SUM(input_tokens), 0) AS input_tokens, COALESCE(SUM(output_tokens), 0) AS output_tokens';
 
 const EXTRA_COLUMNS = [
-  ['runner_runs', ['completed_at', 'block_code', 'received_at', 'queued_at', 'eligible_at', 'execution_at', 'first_response_at', 'published_at', 'source_json', 'accounting_json', 'provider', 'adapter_version', 'executor'], 'TEXT'],
+  ['runner_runs', ['completed_at', 'block_code', 'received_at', 'queued_at', 'eligible_at', 'execution_at', 'dispatched_at', 'waits_json', 'first_response_at', 'published_at', 'source_json', 'accounting_json', 'provider', 'adapter_version', 'executor'], 'TEXT'],
   ['runner_sessions', ['reported_context_json', 'context_reading_json', 'context_revision'], "TEXT NOT NULL DEFAULT ''"],
   ['runner_runs', ['instance_uid', 'diff_json', 'output_json', 'timeline_json', 'checkpoint_before', 'checkpoint_after', 'model', 'error_kind', 'cwd'], "TEXT NOT NULL DEFAULT ''"],
   // A message that came while its agent was busy: what became of it (waiting, handed, read, late), and the run that took it in.
@@ -203,7 +204,8 @@ export class RunnerStore {
     const ts = nowIso();
     // A question without a deadline is still open: the AI ended its turn with it.
     this.#run("UPDATE runner_approvals SET status = 'expired', decided_at = ? WHERE status = 'pending' AND NOT (tool_name = 'AskUserQuestion' AND expires_at = '' AND run_id IN (SELECT id FROM runner_runs WHERE status = 'done'))", ts);
-    this.#run("UPDATE runner_runs SET status = 'not_started', ended_at = ?, error = 'hub restarted before it started' WHERE status = 'queued'", ts);
+    const stopped = new Date().toISOString();
+    this.#run("UPDATE runner_runs SET status = 'not_started', ended_at = ?, completed_at = ?, error = 'hub restarted before it started' WHERE status = 'queued'", stopped, stopped);
     this.#run("UPDATE runner_runs SET status = 'interrupted', ended_at = ?, error = 'hub restarted mid-run; check its work before retrying' WHERE status IN ('running','awaiting_approval')", ts);
     this.#run("UPDATE runner_jobs SET status = 'interrupted', pid = NULL, last_stopped_at = ? WHERE status IN ('running','scheduled')", ts);
   }
@@ -369,8 +371,10 @@ export class RunnerStore {
 
   createRun({ sources = [], agent_id, instance_uid = '', channel, trigger_seq, hop, provider = null, received_at = null, rejected = false, followup = '', outside = false }) {
     const id = `run_${crypto.randomUUID().slice(0, 12)}`;
+    const queued_at = rejected ? null : new Date().toISOString();
     this.#insert('runner_runs', {
-      id, agent_id, instance_uid, channel, source_json: sources.length ? JSON.stringify(sources) : null, provider, received_at, queued_at: rejected ? null : new Date().toISOString(), trigger_seq: trigger_seq ?? null, status: 'queued', hop: hop || 0, started_at: nowIso(), followup, outside: outside ? 1 : 0,
+      waits_json: queued_at ? JSON.stringify(initialWait(queued_at)) : null,
+      id, agent_id, instance_uid, channel, source_json: sources.length ? JSON.stringify(sources) : null, provider, received_at, queued_at, trigger_seq: trigger_seq ?? null, status: 'queued', hop: hop || 0, started_at: nowIso(), followup, outside: outside ? 1 : 0,
     });
     return this.getRun(id);
   }
@@ -381,16 +385,31 @@ export class RunnerStore {
     return this.getRun(id);
   }
 
+  /** One statement and one transaction for a whole queue: a busy room changes many reasons at once. */
+  saveWaits(rows) {
+    if (!rows.length) return;
+    const save = this.db.prepare('UPDATE runner_runs SET waits_json=? WHERE id=?');
+    const batch = rows.length > 1;
+    if (batch) this.db.exec('SAVEPOINT save_waits');
+    try {
+      for (const [id, json] of rows) save.run(json, id);
+      if (batch) this.db.exec('RELEASE save_waits');
+    } catch (err) {
+      if (batch) this.db.exec('ROLLBACK TO save_waits; RELEASE save_waits');
+      throw err;
+    }
+  }
+
   history({ agent = '', channel = '', before = Number.MAX_SAFE_INTEGER, trigger = null, limit = 50 } = {}) {
     const args = [before];
     let where = 'rowid < ?';
     if (agent) { where += ' AND agent_id=?'; args.push(agent); }
     if (channel) { where += ' AND channel=?'; args.push(channel); }
     if (trigger) { where += ' AND trigger_seq=?'; args.push(trigger); }
-    return this.#all(`SELECT rowid AS cursor, id, agent_id, channel, provider, trigger_seq, reply_seq, status,
-      received_at, queued_at, eligible_at, execution_at, first_response_at, published_at, ended_at, completed_at,
+    return this.#all(`SELECT rowid AS cursor, id, agent_id, channel, provider, trigger_seq, reply_seq, status, followup,
+      received_at, queued_at, eligible_at, execution_at, dispatched_at, first_response_at, published_at, ended_at, completed_at, waits_json,
       block_code, error_kind, model, adapter_version, executor, session_id, input_tokens, output_tokens, cost_usd, accounting_json FROM runner_runs WHERE ${where} ORDER BY rowid DESC LIMIT ?`,
-      ...args, limit).map(({accounting_json, ...r})=>({ ...r, accounting: parse(accounting_json, null) }));
+      ...args, limit).map(({accounting_json, waits_json, ...r})=>({ ...r, waits: parse(waits_json, null), accounting: parse(accounting_json, null) }));
   }
 
   totals(bySession = false) {

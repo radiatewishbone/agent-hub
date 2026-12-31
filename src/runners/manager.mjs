@@ -1,5 +1,5 @@
 // RunnerManager: spawns and drives managed agents inside Utazora.
-import { execution, receipt } from './execution.mjs';
+import { capacity, execution, heldTurns, hold, initialWait, noteWait, receipt, waitingOn } from './execution.mjs';
 import { spawn } from 'node:child_process';
 import crypto from 'node:crypto';
 import fs from 'node:fs';
@@ -389,6 +389,7 @@ export class RunnerManager {
       backoffBaseMs: options.jobBackoffMs,
     });
     this.keychain = options.keychain || new Keychain();
+    this.stopping = new Set();
     this.codexLogins = new Map(); // one for each account folder
     this.agents = new Map();
     this.live = new Map();
@@ -492,6 +493,7 @@ export class RunnerManager {
   }
 
   #broadcastAgents() {
+    this.#noteWaits();
     this.#broadcast('agents_updated', { agents: this.db.listAgents(this.runtime.getActiveWaiters()) });
     this.#broadcast('runners_updated', { agents: this.listAgents(), paused: this.paused });
     for (const st of this.agents.values()) if (st.current) this.#tellHears(st);
@@ -819,7 +821,7 @@ export class RunnerManager {
     const stopOne = (s) => {
       if (!s || seen.has(s)) return;
       seen.add(s);
-      stops.push(Promise.resolve(s.stop?.()).catch(() => {}));
+      stops.push((async () => s.stop?.())().catch(() => {}));
     };
     stopOne(st.session);
     if (st.sessionsByChannel) {
@@ -1083,7 +1085,7 @@ export class RunnerManager {
     const login = this.codexLogins.get(account);
     if (Date.now() - login.at > 10 * 60_000) this.#refreshCodexLogin(st, login);
     if (login.kind === 'api-key') return false;
-    return [...this.agents.values()].some((o) => o !== st && o.current && o.config.provider === 'codex' && accountKey(o.current.startedAs || o.config, this.baseEnv) === account);
+    return heldTurns(this).some(turn => turn.account === account);
   }
 
   #refreshCodexLogin(st, login) {
@@ -1099,16 +1101,47 @@ export class RunnerManager {
     child.stdout.on('data', (d) => (out += d));
     child.stderr.on('data', (d) => (out += d));
     const done = () => {
+      const wasSerial = login.kind !== 'api-key';
       Object.assign(login, { kind: /api key/i.test(out) ? 'api-key' : /chatgpt/i.test(out) ? 'chatgpt' : 'unknown', at: Date.now(), checking: false });
+      if (wasSerial && login.kind === 'api-key') this.#offerCapacity();
     };
     child.on('error', done);
     child.on('close', done);
     setTimeout(() => killTree(child), 15000).unref?.();
   }
 
-  #kickCodex(except) {
-    for (const o of this.agents.values()) {
-      if (o !== except && o.config.provider === 'codex' && !o.current && o.queue.length) setImmediate(() => this.#runNext(o));
+  capacity(configs) { return capacity(this, configs); }
+
+  // Observe one settled state per burst. Admission is durable even if a run leaves before this sample.
+  #noteWaits(released) {
+    if (this.closed || (!released && this.waitsPending)) return;
+    const sample = () => {
+      if (!released) this.waitsPending = false;
+      if (this.closed) return;
+      try {
+        const at = new Date().toISOString(), changed = [];
+        for (const st of this.agents.values()) for (const item of st.queue) {
+          if (released && (item.waits.at(-1)?.run !== released || item.waits.at(-1)?.reason !== 'provider_capacity')) continue;
+          if (item.waits.at(-1)?.reason === 'more_changes') continue;
+          const waits = noteWait(item.waits, hold(this, st, item), at);
+          if (waits) changed.push([item, waits]);
+        }
+        if (!changed.length) return;
+        this.store.saveWaits(changed.map(([item, waits]) => [item.run.id, JSON.stringify(waits)]));
+        for (const [item, waits] of changed) item.waits = waits;
+      } catch (err) { console.error('Could not save wait records', err.message); }
+    };
+    if (released) return sample();
+    this.waitsPending = true;
+    queueMicrotask(sample);
+  }
+
+  // Recheck the native gates, in the existing order, after capacity changes.
+  #offerCapacity(except) {
+    if (this.closed) return;
+    this.#noteWaits();
+    for (const other of this.agents.values()) {
+      if (other !== except && !other.current && other.queue.length) setImmediate(() => this.#runNext(other));
     }
   }
 
@@ -1208,6 +1241,7 @@ export class RunnerManager {
       this.runtime.autoWake?.resetCircuitBreaker?.(id);
     }
     if (!st.current) this.#stopAllSessions(st).catch(() => {});
+    if ((otherAccount || config.provider !== prev.provider) && st.queue.length) setImmediate(() => this.#runNext(st));
     this.#syncAgentRow(config, this.#agentPresence(st), st);
     this.#broadcastAgents();
     return { ...this.#agentView(st), warning };
@@ -1215,6 +1249,8 @@ export class RunnerManager {
 
   deleteAgent(id) {
     const st = this.#requireAgent(id);
+    const closing = st.current || st.precompacting;
+    if (closing) this.stopping.add(closing);
     st.deleted = true;
     this.#cancelQueue(st);
     if (st.current) {
@@ -1223,10 +1259,13 @@ export class RunnerManager {
       this.#closeOutRun(st, ctx, 'agent deleted mid-run; check its work');
     }
     this.#dropQuestions((q) => q.agent_id === id, 'agent deleted');
-    const stopP = this.#stopAllSessions(st).catch(() => {});
+    const stopP = Promise.all([this.#stopAllSessions(st), st.precompacting?.detached]).catch(() => {});
     st.stopped = stopP;
     this.agents.delete(id);
-    if (st.config.provider === 'codex') stopP.then(() => this.#kickCodex(st)); // one that waited for this sign-in
+    if (closing) stopP.then(() => {
+      this.stopping.delete(closing);
+      this.#offerCapacity(st);
+    });
     this.#clearPrecompacted(st.config.uid);
     for (const [k, v] of [...this.hopPauses.entries()]) if (v.target === id) this.hopPauses.delete(k);
     this.store.deleteAgentConfig(id, st.config.uid);
@@ -1458,7 +1497,11 @@ export class RunnerManager {
     for (const st of states) this.#clearPrecompacted(st.config.uid, ch);
 
     // Detach every old process before yielding. A failed transaction leaves them all running.
-    const stopping = states.map((st) => this.#stopChannelSession(st, ch));
+    const stopping = states.map((st) => {
+      const detached = this.#stopChannelSession(st, ch);
+      if (st.precompacting) st.precompacting.detached = detached;
+      return detached;
+    });
     this.#broadcastAgents();
     await Promise.all(stopping);
     const compactedAt = nowIso();
@@ -1518,6 +1561,7 @@ export class RunnerManager {
   }
 
   #broadcastQueue(st) {
+    this.#noteWaits();
     this.#broadcast('run_queue', { agent_id: st.config.id, queue: this.#serializeQueue(st) });
   }
 
@@ -1701,8 +1745,8 @@ export class RunnerManager {
 
   #activeRunCount() {
     let n = 0;
-    for (const st of this.agents.values()) if (st.current || st.finalizing) n += 1;
-    return n;
+    for (const st of this.agents.values()) if (st.current || st.finalizing || st.precompacting) n += 1;
+    return n + this.stopping.size;
   }
 
   #pendingApprovalsForAgent(agentId) {
@@ -2355,7 +2399,8 @@ export class RunnerManager {
       const res = this.#enqueue(st, msg, hop, { overheard: overheard.has(st) });
       deliveries.push(
         res?.queued
-          ? { agent: st.config.id, status: 'queued', via: 'managed', ...(this.paused ? { paused: true } : {}) }
+          ? { agent: st.config.id, status: 'queued', via: 'managed',
+            ...waitingOn(this, st, st.queue.find(q => q.run.id === res.run_id), msg), ...(this.paused ? { paused: true } : {}) }
           : { agent: st.config.id, status: 'blocked', reason: res?.reason || 'enqueue_rejected', via: 'managed' },
       );
     }
@@ -2441,7 +2486,7 @@ export class RunnerManager {
       id: `q_${crypto.randomUUID().slice(0, 10)}`, msg, hop, run, sources,
       mode: String(msg.meta?.delivery_mode || msg.delivery_mode || '').toLowerCase() === 'steer' ? 'steer' : 'queue',
       overrides: rawOv && typeof rawOv === 'object' ? { ...rawOv } : null,
-      overrideText: null, created_at: nowIso(),
+      overrideText: null, created_at: nowIso(), waits: initialWait(run.queued_at),
       closedQuestion: msg.meta?.typed === true && !overheard && this.#closeQuestions(st, msg),
     };
     if (msg.meta?.priority === 'front' && st.queue.length) st.queue.unshift(item);
@@ -2575,7 +2620,7 @@ export class RunnerManager {
     if (!steer) return;
     steer.read = true;
     if (steer.item.sources.some(s => s.queueEdit)) this.store.updateRun(ctx.run_id, { block_code: 'queue_edited' });
-    this.#followup(steer.item, { followup: 'read', joined_run: ctx.run_id, status: 'running' });
+    this.#followup(steer.item, { followup: 'read', joined_run: ctx.run_id, status: 'running', eligible_at: new Date().toISOString() });
   }
 
   /** Who the running turn can hear: '' nobody, 'owner', or 'all' people when a teammate or a program started it. */
@@ -3346,7 +3391,8 @@ export class RunnerManager {
         const validPre = pre && pre.revision === savedBefore.context_revision ? pre : null;
         const preEval = evaluatePrecompactThresholds(savedBefore.reading?.usage_live, c);
         if (validPre?.shouldAutoRotate || preEval.shouldAutoRotate) {
-          st.precompacting = true;
+          st.precompacting = { run_id: run.id, provider: c.provider, account: c.provider === 'codex' ? accountKey(c, this.baseEnv) : null };
+          this.#noteWaits();
           try {
             await this.compactSession(c.id, msg.channel, {
               expectedRevision: savedBefore.context_revision,
@@ -3359,6 +3405,7 @@ export class RunnerManager {
             this.#pushLog(st, 'compaction', `auto-compaction skipped: ${redactSecrets(compactErr?.message || String(compactErr))}`);
           } finally {
             st.precompacting = false;
+            this.#offerCapacity(st);
           }
           if (this.closed || this.paused || this.memoryPaused || st.deleted) {
             return skipRun('hub paused or stopped during auto-compaction', { block_code: 'paused_or_stopped' });
@@ -3370,6 +3417,7 @@ export class RunnerManager {
 
     const ctx = {
       run_id: run.id, hop, msg, channel: msg.channel, startedSeq, gitBaselinePromise: null,
+      provider: c.provider, account: c.provider === 'codex' ? accountKey(c, this.baseEnv) : null,
       contextRevision: crypto.randomUUID(), autoCompactedAt,
       text: '', thinking: '', activity: [], timeline: [], events: [], eventsTruncated: false, eventSeq: 0,
       plan: [], usageLive: null, approvals: [], output: { chunks: [], bytes: 0, truncated: false },
@@ -3449,9 +3497,10 @@ export class RunnerManager {
         this.#closeOutRun(st, ctx, `removed from #${ctx.kickedFromChannel} mid-run`);
         this.#broadcastAgents();
         setImmediate(() => this.#runNext(st));
-        if (c.provider === 'codex') this.#kickCodex(st);
+        this.#offerCapacity(st);
         return;
       }
+      if (!st.config.enabled) ctx.interrupted = true;
       if (ctx.interrupted) {
         return this.#onTurnEnd(st, { ok: false, resultText: '', costUsd: 0, usage: null, sessionId: null, error: 'Interrupted by the human.', denials: [] });
       }
@@ -3480,6 +3529,7 @@ export class RunnerManager {
       // The reopened session began under other instructions, and Claude Code keeps those. So the room's go in the message.
       const promptText = ctx.reopening ? wrapSystemPrompt(this.#systemPrompt(c), turnText) : turnText;
       ctx.turnSent = true;
+      const dispatched_at = new Date().toISOString();
       session.sendTurn(promptText, {
         images,
         overrides: {
@@ -3487,6 +3537,9 @@ export class RunnerManager {
           approvalMode: effectiveMode, planMode, ...(resolvedCwd ? { worktreeCwd: resolvedCwd, cwd: resolvedCwd } : {}),
         },
       });
+      // A failed timestamp write cannot turn an accepted call into a failed provider attempt.
+      try { this.store.updateRun(run.id, { dispatched_at }); }
+      catch (err) { this.#pushLog(st, 'warning', 'Dispatch timestamp unavailable: ' + err.message); }
       this.#tellHears(st);
       this.#steerWaiting(st);
     } catch (err) {
@@ -3951,6 +4004,9 @@ export class RunnerManager {
     st.current = null;
     st.finalizing = true;
     st.ending = ctx;
+    // Publication can take time after a shared login is free. Recheck only
+    // that turn's waiters now. Finalization still counts for the memory cap.
+    if (ctx.account) this.#noteWaits(ctx.run_id);
     const carriedEnd = this.#settleSteers(st, ctx, r.carried);
     const asked = withJoined(ctx.msg, ctx.steers.filter((s) => s.read).map((s) => s.item.msg));
     try {
@@ -4323,12 +4379,8 @@ export class RunnerManager {
       st.ending = null;
       st.finalizing = false;
       if (!st.budgetPaused && !st.authPaused && !this.closed && !st.deleted) setImmediate(() => this.#runNext(st));
-      if (c.provider === 'codex' && !this.closed) this.#kickCodex(st);
-      if (this.memoryConcurrencyCap != null && !this.closed && !this.paused && !this.memoryPaused) {
-        for (const other of this.agents.values()) {
-          if (other !== st && !other.current && other.queue.length) setImmediate(() => this.#runNext(other));
-        }
-      }
+      this.#noteWaits();
+      if (ctx.provider === 'codex' || this.memoryConcurrencyCap != null) this.#offerCapacity(st);
     }
   }
 
@@ -4449,7 +4501,7 @@ export class RunnerManager {
           if (id) return ok({ events: this.store.telemetry.page(id, before) });
           const history = this.store.history({ before, agent: sp.get('agent'), channel: sp.get('channel') }).map(r => ({
             ...receipt(r), cursor: r.cursor, model: r.model, adapter: r.adapter_version, executor: r.executor, session: r.session_id,
-            accounting: r.accounting, legacy: !r.queued_at && !r.received_at ? { input: r.input_tokens, output: r.output_tokens, usd: r.cost_usd } : null,
+            waits: r.waits, accounting: r.accounting, legacy: !r.queued_at && !r.received_at ? { input: r.input_tokens, output: r.output_tokens, usd: r.cost_usd } : null,
           }));
           return ok({ execution: this.execution(), history, totals: this.store.totals(sp.get('group') === 'session'), runtime: this.runtime.provenance?.(sp.get('verify') === '1') });
         },

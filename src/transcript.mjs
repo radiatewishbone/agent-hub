@@ -2,10 +2,11 @@ import { DatabaseSync } from 'node:sqlite';
 import { pipeline } from 'node:stream/promises';
 import { setImmediate } from 'node:timers/promises';
 import { blindVisibleSql, statusError } from './db.mjs';
+import { startOf } from './runners/execution.mjs';
 import { transcriptPrivacy } from './transcript-privacy.mjs';
 
 const privacyDefaults = { redact: true, anonymise: false, paths: false, emails: false };
-const defaults = { timestamps: true, replies: true, system: true, attachments: true, tools: false, usage: false };
+const defaults = { timestamps: true, replies: true, system: true, attachments: true, runs: true, tools: false, usage: false };
 
 function options(sp) {
   for (const key of sp.keys()) {
@@ -99,6 +100,51 @@ function message(row, includes, outputFor, meter) {
   return record;
 }
 
+const RUN_TIMES = ['received_at', 'queued_at', 'eligible_at', 'execution_at', 'dispatched_at', 'first_response_at', 'published_at', 'completed_at'];
+
+// When each managed agent was asked, what it waited for, when it started and how it ended. Runs are numbered here, so no
+// internal id leaves the hub. A field that was never recorded is null: that is unknown, not zero.
+function managedRuns(reader, channel, visible, params, scoped, replies) {
+  const has = new Set(reader.prepare("SELECT name FROM pragma_table_info('runner_runs')").all().map(c => c.name));
+  if (!has.has('queued_at')) return null;
+  const col = name => has.has(name) ? 'r.' + name : 'NULL AS ' + name;
+  const shown = seq => `EXISTS (SELECT 1 FROM messages x WHERE x.seq=${seq} AND x.channel=$channel AND ${visible('x')})`;
+  const rows = reader.prepare(`SELECT r.id, r.agent_id, r.trigger_seq, r.reply_seq, r.status, r.hop, r.ended_at,
+      ${['provider', 'block_code', 'error_kind', 'followup', 'waits_json', ...RUN_TIMES].map(col).join(', ')},
+      (${shown('r.trigger_seq')} AND (r.reply_seq IS NULL OR ${shown('r.reply_seq')})) AS shown
+    FROM runner_runs r WHERE r.channel=$channel ORDER BY r.rowid`).all(params);
+  const numbers = new Map(rows.filter(r => r.shown).map((r, i) => [r.id, i + 1]));
+  const place = reader.prepare('SELECT channel, trigger_seq FROM runner_runs WHERE id=?');
+  const holder = id => {
+    if (!id) return undefined;
+    if (numbers.has(id)) return { run: numbers.get(id) };
+    if (scoped) return { outside: 'not_visible' };
+    const r = place.get(id);
+    return { outside: !r ? 'unknown' : r.trigger_seq == null ? 'task' : r.channel !== channel ? 'other_room' : 'omitted' };
+  };
+  const approvals = !scoped && reader.prepare("SELECT 1 FROM sqlite_schema WHERE name='runner_approvals'").get()
+    && reader.prepare('SELECT created_at AS asked_at, decided_at, status FROM runner_approvals WHERE run_id=? ORDER BY created_at LIMIT 20');
+  const lost = reader.prepare(`SELECT count(*) AS n FROM messages m WHERE m.channel=$channel AND ${visible('m')} AND json_valid(m.meta_json)
+    AND json_extract(m.meta_json,'$.run_id') IS NOT NULL AND NOT EXISTS (SELECT 1 FROM runner_runs r WHERE r.id=json_extract(m.meta_json,'$.run_id'))`).get(params).n;
+  return {
+    agents: [...new Set(rows.filter(r => r.shown).map(r => r.agent_id))],
+    // Pruned runs, and ones whose request is not in this transcript, are counted so a gap cannot pass for "nothing happened".
+    coverage: { exported: numbers.size, replies_without_run: lost, ...(scoped ? {} : { omitted: rows.length - numbers.size }) },
+    list: rows.filter(r => r.shown).map(r => {
+      const waits = r.waits_json == null ? null : array(parse(r.waits_json));
+      r.completed_at ??= r.ended_at ?? null; // a restart records only the second
+      const until = r.eligible_at ?? r.completed_at;
+      return {
+        run: numbers.get(r.id), agent: r.agent_id, provider: r.provider ?? null, ...(replies ? { trigger_seq: r.trigger_seq, reply_seq: r.reply_seq } : {}), hop: r.hop,
+        outcome: r.status, ...(r.followup ? { followup: r.followup } : {}), start: startOf(r), reason: r.block_code || null, error_kind: r.error_kind || null,
+        ...Object.fromEntries(RUN_TIMES.map(k => [k, r[k] ?? null])),
+        waits: waits && waits.map((w, i) => ({ reason: str(w.reason), holder: holder(w.run), from: str(w.from), to: waits[i + 1]?.from ?? until ?? null })),
+        ...(approvals ? { approvals: approvals.all(r.id) } : {}),
+      };
+    }),
+  };
+}
+
 // Keep conversation text verbatim, including code fences and apparent headings.
 function block(text) {
   let width = 3;
@@ -119,7 +165,7 @@ function markdownHeader(h) {
 - Exported: ${h.exported_at}
 - Messages: ${h.message_count}
 - Participants: ${h.participants.length}
-- Options: ${enabled}
+${h.runs ? `- Managed runs: ${h.runs.length}. The JSON export has their queue and run timings\n` : ''}- Options: ${enabled}
 - Exporting server: ${inline(h.implementation?.server || "unknown")} · build ${inline(h.implementation?.build || "unknown")} · accounting v${h.implementation?.accounting || "?"}
 
 ## Participants
@@ -224,8 +270,12 @@ export async function exportTranscript(db, c, headers, implementation) {
       WHERE ${where} ORDER BY m.seq`);
     const outputFor = includes.tools && reader.prepare("SELECT 1 FROM pragma_table_info('runner_runs') WHERE name='output_json'").get()
       ? reader.prepare('SELECT output_json FROM runner_runs WHERE id=? AND reply_seq=? AND channel=? AND agent_id=?') : null;
-    const privacy = transcriptPrivacy({ redact, anonymise, paths, emails }, header.participants);
+    const runs = includes.runs && includes.timestamps && reader.prepare("SELECT 1 FROM sqlite_schema WHERE name='runner_runs'").get()
+      ? managedRuns(reader, channel, visible, params, scoped, includes.replies) : null;
+    const quiet = (runs?.agents || []).filter(id => !header.participants.some(p => p.id === id)).map(id => ({ id }));
+    const privacy = transcriptPrivacy({ redact, anonymise, paths, emails }, [...header.participants, ...quiet]);
     privacy.header(header);
+    if (runs) Object.assign(header, { run_coverage: runs.coverage, runs: runs.list.map(r => ({ ...r, agent: privacy.participant(r.agent) })) });
     const filename = header.channel === channel && !anonymise ? channel : 'transcript';
     const json = format === 'json';
     const stamp = header.exported_at.replace(/[-:]/g, '').slice(0, 15);

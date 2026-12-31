@@ -166,7 +166,7 @@ export function transcriptPrivacy(options, participants) {
   }
 
   return {
-    report,
+    report, participant,
     header(h) {
       for (const field of ['channel', 'workspace', 'workspace_id']) h[field] = clean([h[field]])[0];
       for (const p of h.participants) p.id = participant(p.id);

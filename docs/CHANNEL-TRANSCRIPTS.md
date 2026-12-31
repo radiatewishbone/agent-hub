@@ -6,7 +6,15 @@ Each download uses a snapshot taken when the export begins. Deleted messages, ot
 
 The authenticated endpoint `GET /api/transcript?channel=general&format=json` returns `agent-hub/channel-transcript/v1`. The file records the workspace, channel, export time, selected options, counts, participants and messages. Each message has its original `seq`, `sender`, `type` and `body`, plus the provider and model when recorded. A reply to an omitted message has `reply_unavailable` instead of a parent ID. Sequence gaps are normal.
 
-Use `format=md` for Markdown or `format=preview` for counts. Set individual options to `0` or `1`. The defaults are `timestamps=1`, `replies=1`, `system=1`, `attachments=1`, `tools=0` and `usage=0`. Only stored tool activity and token usage can be exported.
+Use `format=md` for Markdown or `format=preview` for counts. Set individual options to `0` or `1`. The defaults are `timestamps=1`, `replies=1`, `system=1`, `attachments=1`, `runs=1`, `tools=0` and `usage=0`. Only stored tool activity and token usage can be exported.
+
+## Queue and run timings
+
+With timestamps and `runs` enabled, JSON includes a `runs` list and `run_coverage` counts when the database has timing records. Markdown gives the count. Run numbers are local to this export. Only runs with a visible request and a visible reply, if one exists, are included. Turn off reply references to omit request and reply sequence numbers.
+
+Admission records when work entered the queue. Preparation can end before a request reaches an adapter. `dispatched_at` records the handoff to the adapter, and `first_response_at` records the first observed response event. A follow-up read by an existing turn has `start: "joined"` and shares its reply. Missing times are unknown.
+
+Wait intervals describe what the hub observed. The first interval covers time before the first observation. The final interval can say that further changes were not recorded. A holder may be another numbered run, or unavailable because it belongs to other work. Exported approval records show times and outcomes only.
 
 ## Privacy
 

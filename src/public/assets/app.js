@@ -10183,6 +10183,7 @@ function openTranscriptDialog(channel, ch) {
   const workspace = ch.workspace_id || state.workspaceId || 'default';
   const fields = [
     ['timestamps', t('Timestamps'), true], ['replies', t('Reply references'), true],
+    ['runs', t('Queue and run timings (JSON)'), true],
     ['system', t('System and status messages'), true], ['attachments', t('Attachment references'), true],
     ...(!isTeammateSession() ? [['tools', t('Tool activity and command output'), false]] : []),
     ['usage', t('Token usage and costs'), false],

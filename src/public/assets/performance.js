@@ -161,18 +161,36 @@ function usage() {
   );
 }
 
+function waitSummary(r) {
+  if (!r.waits?.length) return '';
+  const labels = {
+    unobserved: t('Before the first observation'), paused: t('Agents paused'), memory_pause: t('Paused for memory'),
+    agent_busy: t('Agent busy'), memory_capacity: t('Memory limit'), provider_capacity: t('Another turn on the same login'),
+    earlier_request: t('Behind an earlier request'), none_known: t('No known blocker'), more_changes: t('Later changes not recorded'),
+  };
+  const end = r.eligible_at || r.completed_at || r.ended_at || new Date().toISOString();
+  const totals = new Map();
+  for (const [i, w] of r.waits.entries()) {
+    const elapsed = Date.parse(r.waits[i + 1]?.from || end) - Date.parse(w.from);
+    if (Number.isFinite(elapsed)) totals.set(w.reason, (totals.get(w.reason) || 0) + Math.max(0, elapsed));
+  }
+  const rows = [...totals].filter(([k, ms]) => !['none_known', 'unobserved'].includes(k) || ms >= 1000);
+  return rows.length ? empty(rows.map(([k, ms]) => `${labels[k] || k} ${duration(ms)}`).join(' · ')) : '';
+}
+
 function details(r) {
   const a = r.accounting;
   const stages = [
     [t('Received'), r.received_at],
     [t('Queued'), r.queued_at],
     [t('Eligible'), r.eligible_at],
-    [t('Execution start'), r.execution_at],
+    [t('Preparing'), r.execution_at],
+    [t('Sent'), r.dispatched_at],
     [t('First response'), r.first_response_at],
     [t('Published'), r.published_at],
     [t('Ended'), r.completed_at || r.ended_at],
   ];
-  const timeline = `<ol>${stages.map(([k, v]) => `<li class="${v ? 'pf-set' : ''}" title="${esc(v)}">${k}<small>${v ? esc(new Date(v).toLocaleTimeString()) : '—'}</small></li>`).join('')}</ol>`;
+  const timeline = `<ol>${stages.map(([k, v]) => `<li class="${v ? 'pf-set' : ''}" title="${esc(v)}">${k}<small>${v ? esc(new Date(v).toLocaleTimeString()) : '—'}</small></li>`).join('')}</ol>` + waitSummary(r);
   if (!a)
     return (
       timeline +

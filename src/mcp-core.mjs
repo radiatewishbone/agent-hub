@@ -271,7 +271,7 @@ export const MCP_TOOLS = [
     'created:obj merged:obj message:obj channels:arr',
   ),
   toolDef('hub_post', 'Post Channel Message', RW_ACT,
-    'Write in a channel. An @name in the text, or a name in to, starts or wakes that AI, so mention one only when you need it. The result says who got the message.',
+    'Write in a channel. Use @name or to only when you need that AI. Managed requests enter a queue. Check delivery.execution for wait reasons. A your_turn receipt means the recipient needs your turn to end before it can start.',
     {
       channel: CHANNEL_DEFAULT,
       from: FROM_DEFAULT,
@@ -387,7 +387,7 @@ export const MCP_TOOLS = [
     { required: ['seq'] },
   ),
   toolDef('hub_wait', 'Wait for Mentions or Messages', RO_IDEM,
-    'Wait for the next message to you, without asking again and again. Costs nothing while it waits.',
+    'Wait for the next message to you, without asking again and again. Do not wait for a managed agent whose receipt says your_turn.',
     {
       agent: AGENT_DEFAULT,
       since_seq: intProp('After this number. Default: your read mark, or zero for compact.'),
