@@ -1,10 +1,13 @@
 // RunnerManager: spawns and drives managed agents inside Utazora.
-import { capacity, execution, heldTurns, hold, initialWait, noteWait, receipt, waitingOn } from './execution.mjs';
+import { capacity, execution, heldTurns, hold, holdsLane, initialWait, laneTag, noteWait, receipt, recoverLanes, waitingOn } from './execution.mjs';
 import { spawn } from 'node:child_process';
 import crypto from 'node:crypto';
 import fs from 'node:fs';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
+import { isDeepStrictEqual } from 'node:util';
+import { StdioSession } from './adapters/shared.mjs';
+import { conflicts, groupGone, recoveredEffects, resources } from './effects.mjs';
 import { nowIso } from '../config.mjs';
 import { MCP_TOOLS, executeTool } from '../mcp-core.mjs';
 import { AcpSession } from './adapters/acp.mjs';
@@ -25,7 +28,7 @@ import { buildPrecompactedBrief, evaluatePrecompactThresholds } from './precompa
 import { PROVIDERS, describeProviders, normalizeAgentConfig, redactSecrets } from './schema.mjs';
 import { RunnerStore } from './store.mjs';
 import { homeOf, planUserMcp } from './user-mcp.mjs';
-import { checkDiskHealth, ensureAgentWorktree, inspectWorktree, isInsideDir, removeAgentWorktree, worktreePathFor } from './workspace.mjs';
+import { canonicalPath, checkDiskHealth, ensureAgentWorktree, inspectWorktree, isInsideDir, removeAgentWorktree, worktreePathFor } from './workspace.mjs';
 import { worktreeEnv } from '../worktrees.mjs';
 import { createKeptAnswers } from '../kept-answers.mjs';
 import { KEY_NAME_RE, Keychain } from './keychain.mjs';
@@ -381,7 +384,7 @@ export class RunnerManager {
     this.signInPollMs = options.signInPollMs || SIGN_IN_WATCH.pollMs;
     this.signInTimer = null;
     this.signInAnswers = new Map();
-    this.store = new RunnerStore(this.db);
+    this.store = new RunnerStore(this.db, this.baseEnv);
     this.jobs = new JobSupervisor(this.store, {
       defaultCwd: this.config.rootDir,
       baseEnv: this.baseEnv,
@@ -389,7 +392,6 @@ export class RunnerManager {
       backoffBaseMs: options.jobBackoffMs,
     });
     this.keychain = options.keychain || new Keychain();
-    this.stopping = new Set();
     this.codexLogins = new Map(); // one for each account folder
     this.agents = new Map();
     this.live = new Map();
@@ -404,9 +406,17 @@ export class RunnerManager {
     this.paused = false;
     this.memoryConcurrencyCap = null;
     this.memoryPaused = false;
+    // A crash between dispatch and terminal evidence is ambiguous. Never replay or
+    // assume the previous writer's children died with it.
+    this.stopping = new Set(this.store.db.prepare('SELECT * FROM runner_open_turns LEFT JOIN runner_effects USING(run) LEFT JOIN runner_turn_accounts USING(run)').all().map(row => ({
+      ...row, ...recoveredEffects(this.db, row),
+      folder: { agent:row.agent, root:row.folder, started:true },
+    })));
     this.closed = false;
 
-    for (const cfg of this.store.listAgentConfigs()) {
+    const configs = this.store.listAgentConfigs();
+    recoverLanes(this.stopping, configs, this.baseEnv);
+    for (const cfg of configs) {
       try {
         const normalized = normalizeAgentConfig(cfg, cfg);
         if (!normalized.uid) {
@@ -806,23 +816,165 @@ export class RunnerManager {
 
   // ---------------- Session, queue & worktree helpers ----------------
 
+  // The durable send record also owns the checkout. After an abnormal exit
+  // only the provider slot comes back. Duplicate stop/exit callbacks cannot
+  // bypass an outstanding group check, even if deletion won the race.
+  #settle(ctx, agent, stopping = false, success = false) {
+    if (this.closeDone || ctx.settled) return;
+    ctx.settled = true;
+    this.#uncertain.delete(ctx);
+    const {run_id:run, session, provider, folder} = ctx;
+    this.db.supervisedTurns.delete(run);
+    const pid = session?.processGroup;
+    // Windows has no POSIX group probe. Only an ordinary per-turn close counts.
+    const cleanClose = process.platform === 'win32' && session instanceof PerTurnSession && success &&
+      !stopping && !ctx.stopUnknown && !ctx.interrupted && !ctx.cancelRequested && !ctx.requestingCancel;
+    if (ctx.turnSent && pid && !cleanClose && (stopping || session.exited || !session.persistent) && !groupGone(pid)) {
+      let cut = [...this.stopping].find(c => c.run === run);
+      if (!cut) {
+        cut = {run,agent,provider,folder,account:ctx.account,resources:ctx.resources};
+        this.stopping.add(cut);
+      }
+      // If this write fails, retain both reservations, including on restart.
+      try {
+        cut.effects = this.store.db.prepare('UPDATE runner_effects SET effects=1 WHERE run=?').run(run).changes === 1;
+      } catch { /* keep original hold */ }
+      if (process.platform !== 'win32') {
+        const check = () => {
+          if (this.closed || !this.stopping.has(cut)) return;
+          if (groupGone(pid)) return this.#releaseTurn(run);
+          setTimeout(check,250).unref();
+        };
+        setTimeout(check,100).unref();
+      }
+      this.#offerCapacity();
+      if (!this.closed) this.#broadcastAgents();
+      return;
+    }
+    this.#releaseTurn(run, {agent,provider,folder,session,account:ctx.account,resources:ctx.resources});
+  }
+
+  // These turns already occupy capacity through st.current.
+  #uncertain = new Set();
+
+  #markUncertain(ctx) {
+    if (!ctx.turnSent || ctx.settled) return;
+    ctx.stopUnknown = true;
+    this.#uncertain.add(ctx);
+    this.db.supervisedTurns.delete(ctx.run_id);
+    this.#broadcastAgents();
+  }
+
+  effectsBlock(st, item) {
+    if (!item || (!this.stopping.size && !this.#uncertain.size)) return false;
+    const overrides = this.#turnOverrides(st, item.msg, item.overrides);
+    const cwd = overrides?.worktreeCwd || overrides?.cwd || this.db.getChannelWorktree(item.msg.channel)?.worktree_path ||
+      st.worktreePath || st.config.cwd || this.config.rootDir;
+    return this.#blockedDirs([cwd,...(st.config.addDirs || [])]);
+  }
+
+  #blockedDirs(dirs) {
+    if (!this.stopping.size && !this.#uncertain.size) return false;
+    const requested = resources(this.db, dirs);
+    for (const cut of this.stopping) if (cut.incomplete || (cut.resources && conflicts(cut.resources, requested))) return true;
+    for (const ctx of this.#uncertain) if (conflicts(ctx.resources, requested)) return true;
+    return false;
+  }
+
+  #guardDirs(...dirs) {
+    if (this.#blockedDirs(dirs)) throw new RunnerHttpError(409, 'Outstanding workspace effects; check processes and reconcile before retrying.');
+  }
+
+  #releaseTurn(run, active) {
+    if (this.closeDone) return;
+    try {
+      const {changes} = this.store.db.prepare('DELETE FROM runner_open_turns WHERE run=?').run(run);
+      if (!changes && this.store.db.prepare('SELECT 1 FROM runner_open_turns WHERE run=?').get(run)) {
+        throw new Error('Hold still present');
+      }
+    } catch {
+      // Keep the same reservation in memory and on disk. A failed delete is
+      // not a successful handoff, even if we did observe a terminal result.
+      if (active && ![...this.stopping].some(cut => cut.run === run)) {
+        this.stopping.add({run, agent:active.agent, provider:active.provider, account:active.account, folder:active.folder,resources:active.resources});
+        // A later independent exit can retire this exact hold. No polling,
+        // and no assumption that the failed write will eventually succeed.
+        active.session?.once?.('exit', () => this.#releaseTurn(run));
+      }
+      return;
+    }
+    for (const cut of this.stopping) if (cut.run === run) {
+      this.stopping.delete(cut);
+      this.#offerCapacity();
+      if (!this.closed) this.#broadcastAgents();
+    }
+  }
+
+  // Claude can begin its next turn before the manager adopts it. Keep the
+  // previous durable reservation until adoption commits or that process exits.
+  #carriedHolds = new WeakMap();
+
+  #holdCarry(ctx, agent) {
+    const session = ctx.session;
+    const release = (stopping = true) => {
+      session.off('exit', exited);
+      if (this.#carriedHolds.get(session)?.ctx === ctx) this.#carriedHolds.delete(session);
+      this.#settle(ctx, agent, stopping);
+    };
+    const exited = () => release();
+    this.#carriedHolds.set(session, { ctx, agent, release });
+    session.once('exit', exited);
+  }
+
+  async #stopSession(session) {
+    const carry = this.#carriedHolds.get(session);
+    if (carry && !carry.stopping) {
+      const { ctx, agent } = carry;
+      carry.stopping = true;
+      this.db.supervisedTurns.delete(ctx.run_id);
+      this.stopping.add({ run: ctx.run_id, agent, provider: ctx.provider, folder: ctx.folder,
+        resources: ctx.resources, account: ctx.account });
+    }
+    let exited = false;
+    const observed = () => { exited = true; };
+    session.once?.('exit', observed);
+    try {
+      if (await session.stop?.() === true) {
+        carry?.release();
+        return true;
+      }
+    } catch { /* only terminal evidence counts */ }
+    finally { session.off?.('exit', observed); }
+    if (exited || session.exited === true) {
+      carry?.release();
+      return true;
+    }
+    return false;
+  }
+
   #stopChannelSession(st, ch) {
     const entry = st.sessionsByChannel?.get(ch);
     if (!entry) return Promise.resolve();
     st.sessionsByChannel.delete(ch);
     if (!entry.session) return Promise.resolve();
     if (st.session === entry.session) st.session = null;
-    return Promise.resolve(entry.session.stop?.()).catch(() => {});
+    // Only idle sessions are rotated here. No provider turn is released.
+    return this.#stopSession(entry.session);
   }
 
-  #stopAllSessions(st) {
+  #stopAllSessions(st, active = null, confirmed = null) {
     const seen = new Set();
     const stops = [];
     const stopOne = (s) => {
       if (!s || seen.has(s)) return;
       seen.add(s);
-      stops.push((async () => s.stop?.())().catch(() => {}));
+      stops.push(this.#stopSession(s).then(ok => {
+        if (ok && s === active) confirmed();
+        return ok;
+      }));
     };
+    stopOne(active);
+    stopOne(st.current?.session);
     stopOne(st.session);
     if (st.sessionsByChannel) {
       for (const entry of st.sessionsByChannel.values()) stopOne(entry?.session);
@@ -830,7 +982,7 @@ export class RunnerManager {
     }
     st.session = null;
     st.sessionKey = '';
-    return Promise.all(stops);
+    return Promise.all(stops).then(results => results.every(Boolean));
   }
 
   #cancelQueue(st, { status = 'cancelled', error = '', filter = null } = {}) {
@@ -849,20 +1001,34 @@ export class RunnerManager {
     }
     if (dropped) {
       st.queue = kept;
-      this.#broadcastQueue(st);
+      this.#queueEdited(st);
     }
     return dropped;
   }
 
   #interruptActiveSession(st, ctx, activeSession) {
-    const sent = Boolean(activeSession?.interrupt?.());
     this.#scheduleInterruptStop(st, ctx, activeSession);
-    return sent;
+    const uncertain = () => {
+      if (st.current === ctx && !this.closed) {
+        this.#markUncertain(ctx);
+      }
+    };
+    try {
+      const sent = activeSession?.interrupt?.();
+      if (sent?.then) Promise.resolve(sent).catch(uncertain);
+      return Boolean(sent);
+    } catch { uncertain(); return false; }
   }
 
   #scheduleInterruptStop(st, ctx, activeSession) {
     setTimeout(() => {
-      if (st.current === ctx && activeSession) Promise.resolve(activeSession.stop?.()).catch(() => {});
+      if (st.current !== ctx || !activeSession) return;
+      ctx.stopping = true;
+      this.#markUncertain(ctx);
+      void this.#stopSession(activeSession).then(ok => {
+        if (st.current !== ctx || this.closed) return;
+        if (ok) this.#trackGit(this.#onTurnEnd(st, {ok:false, error:'Provider stopped without a result.'}));
+      });
     }, 6000).unref?.();
   }
 
@@ -1039,6 +1205,7 @@ export class RunnerManager {
 
   createAgent(input) {
     const config = normalizeAgentConfig(input, null);
+    if ([...this.stopping].some(cut => cut.agent === config.id)) throw new RunnerHttpError(409, 'Previous turn exit unconfirmed');
     const status = handleStatus(config.id, this.#identityCtx());
     const reclaiming = status.kind === 'retired' && input?.reclaim === true;
     if (!status.free && !reclaiming) {
@@ -1078,14 +1245,15 @@ export class RunnerManager {
   }
 
   /** True while another agent uses the same Codex sign-in, which allows one turn at a time. */
-  #codexBusy(st) {
+  #codexBusy(st, own = null) {
     if (st.config.provider !== 'codex') return false;
     const account = accountKey(st.config, this.baseEnv);
     if (!this.codexLogins.has(account)) this.codexLogins.set(account, { kind: 'unknown', at: 0, checking: false });
     const login = this.codexLogins.get(account);
     if (Date.now() - login.at > 10 * 60_000) this.#refreshCodexLogin(st, login);
     if (login.kind === 'api-key') return false;
-    return heldTurns(this).some(turn => turn.account === account);
+    const tag = laneTag(account, this.baseEnv);
+    return heldTurns(this).some(turn => turn !== own && holdsLane(turn, tag));
   }
 
   #refreshCodexLogin(st, login) {
@@ -1250,28 +1418,47 @@ export class RunnerManager {
   deleteAgent(id) {
     const st = this.#requireAgent(id);
     const closing = st.current || st.precompacting;
-    if (closing) this.stopping.add(closing);
     st.deleted = true;
     this.#cancelQueue(st);
+    const active = st.current;
+    const cut = closing && { provider: closing.provider, account: closing.account, folder:active?.folder, resources:active?.resources, agent:id, run:closing.run_id };
+    // Subscribe before stop: a synchronous exit, a late exit and a duplicate
+    // terminal event all retire only this immutable run.
+    if (active?.turnSent) {
+      const session = active.session;
+      const ended = () => {
+        session.off('turn_end', ended);
+        this.#settle(active,id,true);
+        if (!this.stopping.has(cut)) session.off('exit', ended);
+      };
+      session.once('turn_end', ended);
+      session.once('exit', ended);
+    }
+    this.#uncertain.delete(active);
+    if (cut) { this.db.supervisedTurns.delete(cut.run); this.stopping.add(cut); }
     if (st.current) {
       const ctx = st.current;
       st.current = null;
       this.#closeOutRun(st, ctx, 'agent deleted mid-run; check its work');
     }
     this.#dropQuestions((q) => q.agent_id === id, 'agent deleted');
-    const stopP = Promise.all([this.#stopAllSessions(st), st.precompacting?.detached]).catch(() => {});
+    // A context restart has already let go of its old session, which may still be shutting down.
+    const stopP = (async () => {
+      if (active && !active.turnSent) await active.prepared;
+      const detached = await st.precompacting?.detached;
+      // Do not couple release to an unrelated idle channel's stop.
+      const stopped = this.#stopAllSessions(st, active?.session, () => this.#settle(active,id,true));
+      if (cut && !active?.turnSent) this.#releaseTurn(cut.run);
+      return await stopped && detached !== false;
+    })();
     st.stopped = stopP;
     this.agents.delete(id);
-    if (closing) stopP.then(() => {
-      this.stopping.delete(closing);
-      this.#offerCapacity(st);
-    });
     this.#clearPrecompacted(st.config.uid);
     for (const [k, v] of [...this.hopPauses.entries()]) if (v.target === id) this.hopPauses.delete(k);
     this.store.deleteAgentConfig(id, st.config.uid);
-    if (st.config.worktree || st.worktreePath) {
+    if (!active && !st.finalizing && ![...this.stopping].some(x => x.agent === id) && (st.config.worktree || st.worktreePath) && !this.runtime.tasks?.preserve(st.config.uid)) {
       stopP
-        .then(() => removeAgentWorktree({ repoDir: st.config.cwd || this.config.rootDir, worktreeDir: worktreePathFor(this.config.dataDir, id), force: false, env: this.baseEnv }))
+        .then(ok => ok && !this.closed && !this.agents.has(id) && !this.#blockedDirs([st.config.cwd || this.config.rootDir,st.worktreePath]) && removeAgentWorktree({ repoDir: st.config.cwd || this.config.rootDir, worktreeDir: worktreePathFor(this.config.dataDir, id), force: false, env: this.baseEnv }))
         .catch(() => {});
     }
     this.#retireParticipantState(id, `owner ${id} (${st.config.uid}) was deleted`);
@@ -1316,6 +1503,9 @@ export class RunnerManager {
       try {
         const sent = ctx.session?.interrupt?.();
         if ((typeof sent?.then === 'function' ? await sent : sent) !== true) return false;
+      } catch {
+        if (st.current === ctx) this.#markUncertain(ctx);
+        return false;
       } finally {
         ctx.requestingCancel = false;
       }
@@ -1565,8 +1755,14 @@ export class RunnerManager {
     this.#broadcast('run_queue', { agent_id: st.config.id, queue: this.#serializeQueue(st) });
   }
 
-  #finishQueueEdit(st) {
+  #queueEdited(st) {
     this.#broadcastQueue(st);
+    // A different head or folder may be eligible while the old one is still held.
+    if (!st.current && st.queue.length) setImmediate(() => this.#runNext(st));
+  }
+
+  #finishQueueEdit(st) {
+    this.#queueEdited(st);
     this.#broadcastAgents();
     return this.#serializeQueue(st);
   }
@@ -1652,6 +1848,7 @@ export class RunnerManager {
     if (!overrides || typeof overrides !== 'object' || !Object.keys(overrides).length) {
       if (st.channelOverrides.get(ch)?.model) this.#invalidateContext(st, ch);
       st.channelOverrides.delete(ch);
+      if (st.queue[0]?.msg.channel === ch) this.#queueEdited(st);
       this.#broadcastAgents();
       return { ok: true, agent_id: agentId, channel: ch, overrides: null };
     }
@@ -1670,6 +1867,7 @@ export class RunnerManager {
     if (overrides.worktreeCwd !== undefined) clean.worktreeCwd = String(overrides.worktreeCwd || '').trim();
     if ((st.channelOverrides.get(ch)?.model || st.config.model) !== (clean.model || st.config.model)) this.#invalidateContext(st, ch);
     st.channelOverrides.set(ch, clean);
+    if (st.queue[0]?.msg.channel === ch) this.#queueEdited(st);
     this.#broadcastAgents();
     return { ok: true, agent_id: agentId, channel: ch, overrides: clean };
   }
@@ -1710,6 +1908,7 @@ export class RunnerManager {
     return [...this.agents.values()]
       .filter((st) => st.current)
       .map((st) => st.current.resolvedWorktreeCwd || st.worktreePath || st.current.effectiveCwd)
+      .concat([...this.stopping].map(cut=>cut.folder?.root))
       .filter(Boolean);
   }
 
@@ -1746,7 +1945,7 @@ export class RunnerManager {
   #activeRunCount() {
     let n = 0;
     for (const st of this.agents.values()) if (st.current || st.finalizing || st.precompacting) n += 1;
-    return n + this.stopping.size;
+    return n + [...this.stopping].filter(c=>!c.effects).length;
   }
 
   #pendingApprovalsForAgent(agentId) {
@@ -2187,6 +2386,7 @@ export class RunnerManager {
     const sources = this.#requestSources(dispatchMsg, st.config.id);
     // An edited approval is valid for this dispatch only, like a queue edit.
     if (dispatchMsg.body !== relay.original_body) {
+      delete dispatchMsg.meta.revision;
       for (const source of sources) source.queueEdit = true;
     }
     const enq = this.#enqueue(st, dispatchMsg, relay.hop, { sources });
@@ -2430,6 +2630,11 @@ export class RunnerManager {
     } catch { /* ignore */ }
   }
 
+  hasAttempt(id) {
+    if ([...this.stopping].some(cut => cut.run === id)) return true;
+    return [...this.agents.values()].some(st=>st.current?.run_id===id || st.ending?.run_id===id || st.queue.some(q=>q.run.id===id));
+  }
+
   #queueFull(st) {
     const now = Date.now();
     st.recentRuns = st.recentRuns.filter((t) => now - t < LIMITS.rateWindowMs);
@@ -2523,11 +2728,15 @@ export class RunnerManager {
     this.#tellFollowup(item);
   }
 
+  #turnOverrides(st, msg, queuedOverrides) {
+    const chanOv = st.channelOverrides?.get(msg.channel);
+    const msgOv = queuedOverrides || msg.meta?.overrides || msg.meta?.turn_overrides;
+    return chanOv || msgOv ? { ...chanOv, ...msgOv } : null;
+  }
+
   #turnSettings(st, msg, queuedOverrides) {
     const c = st.config;
-    const chanOv = st.channelOverrides?.get(msg.channel) || null;
-    const msgOv = queuedOverrides || msg.meta?.overrides || msg.meta?.turn_overrides || null;
-    const overrides = chanOv || msgOv ? { ...(chanOv || {}), ...(msgOv || {}) } : null;
+    const overrides = this.#turnOverrides(st, msg, queuedOverrides);
     return {
       overrides, ...this.#effectiveApprovalMode(c, msg, overrides),
       turnModel: (typeof overrides?.model === 'string' && overrides.model.trim()) || c.model || '',
@@ -2561,7 +2770,7 @@ export class RunnerManager {
 
   #canJoin(st, item) {
     const ctx = st.current;
-    if (!ctx?.turnSent || ctx.session?.canSteer !== true || item.refusedBy === ctx) return false;
+    if (!ctx?.turnSent || ctx.stopUnknown || ctx.session?.canSteer !== true || item.refusedBy === ctx) return false;
     if (ctx.interrupted || ctx.cancelRequested || ctx.requestingCancel || ctx.discardContext) return false;
     if (this.closed || this.paused || this.memoryPaused || st.deleted || this.db.getChannel(ctx.channel)?.archived) return false;
     return this.#fits(st, ctx, item) && this.#currentSources(ctx.item.sources, ctx.channel, st.config.id) &&
@@ -2673,7 +2882,7 @@ export class RunnerManager {
       if (steer.dropped || st.deleted) this.#followup(item, { status: 'cancelled', error: steer.dropped || 'agent deleted', ended_at: nowIso() });
       else back.push(item);
     }
-    if (ctx.roomGone) return Promise.resolve(ctx.session?.stop?.()).catch(() => {});
+    if (ctx.roomGone && ctx.session) return this.#stopSession(ctx.session);
     if (this.closed) return null;
     const missed = this.#hears(st, ctx) ? st.queue.filter((item) => item.run.followup === 'waiting' && this.#fits(st, ctx, item)) : [];
     for (const item of [...back, ...missed]) this.#followup(item, { followup: 'late' });
@@ -2691,9 +2900,9 @@ export class RunnerManager {
     const sessions = new Set(items.map((q) => q.carriedBy).filter(Boolean));
     for (const q of [...items, ...st.queue]) if (sessions.has(q.carriedBy)) q.carriedBy = null;
     return Promise.all([...sessions].map((session) => {
-      session.interrupt?.();
+      try { Promise.resolve(session.interrupt?.()).catch(() => {}); } catch { /* stop below */ }
       const channel = [...st.sessionsByChannel].find(([, entry]) => entry.session === session)?.[0];
-      return channel ? this.#stopChannelSession(st, channel) : Promise.resolve(session.stop?.()).catch(() => {});
+      return channel ? this.#stopChannelSession(st, channel) : this.#stopSession(session);
     }));
   }
 
@@ -2745,6 +2954,12 @@ export class RunnerManager {
     return { approvalMode: requestedMode, planMode, taintGuarded: false, untrustedTrigger };
   }
 
+  #sessionRoots(c, cwd) {
+    const dirs = [cwd || this.config.rootDir, ...c.addDirs, ...c.readOnlyDirs];
+    if (c.worktree) dirs.push(worktreePathFor(this.config.dataDir, c.id));
+    return dirs.map(dir => canonicalPath(dir));
+  }
+
   async #ensureSession(st, { effectiveApprovalMode = st.config.approvalMode, channel = 'general', overrides = null, resolvedCwd = '', carriedBy = null, outside = false } = {}) {
     const ch = outside ? outsideSession(channel) : String(channel || 'general');
     const effOv = overrides && typeof overrides === 'object' ? overrides : {};
@@ -2759,7 +2974,7 @@ export class RunnerManager {
     const promptHash = hash(systemPrompt);
     const authEnvSlot = String(c.apiKeyEnv || '');
     const authKeychainAlias = String(c.apiKeyRef || '');
-    const baseObj = { promptHash, channel: ch };
+    const baseObj = { promptHash, channel: ch, login: accountKey(c, this.baseEnv), roots: this.#sessionRoots(c, effectiveCwd) };
     for (const k of SESSION_KEY_FIELDS) baseObj[k] = c[k];
     const baseSessionKey = hash(baseObj);
     const nextSnap = { model: c.model, effort: c.effort, approvalMode: c.approvalMode, cwd: effectiveCwd };
@@ -2769,7 +2984,7 @@ export class RunnerManager {
     const sameAuth = existing && existing.authEnvSlot === authEnvSlot && existing.authKeychainAlias === authKeychainAlias;
     // A session keeps the environment it was started with, so another folder (and its port and Compose project) needs a restart.
     const sameFolder = existing?.configSnapshot?.cwd === effectiveCwd;
-    if (existing?.session?.alive && existing.baseSessionKey === baseSessionKey && sameAuth && sameFolder) {
+    if (existing?.session?.alive && !existing.session.retireTransport && existing.baseSessionKey === baseSessionKey && sameAuth && sameFolder) {
       const prev = existing.configSnapshot;
       const changedKeys = LIVE_OVERRIDE_KEYS.filter((k) => prev[k] !== nextSnap[k]);
       const crossesPrivilege = prev.approvalMode !== c.approvalMode && (['yolo', 'auto'].includes(prev.approvalMode) || ['yolo', 'auto'].includes(c.approvalMode));
@@ -2782,8 +2997,9 @@ export class RunnerManager {
         return existing.session;
       }
     }
-    if (carriedBy && existing?.session === carriedBy) carriedBy.interrupt();
-    if (existing?.session) await this.#stopChannelSession(st, ch);
+    if (existing?.session && !await this.#stopChannelSession(st, ch) && carriedBy) {
+      throw new Error('Previous follow-up exit unconfirmed');
+    }
 
     const saved = outside ? null : this.store.getSession(c.uid, ch);
     const current = st.current;
@@ -2825,9 +3041,19 @@ export class RunnerManager {
       steerable: () => { this.#tellHears(st); this.#steerWaiting(st); },
       steered: ({ id }) => this.#onSteered(st, id),
       question: (q) => this.#onQuestion(st, q, session),
-      turn_end: (r) => this.#trackGit(this.#onTurnEnd(st, r)),
+      unverified: (message) => {
+        if (!st.current?.turnSent || st.current.stopUnknown) return;
+        this.#pushLog(st, 'warning', message);
+        this.#markUncertain(st.current);
+      },
+      turn_end: (r) => {
+        if (st.current?.turnSent) this.#trackGit(this.#onTurnEnd(st, r));
+      },
       log: ({ stream, text }) => this.#pushLog(st, stream, text),
       exit: () => {
+        if (st.current?.session === session && st.current.turnSent) {
+          this.#trackGit(this.#onTurnEnd(st, {ok:false, error:'Provider exited without a result.'}));
+        }
         if (st.sessionsByChannel.get(ch)?.session === session) st.sessionsByChannel.delete(ch);
         if (st.session === session) st.session = null;
       },
@@ -2927,6 +3153,7 @@ export class RunnerManager {
     const readOnlyDirs = this.#effectiveReadOnlyDirs(c);
     let cwd = baseCwd;
     if (c.worktree && c.provider !== 'openai-compat' && !resolvedCwd) {
+      this.#guardDirs(baseCwd,worktreePathFor(dataDir,c.id));
       const wt = await ensureAgentWorktree({ repoDir: baseCwd, worktreeDir: worktreePathFor(dataDir, c.id), agentId: c.id, env: this.baseEnv });
       cwd = wt.path;
       if (st) { st.worktreePath = wt.path; st.worktreeCache = { value: wt, at: Date.now(), refreshing: false }; }
@@ -3318,8 +3545,10 @@ export class RunnerManager {
     if (st.queue.some(q => q.carriedBy && (this.paused || this.memoryPaused || !st.queue[0].carriedBy ||
         !this.#currentSources(q.sources, q.msg.channel, st.config.id)))) await this.#endCarried(st, st.queue);
     if (this.closed || this.paused || this.memoryPaused || st.deleted || st.current || st.finalizing || st.precompacting || !st.queue.length) return;
+    if ([...this.stopping].some(cut => cut.agent === st.config.id)) return;
     if (this.memoryConcurrencyCap != null && this.#activeRunCount() >= this.memoryConcurrencyCap && !st.queue[0].carriedBy) return;
     if (this.#codexBusy(st)) return;
+    if (this.effectsBlock(st, st.queue[0])) return;
     const item = st.queue.shift();
     const { msg, hop, run, overrides: queuedOverrides } = item;
     this.store.updateRun(run.id, { eligible_at: new Date().toISOString() });
@@ -3382,6 +3611,10 @@ export class RunnerManager {
 
     const c = st.config;
     const { overrides, approvalMode: effectiveMode, planMode, taintGuarded, untrustedTrigger, turnModel, turnEffort } = this.#turnSettings(st, msg, queuedOverrides);
+    const login = accountKey(c, this.baseEnv);
+    const account = c.provider === 'codex' ? laneTag(login, this.baseEnv) : null;
+    let resolvedCwd = overrides?.worktreeCwd || overrides?.cwd || '';
+    const roots = this.#sessionRoots(c, resolvedCwd || c.cwd);
     let autoCompactedAt = null;
     const outside = this.#outside(msg);
     if (!item.carriedBy && !outside && this.#contextAllowed(st, msg.channel)) {
@@ -3391,7 +3624,7 @@ export class RunnerManager {
         const validPre = pre && pre.revision === savedBefore.context_revision ? pre : null;
         const preEval = evaluatePrecompactThresholds(savedBefore.reading?.usage_live, c);
         if (validPre?.shouldAutoRotate || preEval.shouldAutoRotate) {
-          st.precompacting = { run_id: run.id, provider: c.provider, account: c.provider === 'codex' ? accountKey(c, this.baseEnv) : null };
+          st.precompacting = { run_id: run.id, provider: c.provider, account };
           this.#noteWaits();
           try {
             await this.compactSession(c.id, msg.channel, {
@@ -3417,7 +3650,7 @@ export class RunnerManager {
 
     const ctx = {
       run_id: run.id, hop, msg, channel: msg.channel, startedSeq, gitBaselinePromise: null,
-      provider: c.provider, account: c.provider === 'codex' ? accountKey(c, this.baseEnv) : null,
+      provider: c.provider, account,
       contextRevision: crypto.randomUUID(), autoCompactedAt,
       text: '', thinking: '', activity: [], timeline: [], events: [], eventsTruncated: false, eventSeq: 0,
       plan: [], usageLive: null, approvals: [], output: { chunks: [], bytes: 0, truncated: false },
@@ -3434,6 +3667,8 @@ export class RunnerManager {
       outside, discardContext: Boolean(outside),
     };
     if (!outside) this.store.invalidateContext(c.uid, ctx.channel, ctx.contextRevision);
+    let prepared;
+    ctx.prepared = new Promise(resolve => { prepared = resolve; });
     st.current = ctx;
     const view = {
       run_id: run.id, agent: c.id, instance_uid: c.uid, provider: c.provider, model: turnModel, effort: turnEffort,
@@ -3450,22 +3685,36 @@ export class RunnerManager {
     this.#broadcast('run_started', { run: view });
     this.#broadcastAgents();
 
+    const checkAdmission = () => {
+      if (!isDeepStrictEqual(st.config, c) ||
+          accountKey(c, this.baseEnv) !== login || this.#codexBusy(st, ctx) ||
+          this.#sessionRoots(c, resolvedCwd || c.cwd).some((dir, i) => dir !== roots[i])) {
+        ctx.preparationBlock = 'configuration_changed';
+        throw new Error('Agent settings, sign-in or workspace changed during preparation. Send a fresh request.');
+      }
+    };
     try {
-      let resolvedCwd = overrides?.worktreeCwd || overrides?.cwd || '';
       if (!resolvedCwd && this.resolveWorktreeCwd) {
         try {
           const customCwd = await this.resolveWorktreeCwd({ agentId: c.id, channel: msg.channel, defaultCwd: c.cwd || this.config.rootDir || '', config: c, msg });
-          if (typeof customCwd === 'string' && customCwd.trim()) resolvedCwd = customCwd.trim();
+          if (typeof customCwd === 'string' && customCwd.trim()) {
+            resolvedCwd = customCwd.trim();
+            roots[0] = canonicalPath(resolvedCwd);
+          }
         } catch (hookErr) { this.#pushLog(st, 'warning', `resolveWorktreeCwd error: ${hookErr.message}`); }
       }
       if (resolvedCwd) { ctx.resolvedWorktreeCwd = resolvedCwd; ctx.effectiveCwd = resolvedCwd; }
       ctx.origin = this.roomOrigin && !outside ? await this.roomOrigin({ channel: msg.channel, config: c }) : null;
       if (st.current !== ctx || this.closed || st.deleted) return;
-
+      if (ctx.interrupted) return this.#onTurnEnd(st,{ok:false,error:'Interrupted by the human.'});
+      checkAdmission();
+      this.#guardDirs(resolvedCwd || c.cwd || this.config.rootDir, ...(c.addDirs || []));
       const session = await this.#ensureSession(st, { effectiveApprovalMode: effectiveMode, channel: msg.channel, overrides: ctx.overrides, resolvedCwd, carriedBy: item.carriedBy, outside: Boolean(outside) });
       if (st.current !== ctx || this.closed || st.deleted) return;
       ctx.session = session;
+      checkAdmission();
       ctx.effectiveCwd = resolvedCwd || st.worktreePath || c.cwd || this.config.rootDir || '';
+      this.#guardDirs(ctx.effectiveCwd, session.cwd, ...(c.addDirs || []));
       this.store.updateRun(ctx.run_id, { cwd: ctx.effectiveCwd });
       if (c.provider !== 'openai-compat' && ctx.effectiveCwd) {
         ctx.folder = this.#enterFolder(c.id);
@@ -3507,10 +3756,19 @@ export class RunnerManager {
       if (!current()) {
         if (item.carriedBy) await this.#endCarried(st, [item]);
         if (st.current !== ctx) return;
-        ctx.sourceChanged = true;
+        ctx.preparationBlock = 'source_changed';
         return this.#onTurnEnd(st, { ok: false, error: changed });
       }
+      checkAdmission();
+      const dirs = [ctx.effectiveCwd, session.cwd, ...(c.addDirs || [])];
+      this.#guardDirs(...dirs);
+      const local = session instanceof PerTurnSession || session instanceof StdioSession;
+      ctx.resources = resources(this.db, local ? dirs : [ctx.folder?.root]);
+      this.store.reserveTurn(run.id, c.id, ctx.provider, ctx.folder?.root || ctx.resources[0]?.root || '', ctx.resources, ctx.account);
+      ctx.reserved = true;
+      this.db.supervisedTurns.add(run.id);
       if (item.carriedBy === session && session.adoptTurn(run.id)) {
+        this.#carriedHolds.get(session)?.release(false);
         // Others that Claude Code took along are read in this turn, or carried on again.
         const others = st.queue.filter((q) => q.carriedBy === session);
         st.queue = st.queue.filter((q) => !others.includes(q));
@@ -3522,28 +3780,41 @@ export class RunnerManager {
         this.#steerWaiting(st);
         return;
       }
+      if (this.#carriedHolds.has(session)) throw new Error('Follow-up adoption unconfirmed');
       for (const q of [item, ...st.queue]) q.carriedBy = null; // that process is gone
       const asked = outside ? this.#composeOutsideTurn(msg, outside, { planMode }) : this.#composeTurn(st, msg, { planMode, textExcerpts });
       const onlySays = outside || planMode || effectiveMode === 'plan' || (this.handsBySeq?.get(msg.seq) ?? c.id) !== c.id; // the last one: another AI makes the changes
       const turnText = c.provider === 'codex' && !onlySays ? `${asked}\n\n${CODEX_WORKS_FIRST}` : asked;
       // The reopened session began under other instructions, and Claude Code keeps those. So the room's go in the message.
       const promptText = ctx.reopening ? wrapSystemPrompt(this.#systemPrompt(c), turnText) : turnText;
-      ctx.turnSent = true;
-      const dispatched_at = new Date().toISOString();
-      session.sendTurn(promptText, {
+      const turnOptions = {
         images,
         overrides: {
           ...(overrides || {}), model: turnModel || undefined, effort: turnEffort || undefined,
           approvalMode: effectiveMode, planMode, ...(resolvedCwd ? { worktreeCwd: resolvedCwd, cwd: resolvedCwd } : {}),
         },
-      });
-      // A failed timestamp write cannot turn an accepted call into a failed provider attempt.
-      try { this.store.updateRun(run.id, { dispatched_at }); }
-      catch (err) { this.#pushLog(st, 'warning', 'Dispatch timestamp unavailable: ' + err.message); }
+      };
+      // A transport can emit a terminal event synchronously, or reject after writing.
+      ctx.turnSent = true;
+      const handed = new Date().toISOString();
+      const pending = session.sendTurn(promptText, turnOptions);
+      if (pending?.then) Promise.resolve(pending).catch(() => this.#dispatchUnknown(st, ctx, true));
+      try {
+        const saved = this.store.updateRun(run.id, { dispatched_at: handed });
+        if (!saved?.dispatched_at) throw new Error('Missing dispatch timestamp');
+      } catch { this.#dispatchUnknown(st, ctx, false); }
+      if (st.current !== ctx) return;
       this.#tellHears(st);
       this.#steerWaiting(st);
     } catch (err) {
-      this.#onTurnEnd(st, { ok: false, resultText: '', costUsd: 0, usage: null, sessionId: null, error: err.message, denials: [] });
+      if (ctx.turnSent) this.#dispatchUnknown(st, ctx, true);
+      else if (st.current === ctx) this.#trackGit(this.#onTurnEnd(st, { ok:false, error:err?.message || 'Preparation failed' }));
+    } finally {
+      if (!ctx.turnSent && item.carriedBy) await this.#endCarried(st, [item]);
+      if (!ctx.turnSent && (st.deleted || this.closed)) {
+        for (const f of ctx.tempImageFiles || []) fs.promises.unlink(f).catch(() => {});
+      }
+      prepared();
     }
   }
 
@@ -3944,7 +4215,7 @@ export class RunnerManager {
   // Two runs that write in the same Git checkout at the same time end up in one diff, and nobody can tell whose change is whose.
   // Both are marked, so that Revert on one of them does not take the other's work along.
 
-  #workingFolders() { return [...this.agents.values()].map((a) => a.current?.folder).filter(Boolean); }
+  #workingFolders() { return [...this.agents.values()].map((a) => a.current?.folder).concat([...this.stopping].map(cut=>cut.folder)).filter(Boolean); }
 
   #enterFolder(agent) {
     const folder = { agent, root: '', started: false, shared: false, met: this.#workingFolders() };
@@ -3997,10 +4268,36 @@ export class RunnerManager {
     }));
   }
 
+  #dispatchUnknown(st, ctx, transportFailed) {
+    if (st.current !== ctx || this.closeDone) return;
+    // Untagged late events from a suspect transport must not finish a later run.
+    const entry = st.sessionsByChannel.get(ctx.channel);
+    if (entry?.session === ctx.session) entry.baseSessionKey = null;
+    this.#pushLog(st, 'warning', transportFailed ? 'Dispatch uncertain; checking provider stop.' : 'Dispatch evidence incomplete; waiting for provider result.');
+    this.#markUncertain(ctx);
+    if (!transportFailed) return;
+    ctx.stopping = true;
+    this.#trackGit(this.#stopSession(ctx.session).then(confirmed => {
+      if (confirmed && st.deleted) return this.#settle(ctx,st.config.id,true);
+      if (confirmed && st.current === ctx) return this.#onTurnEnd(st, {ok:false, error:'Provider stopped after uncertain dispatch.'});
+    }));
+  }
+
   async #onTurnEnd(st, r) {
     const ctx = st.current;
-    if (!ctx) return;
+    if (!ctx || this.closeDone) return;
     const c = ctx.startedAs ? { ...st.config, env: ctx.startedAs.env } : st.config;
+    if (ctx.reserved && ctx.session && r.carried?.length && !ctx.session.exited) {
+      // A correlated result ends uncertainty before the carried turn adopts the hold.
+      if (this.#uncertain.delete(ctx)) this.db.supervisedTurns.add(ctx.run_id);
+      this.#holdCarry(ctx, c.id);
+      if (this.closed || st.deleted) this.#trackGit(this.#stopSession(ctx.session));
+    }
+    else if (ctx.reserved) this.#settle(ctx, c.id, ctx.turnSent && (this.closed || ctx.stopping), r.ok && r.cleanExit !== false);
+    if ([...this.stopping].some(cut=>cut.run===ctx.run_id && cut.effects)) {
+      ctx.stopUnknown = true;
+      r = {...r,ok:false,error:'Outstanding workspace effects; inspect the checkout.'};
+    }
     st.current = null;
     st.finalizing = true;
     st.ending = ctx;
@@ -4020,10 +4317,10 @@ export class RunnerManager {
       }
       if (ctx.telling) await ctx.telling;
       this.#expireRunApprovals(ctx, 'run ended', { keepQuestions: r.ok && !ctx.interrupted });
-      if (ctx.sourceChanged && !ctx.turnSent) {
+      if (ctx.preparationBlock && !ctx.turnSent) {
         const error = r.error;
         this.limits.done(ctx.msg.meta?._limit_wait);
-        this.store.updateRun(ctx.run_id, { status: 'not_started', error, block_code: 'source_changed', ended_at: nowIso() });
+        this.store.updateRun(ctx.run_id, { status: 'not_started', error, block_code: ctx.preparationBlock, ended_at: nowIso() });
         this.live.delete(ctx.run_id);
         this.db.touchAgent(c.id, 'online');
         this.#broadcast('run_finished', { run_id: ctx.run_id, agent: c.id, channel: ctx.channel, status: 'not_started', error }, true);
@@ -4031,11 +4328,11 @@ export class RunnerManager {
         return;
       }
       const finalDiff = (r.diff ? summarizeUnifiedDiff(r.diff, { source: c.provider }) : null) || ctx.diff || null;
-      const recordedDiff = !finalDiff && (r.ok || ctx.activity.length > 0) ? this.#recordFolder(ctx) : null;
+      const recordedDiff = !this.#blockedDirs([ctx.effectiveCwd]) && !finalDiff && (r.ok || ctx.activity.length > 0) ? this.#recordFolder(ctx) : null;
 
       // A normal completion can win the race with a run-specific interrupt.
       const cancelled = (ctx.cancelRequested || ctx.requestingCancel) && !r.ok &&
-        (ctx.interrupted || /^(?:Request )?(?:interrupted|cancell?ed|aborted)(?: by (?:the )?(?:human|user))?\.?$/i.test(r.error));
+        (ctx.interrupted || r.confirmedInterrupt || /^(?:Request )?(?:interrupted|cancell?ed|aborted)(?: by (?:the )?(?:human|user))?\.?$/i.test(r.error));
       if (cancelled) ctx.interrupted = true;
       const status = ctx.interrupted ? 'interrupted' : r.ok ? 'done' : 'error';
       const wordy = r.aside?.length > LIMITS.thoughtsKept; // more than its thoughts can hold, so it stays in the reply
@@ -4069,7 +4366,7 @@ export class RunnerManager {
       };
 
       if (
-        !r.ok && ctx.reopening && current() && !ctx.interrupted && !ctx.cancelRequested && !ctx.text.trim() &&
+        !ctx.stopUnknown && !r.ok && ctx.reopening && current() && !ctx.interrupted && !ctx.cancelRequested && !ctx.text.trim() &&
         !['auth', 'quota', 'rate_limit'].includes(errInfo?.kind) && REOPEN_FAILED.test(errStr)
       ) {
         this.db.setChannelOrigin(ctx.channel, { state: 'text', claimed_by: c.uid });
@@ -4084,7 +4381,7 @@ export class RunnerManager {
       }
       if (r.ok && ctx.reopening) this.db.setChannelOrigin(ctx.channel, { state: 'used', claimed_by: c.uid });
 
-      const canFallback = !r.ok && !ctx.interrupted && !ctx.cancelRequested && !wrote &&
+      const canFallback = !ctx.stopUnknown && !r.ok && !ctx.interrupted && !ctx.cancelRequested && !wrote &&
         !withoutError(rawBody, errStr, r.resultText) && current();
       // 1. Auto-fallback across configured fallbackModels before emitting failure
       if (
@@ -4168,7 +4465,7 @@ export class RunnerManager {
       }
 
       // What was written before the limit still goes to the room. The limit itself is said once.
-      const heir = limit && wrote && current() && !ctx.agentFailoverUsed ? this.#pickFallbackAgent(st, ctx.channel) : null;
+      const heir = !ctx.stopUnknown && limit && wrote && current() && !ctx.agentFailoverUsed ? this.#pickFallbackAgent(st, ctx.channel) : null;
       const toldAt = limit ? this.limits.toldAt(c.uid, ctx.channel, waitId) : null;
       const told = toldAt && !this.db.getMessage(toldAt)?.deleted_at ? toldAt : null;
       if (limit) {
@@ -4238,7 +4535,7 @@ export class RunnerManager {
             },
       );
 
-      if (this.onAfterTurn) {
+      if (this.onAfterTurn && !this.#blockedDirs([ctx.effectiveCwd])) {
         try {
           const afterRes = await Promise.race([
             this.#trackGit(this.onAfterTurn({
@@ -4350,7 +4647,7 @@ export class RunnerManager {
       if (heir && !this.closed && current()) {
         try { heirStarted = Boolean(this.#tryQuotaFailover(st, asked, ctx.hop, sources, limit)); } catch (err) { this.#pushLog(st, 'warning', `quota failover to @${heir} failed: ${err?.message || err}`); }
       }
-      if (limit && !heirStarted && ctx.msg.seq && current()) {
+      if (!ctx.stopUnknown && limit && !heirStarted && ctx.msg.seq && current()) {
         const own = ctx.msg.meta || {};
         const carry = Object.fromEntries(['_handoff_context', '_handoff_from', '_handoff_reason', '_agent_failover_used'].filter((k) => own[k]).map((k) => [k, own[k]]));
         if (own._handoff_context || asked !== ctx.msg) carry.body = asked.body;
@@ -4380,7 +4677,7 @@ export class RunnerManager {
       st.finalizing = false;
       if (!st.budgetPaused && !st.authPaused && !this.closed && !st.deleted) setImmediate(() => this.#runNext(st));
       this.#noteWaits();
-      if (ctx.provider === 'codex' || this.memoryConcurrencyCap != null) this.#offerCapacity(st);
+      if (ctx.provider === 'codex' || ctx.stopUnknown || this.memoryConcurrencyCap != null) this.#offerCapacity(st);
     }
   }
 
@@ -4679,6 +4976,7 @@ export class RunnerManager {
       }
       if (m === 'POST') {
         if (st.config.provider === 'openai-compat') throw new RunnerHttpError(400, 'worktree isolation is only available for CLI agents');
+        this.#guardDirs(repoDir,wtDir);
         const wt = await ensureAgentWorktree({ repoDir, worktreeDir: wtDir, agentId: id, env: this.baseEnv });
         st.worktreePath = wt.path;
         st.worktreeCache = { value: wt, at: Date.now(), refreshing: false };
@@ -4688,7 +4986,8 @@ export class RunnerManager {
       if (m === 'DELETE') {
         if (st.current) throw new RunnerHttpError(409, 'agent is running; interrupt it first');
         const force = (await readOpt()).force === true || sp.get('force') === 'true';
-        await this.#stopAllSessions(st).catch(() => {});
+        if (!await this.#stopAllSessions(st) || [...this.stopping].some(cut => cut.agent === id)) throw new RunnerHttpError(409, 'Session exit unconfirmed');
+        this.#guardDirs(repoDir,wtDir);
         const removed = await removeAgentWorktree({ repoDir, worktreeDir: wtDir, force, env: this.baseEnv });
         st.worktreePath = '';
         st.worktreeCache = { value: null, at: Date.now(), refreshing: false };
@@ -4735,6 +5034,7 @@ export class RunnerManager {
     }
     if (run.joined_run) throw new RunnerHttpError(409, 'another run read this message; retry that one');
     if (!['not_started', 'interrupted', 'error'].includes(run.status)) throw new RunnerHttpError(409, `run is '${run.status}', not retryable`);
+    if (this.hasAttempt(run.id)) throw new RunnerHttpError(409, 'This run is still held. Inspect the original process and folder.');
     if (run.block_code === 'budget_handoff') throw new RunnerHttpError(409, 'Already handed off. Check the other agent’s run.');
     const st = this.#findAgentForRun(run);
     if (!st || (run.instance_uid && run.instance_uid !== st.config.uid)) throw new RunnerHttpError(409, 'the agent that owned this run no longer exists');
@@ -4742,6 +5042,7 @@ export class RunnerManager {
     if (sources.some(s => s.queueEdit) || run.block_code === 'queue_edited') {
       throw new RunnerHttpError(409, 'This request was edited in the queue. Send a fresh request with the intended text and settings.');
     }
+    if (run.block_code === 'configuration_changed') throw new RunnerHttpError(409, 'Agent settings changed. Check the current login and working directory and send a fresh request.');
     if (!run.trigger_seq || run.block_code === 'source_changed' || (run.status === 'not_started' && run.error_kind === 'cancelled') ||
         !this.#currentSources(sources, run.channel, st.config.id)) {
       throw new RunnerHttpError(409, 'The triggering message changed or is unavailable. Send a fresh request.');
@@ -4789,6 +5090,7 @@ export class RunnerManager {
   async assertFolderIdle(cwd) {
     if (!fs.existsSync(cwd)) throw new RunnerHttpError(409, 'The folder this run worked in no longer exists.');
     await Promise.all([...this.folderRecords].map((r) => r.done));
+    this.#guardDirs(cwd);
     const busy = this.#workingFolders().filter((f) => f.root);
     const root = busy.length ? await gitFolderKey(cwd, this.baseEnv) : '';
     const other = root && busy.find((f) => f.root === root);
@@ -5204,7 +5506,11 @@ export class RunnerManager {
     this.hopPauses.clear();
     await Promise.all([...this.agents.values()].map((st) => {
       st.queue = [];
-      try { return this.#stopAllSessions(st).catch(() => {}); } catch { return Promise.resolve(); }
+      const active = st.current;
+      if (active) this.db.supervisedTurns.delete(active.run_id);
+      return this.#stopAllSessions(st, active?.session, () => {
+        if (active.turnSent) this.#settle(active,st.config.id,true);
+      });
     }));
     await this.jobs.close();
     // A checkpoint cut off here could not be rewound to, and git would still be using the agent's folder.

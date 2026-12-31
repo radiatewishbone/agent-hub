@@ -32,7 +32,7 @@ export async function seatLab(ids, { brain = async () => ({ text: 'ok' }), stopM
       stop() {
         onStop?.(o.config.id);
         s.alive = false;
-        return (async () => { if (s.turn) { if (stopMs) await sleep(stopMs); s.cut?.(); await s.turn; } })();
+        return (async () => { if (s.turn) { if (stopMs) await sleep(stopMs); s.cut?.(); await s.turn; } return true; })();
       },
       sendTurn(text) {
         s.turn = (async () => {

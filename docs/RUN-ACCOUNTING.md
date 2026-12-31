@@ -33,3 +33,5 @@ New rooms and upgraded rooms use the same additive schema. Each execution settle
 Claude can send multiple blocks for one message. A stable message or result ID already received in an earlier turn of that session is ignored, including after a restart. Events without IDs cannot be screened this way. The first total after resume establishes a baseline. A missing total, a reset or a disagreement with the saved baseline leaves the provider charge unknown. A model estimate may still be available.
 
 Before changing a deployed version, stop the room and save its complete data directory. Restore a matching stopped copy to roll back without mixing writers. A restore omits activity after the snapshot.
+
+For interrupted work, see [Recovering an interrupted dispatch](DISPATCH-HOLDS.md).

@@ -8,6 +8,7 @@
 // Antigravity   `agy usage --json`: https://antigravity.google/docs/cli/commands/usage/
 // The others report context size or cost at most, so their plan is "not reported".
 import path from 'node:path';
+import { canonicalPath } from './workspace.mjs';
 import { askCodexAppServer, readCliVersion, spawnCapture } from './cli-tools.mjs';
 import { acpPresetById } from './presets.mjs';
 import { PROVIDERS } from './schema.mjs';
@@ -215,9 +216,10 @@ export function accountEnv(config) {
 }
 
 /** Agents on one sign-in share one plan. A different account folder is a different plan, and so is an API key. */
-export function accountKey(config, baseEnv = {}) {
+export function accountKey(config, baseEnv = {}, canonical = true) {
   const env = { ...baseEnv, ...(config.env || {}) };
-  const folder = path.resolve(accountFolder(config, baseEnv) || path.join(homeOf(env), DEFAULT_FOLDER[config.provider] || ''));
+  let folder = path.resolve(accountFolder(config, baseEnv) || path.join(homeOf(env), DEFAULT_FOLDER[config.provider] || ''));
+  if (canonical && DEFAULT_FOLDER[config.provider]) folder = canonicalPath(folder);
   const own = ownKey(config) ? `key:${config.apiKeyRef || config.apiKeyEnv || ''}@${config.baseUrl || ''}` : '';
   return [config.provider, config.provider === 'acp' ? config.preset || '' : '', process.platform === 'win32' ? folder.toLowerCase() : folder, own].join('|');
 }

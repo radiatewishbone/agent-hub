@@ -252,7 +252,7 @@ export class PerTurnSession extends EventEmitter {
     const isChineseCli = CHINESE_CLI_PROVIDERS.includes(this.kind);
     let stderrTail = '';
 
-    const finish = (code, errMsg = null) => {
+    const finish = (code, errMsg = null, closed = false) => {
       if (!this.busy) return;
       this.busy = false;
       this.child = null;
@@ -268,7 +268,7 @@ export class PerTurnSession extends EventEmitter {
       const stderrSnippet = formatStderrTail(stderrTail);
       const exitReason = code !== 0 ? `${this.kind} exited with code ${code}` : `${this.kind} exited without a reply`;
       this.emit('turn_end', {
-        ok: !failed, resultText: state.resultText, costUsd: estimateTurnCost(model, state.usage, { provider: this.kind }),
+        ok: !failed, cleanExit: closed && code === 0 && !errMsg, resultText: state.resultText, costUsd: estimateTurnCost(model, state.usage, { provider: this.kind }),
         usage: state.usage, usageSource: `${this.kind}-result`, lastStepUsage: null, ...resolveContextWindow(model, { provider: this.kind }),
         model, sessionId: this.sessionId,
         error: failed ? (this.interrupted ? 'Interrupted by the human.' : errMsg || state.error || `${exitReason}${stderrSnippet ? `: ${stderrSnippet}` : ''}`) : null,
@@ -292,8 +292,9 @@ export class PerTurnSession extends EventEmitter {
       },
       onStderr: (chunk) => { stderrTail = (stderrTail + chunk).slice(-2000); this.emit('log', { stream: 'stderr', text: chunk.slice(0, 2000) }); },
       onError: (err) => finish(null, err.message),
-      onExit: (code) => finish(code),
+      onExit: (code, signal, closed) => finish(code, null, closed),
     });
+    this.processGroup = child.pid;
     this.child = child;
     if (this.kind === 'codex') child.stdin.end(text);
     else child.stdin.end();
@@ -303,9 +304,10 @@ export class PerTurnSession extends EventEmitter {
   interrupt() { if (!this.child) return false; this.interrupted = true; killTree(this.child); return true; }
   stop() {
     const c = this.child;
-    if (!c) return Promise.resolve();
-    const exited = new Promise((resolve) => c.once('close', resolve));
+    if (!c) return Promise.resolve(!this.busy);
+    if (c.exitCode != null || c.signalCode != null) return Promise.resolve(true);
+    const exited = new Promise((resolve) => c.once('close', () => resolve(true)));
     this.interrupt();
-    return Promise.race([exited, new Promise((r) => setTimeout(r, 4000).unref?.())]);
+    return Promise.race([exited, new Promise((r) => setTimeout(r, 4000, false).unref?.())]);
   }
 }

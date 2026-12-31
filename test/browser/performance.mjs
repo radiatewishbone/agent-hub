@@ -36,6 +36,10 @@ for (const engine of [chromium, webkit])
     assert.equal(waiting, 2, 'Performance is unavailable until the owner session loads');
     const btn = page.locator('#performanceBtn:enabled');
     await btn.waitFor();
+    const shutdown = { agent: 'retired', provider: 'claude', run: 'held-run' };
+    const effects = { agent: 'departed', provider: 'claude', run: 'surviving-tools', effects: true };
+    r.runner.stopping.add(shutdown);
+    r.runner.stopping.add(effects);
     await btn.focus();
     await page.keyboard.press('Enter');
     const dlg = page.getByRole('dialog', { name: 'Performance', exact: true });
@@ -46,6 +50,10 @@ for (const engine of [chromium, webkit])
     const background = () => dlg.evaluate((el) => getComputedStyle(el).backgroundColor);
     const dark = await background();
     await page.locator('#pfUsage').getByText('500', { exact: true }).first().waitFor();
+    await dlg.getByText('Stop unconfirmed · @retired · held-run', { exact: false }).waitFor();
+    await dlg.getByText('Workspace held · @departed · surviving-tools', { exact: false }).waitFor();
+    r.runner.stopping.delete(shutdown);
+    r.runner.stopping.delete(effects);
     r.dispatch();
     await page.getByText('4 waiting for codex capacity', { exact: false }).waitFor();
     await page.locator('#pfLive summary').click();

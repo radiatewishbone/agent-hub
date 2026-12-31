@@ -1,3 +1,4 @@
+import { conflicts, recoveredEffects, resources } from './runners/effects.mjs';
 import crypto from 'node:crypto';
 import fs from 'node:fs';
 import path from 'node:path';
@@ -447,6 +448,19 @@ export function statusError(status, message) {
 }
 
 export class HubDB {
+  supervisedTurns = new Set();
+  guardRunnerEffects(root,repo,integrating=false) {
+    if (!this.hasTable('runner_open_turns')) return;
+    const requested = root ? resources(this,[root]) : [{repo}];
+    const extra = this.hasTable('runner_effects') ? ' LEFT JOIN runner_effects USING(run)' : '';
+    for (const row of this._stmt('SELECT * FROM runner_open_turns'+extra).all()) {
+      if (!integrating && this.supervisedTurns.has(row.run)) continue;
+      const held = recoveredEffects(this, row);
+      if (held.incomplete || conflicts(held.resources, requested)) throw statusError(409,'Runner effects outstanding. Check the process and workspace before continuing.');
+    }
+  }
+
+
   constructor(dbPath, options = {}) {
     if (dbPath && dbPath !== ':memory:') fs.mkdirSync(path.dirname(dbPath), { recursive: true });
     this.dbPath = dbPath;

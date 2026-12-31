@@ -1,5 +1,5 @@
 // SQLite persistence for managed agents (additive tables only; backward-compatible with older hubs).
-import { initialWait } from './execution.mjs';
+import { defaultLane, initialWait } from './execution.mjs';
 import { Telemetry } from './telemetry.mjs';
 import crypto from 'node:crypto';
 import { nowIso } from '../config.mjs';
@@ -129,13 +129,26 @@ function parse(s, fallback) {
 }
 
 export class RunnerStore {
-  constructor(hubDb) {
+  constructor(hubDb, env) {
+    this.env = env;
     this.hub = hubDb;
     this.db = hubDb.db;
     this.migrate();
     this.telemetry = new Telemetry(this.db);
-    this.db.exec(`CREATE INDEX IF NOT EXISTS runs_history ON runner_runs(channel, trigger_seq);
+    this.db.exec(`CREATE TABLE IF NOT EXISTS runner_open_turns (
+        run TEXT PRIMARY KEY, agent TEXT NOT NULL, provider TEXT NOT NULL, folder TEXT NOT NULL
+      );
+      CREATE INDEX IF NOT EXISTS runs_history ON runner_runs(channel, trigger_seq);
       CREATE INDEX IF NOT EXISTS runs_agent_history ON runner_runs(agent_id, channel)`);
+    // Older writers INSERT four positional values. Preserve that shape and
+    // couple the extra evidence to deletion even on an offline SQLite copy.
+    this.db.exec(`CREATE TABLE IF NOT EXISTS runner_effects (
+        run TEXT PRIMARY KEY, resources TEXT NOT NULL, effects INTEGER NOT NULL DEFAULT 0);
+      CREATE TABLE IF NOT EXISTS runner_turn_accounts(run TEXT PRIMARY KEY, account TEXT NOT NULL);
+      CREATE TRIGGER IF NOT EXISTS runner_turn_accounts_cleanup AFTER DELETE ON runner_open_turns
+        BEGIN DELETE FROM runner_turn_accounts WHERE run=OLD.run; END;
+      CREATE TRIGGER IF NOT EXISTS runner_effects_cleanup AFTER DELETE ON runner_open_turns
+        BEGIN DELETE FROM runner_effects WHERE run=OLD.run; END;`);
     if (!this.hub.recordRunnerUsage) return;
     // Only recover v2 runs with actual samples. Never infer a historical budget.
     for (const row of this.#all(`SELECT * FROM runner_runs WHERE execution_at IS NOT NULL AND ended_at IS NOT NULL
@@ -150,6 +163,24 @@ export class RunnerStore {
   #all(sql, ...p) { return this.db.prepare(sql).all(...p); }
   #run(sql, ...p) { return this.db.prepare(sql).run(...p); }
   #deleteBy(table, col, val) { return this.#run(`DELETE FROM ${table} WHERE ${col} = ?`, val).changes > 0; }
+
+  reserveTurn(run,agent,provider,folder,resources,account) {
+    if (account === 'default') account = defaultLane(this.env);
+    this.db.exec('SAVEPOINT reserve_turn');
+    try {
+      const held = this.db.prepare('INSERT INTO runner_open_turns VALUES (?,?,?,?)').run(run,agent,provider,folder);
+      if (!held.changes) throw new Error('Could not reserve provider capacity');
+      const saved = this.db.prepare('INSERT INTO runner_effects(run,resources) VALUES (?,?)').run(run,JSON.stringify(resources));
+      if (!saved.changes) throw new Error('Could not reserve workspace');
+      if (account && !this.db.prepare('INSERT INTO runner_turn_accounts(run,account) VALUES (?,?)').run(run,account).changes) {
+        throw new Error('Could not reserve account');
+      }
+      this.db.exec('RELEASE reserve_turn');
+    } catch (err) {
+      this.db.exec('ROLLBACK TO reserve_turn; RELEASE reserve_turn');
+      throw err;
+    }
+  }
 
   #insert(table, row, { conflict = '', update = [] } = {}) {
     const cols = Object.keys(row);

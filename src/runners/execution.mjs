@@ -1,10 +1,52 @@
 // Read-only projection. Position is a snapshot of waiting work, not a promise
 // that the per-agent drain loop will select assignments in that order.
-import { accountKey } from './plan-limits.mjs';
+import { createHash } from 'node:crypto';
+import { existsSync } from 'node:fs';
+import { accountFolder, accountKey } from './plan-limits.mjs';
 
 const age = (at, now) => (at ? Math.max(0, now - Date.parse(at)) : null);
 const states = { done: 'completed', error: 'failed', not_started: 'rejected', awaiting_approval: 'waiting for approval' };
 // Account keys and run ids stay internal. Projection and dispatch use the same cached login.
+// The default account follows the room when a stopped copy is opened in a new home.
+// Named accounts retain their distinct identities without persisting a login path.
+const digest = key => createHash('sha256').update(key).digest('hex');
+const codex = { provider: 'codex' };
+const defaultEnv = env => ({ ...env, CODEX_HOME: '' });
+
+export function laneTag(key, baseEnv) {
+  if (!key) return null;
+  return (key === accountKey(codex, defaultEnv(baseEnv)) ? 'default:' : 'canonical:') + digest(key);
+}
+
+export function defaultLane(env) {
+  return 'default:' + digest(accountKey(codex, defaultEnv(env)));
+}
+
+// A default hold follows a moved room AND retains the original physical login.
+export function holdsLane(turn, tag) {
+  if (!tag || turn.provider !== 'codex') return false;
+  const held = turn.account;
+  return !held || (held.startsWith('default') && tag.startsWith('default:')) ||
+    held.split(':')[1] === tag.split(':')[1];
+}
+
+// Old tags hashed the spelling of a path. Unknown aliases reserve every
+// serialized lane until the owner reconciles the original record.
+export function recoverLanes(holds, configs, env) {
+  const legacy = [...holds].filter(h => h.provider === 'codex' && h.account !== 'default' && !/^(?:default|canonical):[a-f0-9]{64}$/.test(h.account));
+  if (!legacy.length) return;
+  const names = new Map([[digest(accountKey(codex, defaultEnv(env), false)), 'default']]);
+  for (const config of [codex, ...configs]) {
+    if (config.provider !== 'codex') continue;
+    const folder = accountFolder(config, env);
+    if (folder && !existsSync(folder)) continue;
+    const tag = laneTag(accountKey(config, env), env);
+    names.set(digest(accountKey(config, env, false)), tag);
+    names.set(digest(accountKey(config, env)), tag);
+  }
+  for (const hold of legacy) hold.account = names.get(hold.account) ?? null;
+}
+
 export function serialAccount(manager, config) {
   if (config.provider !== 'codex') return null;
   const key = accountKey(config, manager.baseEnv);
@@ -43,7 +85,7 @@ export function capacity(manager, configs) {
 }
 
 export function heldTurns(manager) {
-  const turns = [...manager.stopping];
+  const turns = [...manager.stopping].filter(c => !c.effects);
   for (const st of manager.agents.values()) {
     const turn = st.current || st.precompacting;
     if (turn) turns.push(turn);
@@ -52,6 +94,7 @@ export function heldTurns(manager) {
 }
 
 export function hold(manager, st, item) {
+  if ([...manager.stopping].some(c => c.agent === st.config.id)) return { reason: 'agent_busy' };
   if (manager.paused) return { reason: 'paused' };
   if (manager.memoryPaused) return { reason: 'memory_pause' };
   const own = st.current || st.precompacting || st.ending;
@@ -64,8 +107,10 @@ export function hold(manager, st, item) {
     }
   }
   const key = serialAccount(manager, st.config);
-  const holder = key && active.find(turn => turn.account === key);
+  const tag = laneTag(key, manager.baseEnv);
+  const holder = key && active.find(turn => holdsLane(turn, tag));
   if (holder) return { reason: 'provider_capacity', run: holder.run_id };
+  if (manager.effectsBlock(st, item)) return { reason: 'workspace_effects' };
   return st.queue[0] === item ? { reason: 'none_known' } : { reason: 'earlier_request', run: st.queue[0]?.run.id };
 }
 
@@ -74,7 +119,7 @@ export function waitingOn(manager, st, item, { channel, sender }) {
   const h = hold(manager, st, item);
   const turn = manager.agents.get(sender)?.current;
   if (turn && !manager.paused && !manager.memoryPaused) {
-    const login = turn.account && serialAccount(manager, st.config) === turn.account;
+    const login = holdsLane(turn, laneTag(serialAccount(manager, st.config), manager.baseEnv));
     const memory = manager.memoryConcurrencyCap === 1;
     if (login || memory) return { start: 'waiting', waiting_on: 'your_turn', elsewhere: !memory };
   }
@@ -151,9 +196,9 @@ export function execution(manager, channel, viewer) {
     agents = [],
     slots = new Map();
   const active = [...manager.agents.values()].filter((s) => !s.deleted);
-  const inUse = active.filter((s) => s.current || s.finalizing || s.precompacting).length + manager.stopping.size;
+  const inUse = active.filter((s) => s.current || s.finalizing || s.precompacting).length + [...manager.stopping].filter(c => !c.effects).length;
   const full = manager.memoryConcurrencyCap != null && inUse >= manager.memoryConcurrencyCap;
-  const busy = new Set(heldTurns(manager).map(turn => turn.account).filter(Boolean));
+  const busy = heldTurns(manager);
   const counted = new Set();
   const now = Date.now();
   const visible = (msg) => {
@@ -167,8 +212,9 @@ export function execution(manager, channel, viewer) {
     const running = s.current && visible(s.current.msg) ? s.current : null;
     const account = serialAccount(manager, s.config);
     const limited = account !== null;
+    const tag = laneTag(account, manager.baseEnv);
     const paused = manager.paused || manager.memoryPaused;
-    const reason = manager.paused
+    const reason = [...manager.stopping].some(c => c.agent === id) ? 'stop unconfirmed' : manager.paused
       ? 'room paused'
       : manager.memoryPaused
         ? 'memory pause'
@@ -184,9 +230,9 @@ export function execution(manager, channel, viewer) {
                   ? 'agent busy'
                   : full
                     ? 'memory capacity'
-                    : limited && busy.has(account)
+                    : limited && busy.some(turn => holdsLane(turn, tag))
                       ? 'provider capacity'
-                      : null;
+                      : manager.effectsBlock(s, s.queue[0]) ? 'workspace effects' : null;
     const queued = s.queue.filter((q) => visible(q.msg));
     if (viewer && !running && !queued.length) continue;
     const slot = slots.get(provider) || {
@@ -237,7 +283,19 @@ export function execution(manager, channel, viewer) {
     w.position = (positions.get(w.provider) || 0) + 1;
     positions.set(w.provider, w.position);
   }
+  const shutdown = [];
+  if (!viewer) {
+    for (const { agent, provider, run, effects, incomplete } of manager.stopping) {
+      shutdown.push({ agent, provider, run, ...(effects ? { effects: true } : {}), ...(incomplete ? { incomplete: true } : {}) });
+      const slot = slots.get(provider);
+      if (!effects && slot) slot.occupied++;
+    }
+    for (const s of active) if (s.current?.stopUnknown) {
+      shutdown.push({ provider: s.current.provider, run: s.current.run_id, agent: s.config.id });
+    }
+  }
   return {
+    ...(shutdown.length ? { shutdown } : {}),
     scope: viewer ? 'channel-visible work only' : 'room',
     agents,
     slots: [...slots.values()],

@@ -507,7 +507,7 @@ export class OpenAICompatSession extends EventEmitter {
 
   respondPermission() { return false; }
   interrupt() { if (!this.abort) return false; this.abort.abort(); return true; }
-  stop() { this.interrupt(); return Promise.resolve(); }
+  stop() { this.interrupt(); return Promise.resolve(!this.busy); }
 }
 
 /** "Test connection": one tiny request that succeeds only on a real, non-empty reply. */

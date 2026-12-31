@@ -1351,7 +1351,7 @@ test('Claude child and nested streams leave the parent model, counts, tool resul
   s.feed({ type: 'stream_event', parent_tool_use_id: 'nested', event: { type: 'message_delta', usage: { output_tokens: 12 } } });
   s.feed({ type: 'user', parent_tool_use_id: 'child', message: { content: [{ type: 'tool_result', tool_use_id: 'nested', content: 'done' }] } });
   s.feed({ type: 'assistant', message: { model, usage: { output_tokens: 10 } } });
-  s.feed({ type: 'result', session_id: 'parent', usage: { input_tokens: 840000 },
+  s.feed({ type: 'result', session_id: 'parent', result: 'done', usage: { input_tokens: 840000 },
     modelUsage: { [message.model]: { contextWindow: 200000 }, [model]: { contextWindow: 1000000 } } });
   assert.deepEqual(results, ['nested']);
   assert.equal(s.samples.at(-1).contextUsed, 223458);
@@ -1697,7 +1697,8 @@ rl.on('line', (line) => {
   if (m.method === 'thread/start') return out({ id: m.id, result: { thread: { id: 'thr_mw' }, model: 'gpt-5-codex' } });
   if (m.method === 'turn/start') {
     const prompt = (m.params?.input || []).map((x) => x.text || '').join('');
-    out({ id: m.id, result: { turn: { id: 't1', status: 'inProgress' } } });
+    const id = prompt.includes('CASE_SAME_ITEM') ? 't1' : 't2';
+    out({ id: m.id, result: { turn: { id, status: 'inProgress' } } });
     if (prompt.includes('CASE_SAME_ITEM')) {
       // Interleaved tool call while streaming the SAME itemId must NOT split "Clarity",
       // while a subsequent NEW itemId after the tool DOES get a paragraph break.
@@ -1715,7 +1716,7 @@ rl.on('line', (line) => {
       out({ method: 'item/started', params: { item: { id: 'cmd_3', type: 'commandExecution', command: 'git diff' } } });
       out({ method: 'item/agentMessage/delta', params: { delta: 'All checks passed.' } });
     }
-    out({ method: 'turn/completed', params: { turn: { id: 't1', status: 'completed' } } });
+    out({ method: 'turn/completed', params: { turn: { id, status: 'completed' } } });
   }
 });
 `,
@@ -2573,7 +2574,7 @@ test('Claude leaves plan mode when its plan is approved and enters it again for 
   const session = new ClaudeSession({ command: { file: process.execPath, prefixArgs: [] }, config: { approvalMode: 'plan', model: '' }, cwd: os.tmpdir(), env: process.env });
   const sent = [];
   session.writeJson = (o) => sent.push(o);
-  Object.defineProperty(session, 'alive', { get: () => true });
+  session.spawnChild = (_, {onLine}) => { session.child = {}; session.feed = ev => onLine(JSON.stringify(ev)); };
   const pending = (id, toolName) => session.pendingPermissions.set(id, { requestId: id, toolName, input: { plan: 'x' }, suggestions: [] });
   pending('p0', 'ExitPlanMode');
   session.respondPermission('p0', { behavior: 'deny', message: 'no' });
@@ -2582,8 +2583,14 @@ test('Claude leaves plan mode when its plan is approved and enters it again for 
   pending('p1', 'ExitPlanMode');
   session.respondPermission('p1', { behavior: 'allow' });
   assert.deepEqual(sent.at(-1).response.response.updatedPermissions, [{ type: 'setMode', mode: 'default', destination: 'session' }]);
+  assert.throws(() => session.sendTurn('too early'), /unavailable/);
+  session.feed({ type: 'system', subtype: 'init', session_id: 'plan' });
+  session.feed({ type: 'result', subtype: 'success', session_id: 'plan', uuid: 'one', result: 'ok', is_error: false });
   session.sendTurn('next', { overrides: { approvalMode: 'plan', planMode: true } });
-  assert.deepEqual(sent.filter((o) => o.type === 'control_request').map((o) => o.request), [{ subtype: 'set_permission_mode', mode: 'plan' }]);
+  assert.deepEqual(sent.filter((o) => o.type === 'control_request').map((o) => o.request), [
+    { subtype: 'get_usage', skip_behaviors: true },
+    { subtype: 'set_permission_mode', mode: 'plan' },
+  ]);
 });
 
 test('v3.0.3 Fix #6: captureGitBaseline suppresses pre-existing untracked/dirty files and RunnerManager skips diff on untouched/failed runs', async () => {

@@ -100,7 +100,7 @@ async function streamText(text, delayMs = 0) {
 }
 
 function result(text, isError = false) {
-  out({ type: 'result', subtype: isError ? 'error_during_execution' : 'success', is_error: isError, result: text, session_id: sessionId, total_cost_usd: 0.0012, usage: { input_tokens: 12, output_tokens: 7 }, permission_denials: [], ...named() });
+  out({ type: 'result', uuid: crypto.randomUUID(), subtype: isError ? 'error_during_execution' : 'success', is_error: isError, result: text, session_id: sessionId, total_cost_usd: 0.0012, usage: { input_tokens: 12, output_tokens: 7 }, permission_denials: [], ...named() });
 }
 
 async function handleTurn(fullText) {
@@ -120,7 +120,7 @@ async function handleTurn(fullText) {
     say(refuse);
     const text = "You've hit your session limit · resets 3:45pm";
     out({ type: 'assistant', message: { id: `msg_limit_${instance}_${(n += 1)}`, model: '<synthetic>', role: 'assistant', content: [{ type: 'text', text }] }, session_id: sessionId });
-    out({ type: 'result', subtype: 'success', is_error: true, api_error_status: 429, result: text, session_id: sessionId, total_cost_usd: 0, usage: { input_tokens: 0, output_tokens: 0 }, permission_denials: [] });
+    out({ type: 'result', uuid: crypto.randomUUID(), subtype: 'success', is_error: true, api_error_status: 429, result: text, session_id: sessionId, total_cost_usd: 0, usage: { input_tokens: 0, output_tokens: 0 }, permission_denials: [] });
     return;
   }
   const steps = Number(/STEPS:\s*(\d+)/.exec(text)?.[1] || 0);

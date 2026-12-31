@@ -31,6 +31,20 @@ export function buildCodexAppServerArgs(config, { disableMcp = [], hubMcp = null
   ];
 }
 
+const terminal = new Set(['completed', 'failed', 'interrupted']);
+const validId = id => typeof id === 'string' && id.length > 0 && id.trim() === id;
+
+// A threadless event can still name the exact turn. Explicit scopes must
+// agree, including empty/null aliases that a truthiness check would skip.
+function matchesTurn(p, thread, id) {
+  return validId(id) && p?.turn?.id === id &&
+    (!Object.hasOwn(p, 'turnId') || p.turnId === id) &&
+    (!Object.hasOwn(p, 'threadId') || p.threadId === thread) &&
+    (!Object.hasOwn(p, 'thread') || p.thread?.id === thread) &&
+    (!Object.hasOwn(p.turn, 'threadId') || p.turn.threadId === thread) &&
+    (!Object.hasOwn(p, 'status') || p.status === p.turn.status);
+}
+
 export class CodexAppServerSession extends StdioSession {
   constructor(opts) {
     super(opts, ['model', 'effort', 'approvalMode', 'planMode']);
@@ -40,6 +54,7 @@ export class CodexAppServerSession extends StdioSession {
     this.initialized = false;
     this.threadReady = false;
     this.activeTurnId = null;
+    this.turnIds = new Set();
     this.streamedItems = new Set();
     this.streamedOutputItems = new Set();
     this.itemFiles = new Map();
@@ -98,6 +113,7 @@ export class CodexAppServerSession extends StdioSession {
   }
 
   async sendTurn(text, turnOpts = {}) {
+    if (this.busy) throw new Error('Codex turn still active');
     if (!this.alive) this.start();
     this.busy = true;
     this.resetTurnState();
@@ -141,17 +157,26 @@ export class CodexAppServerSession extends StdioSession {
         sandboxPolicy: codexSandboxPolicy(effectiveMode, effectiveCwd, this.config.addDirs, this.readOnlyDirs),
       });
       if (!this.busy) return;
-      if (turnRes?.turn?.id) this.activeTurnId = turnRes.turn.id;
+      const id = turnRes?.turn?.id;
+      if (!matchesTurn(turnRes, this.sessionId, id) || this.turnIds.has(id)) {
+        throw new Error('Ambiguous Codex turn/start identity');
+      }
+      this.turnIds.add(id);
+      this.activeTurnId = id;
       const turnResModel = turnRes?.turn?.model || turnRes?.model || turnRes?.thread?.model || '';
       if (turnResModel) this.activeModel = turnResModel;
       const early = this.earlyNotifications;
       this.earlyNotifications = null;
       this.turnReady = true;
       for (const [method, params] of early) this.#onNotification(method, params);
-      if (turnRes?.turn?.status && turnRes.turn.status !== 'inProgress') this.#finishTurn(turnRes.turn);
+      if (this.activeTurnId === id && turnRes.turn.status !== 'inProgress') this.#finishTurn(turnRes.turn);
       if (this.canSteer) this.emit('steerable');
     } catch (err) {
+      // A lost turn/start response is not a provider completion. Let the
+      // manager stop the session and await real exit instead of freeing it.
+      const startAttempted = this.earlyNotifications !== null || this.turnReady;
       this.earlyNotifications = null;
+      if (this.busy && startAttempted && !err.rpcRejected) throw err;
       if (this.busy) { this.busy = false; this.emit('turn_end', this.#buildTurnEnd(false, err.message || 'codex app-server turn failed')); }
     }
   }
@@ -217,7 +242,9 @@ export class CodexAppServerSession extends StdioSession {
           }
         }
         if (!res) res = await this.#request('thread/start', { ...baseParams, developerInstructions: this.systemPrompt || null });
-        this.sessionId = res?.thread?.id || this.sessionId;
+        const thread = res?.thread?.id;
+        if (!validId(thread) || (this.sessionId && thread !== this.sessionId)) throw new Error('Invalid Codex thread identity');
+        this.sessionId = thread;
         const discoveredModel = res?.model || res?.thread?.model || '';
         if (discoveredModel) this.activeModel = discoveredModel;
         const model = this.activeModel || this.config.model || '';
@@ -272,7 +299,9 @@ export class CodexAppServerSession extends StdioSession {
   }
 
   #onMessage(msg) {
+    if (!msg || typeof msg !== 'object' || Array.isArray(msg)) return;
     if (this.resolveRpcResponse(msg)) return;
+    if ('result' in msg || 'error' in msg) return;
     if (msg.id !== undefined && msg.method) return this.#onServerRequest(msg);
     if (msg.method) this.#onNotification(msg.method, msg.params || {});
   }
@@ -335,7 +364,6 @@ export class CodexAppServerSession extends StdioSession {
       }
       return;
     }
-    if (method === 'turn/started' && !this.activeTurnId) this.activeTurnId = params.turn?.id || params.turnId;
     if ((params.turnId && params.turnId !== this.activeTurnId) || (params.turn?.id && params.turn.id !== this.activeTurnId)) return;
     switch (method) {
       case 'model/rerouted':
@@ -451,8 +479,14 @@ export class CodexAppServerSession extends StdioSession {
         emitUsageEvent(this, { model: this.activeModel || this.config.model || '', usage: this.lastStepUsage, pricingOpts: { provider: 'codex' }, contextWindow: this.modelContextWindow, includeReasoning: false });
         return;
       }
-      case 'turn/completed':
-        return this.#finishTurn(params.turn || {});
+      case 'turn/completed': {
+        if (!matchesTurn(params, this.sessionId, this.activeTurnId)) return this.#unverified();
+        // Legacy app-server fixture: only the fully scoped completion method
+        // itself supplies the terminal signal. Never default an explicit status.
+        const legacy = !('status' in params.turn) && !('status' in params) && !params.turn.error &&
+          params.threadId === this.sessionId && params.turnId === this.activeTurnId;
+        return this.#finishTurn(legacy ? { ...params.turn, status: 'completed' } : params.turn);
+      }
       case 'warning':
       case 'configWarning':
       case 'error': {
@@ -521,13 +555,19 @@ export class CodexAppServerSession extends StdioSession {
     this.emit('context_compacted', { automatic: true });
   }
 
+  #unverified() {
+    this.emit('log', { stream: 'warning', text: 'Unverified Codex turn state; waiting for completion or provider exit.' });
+  }
+
   #finishTurn(turn) {
-    if (!this.busy) return;
-    this.activeTurnId = null; // from here on a steer is refused
+    if (!this.busy || turn.id !== this.activeTurnId) return;
+    if (!terminal.has(turn.status)) return this.#unverified();
+    this.turnReady = false; // No new steering while outstanding calls settle.
     if (this.steerCalls.size) return void Promise.allSettled([...this.steerCalls]).then(() => this.#finishTurn(turn));
+    this.activeTurnId = null;
     this.busy = false;
     this.#setModel(turn?.model);
-    const status = turn.status || 'completed';
+    const status = turn.status;
     const ok = status === 'completed';
     if (ok) for (const [id, steer] of this.steers) if (steer.accepted) this.#noteRead(id);
     const details = [];
@@ -537,6 +577,7 @@ export class CodexAppServerSession extends StdioSession {
     if (turn.error?.additionalDetails) addDetail(turn.error.additionalDetails);
     if (!details.length && this.lastError) details.push(this.lastError);
     const end = this.#buildTurnEnd(ok, ok ? null : details.join(' — ') || (status === 'interrupted' ? 'Interrupted by the human.' : `turn ${status}`));
+    if (status === 'interrupted') end.confirmedInterrupt = true;
     if (ok || turn.error?.codexErrorInfo !== 'usageLimitExceeded') return void this.emit('turn_end', end);
     // First ask which limit it was and when it opens again.
     this.emit('limits', { windows: [], reached: { id: '', label: '', resetsAt: null, at: new Date().toISOString() } });

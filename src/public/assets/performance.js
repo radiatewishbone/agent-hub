@@ -46,9 +46,12 @@ let data,
   generation = 0,
   initialized = false;
 
-function capacity({ slots, agents, waiting, memory_cap, paused }) {
+function capacity({ slots, agents, waiting, memory_cap, paused, shutdown = [] }) {
   const head = `<h3>${t('Execution capacity')}${paused ? ' · ' + t('Paused') : ''}</h3>`;
-  if (!agents.length) return head + empty(t('No managed agents yet. External connections do not consume runner slots.'));
+  const holds = shutdown.map(s => `<p class="pf-alert">${esc(s.incomplete ? t('Incomplete workspace record') : s.effects ? t('Workspace held') : t('Stop unconfirmed'))} · @${esc(s.agent)} · ${esc(s.run)}. ${esc(s.effects
+    ? t('Provider released. Check surviving tools and Git before reuse.')
+    : t('Capacity held. Inspect the original process and folder before retrying.'))} ${esc(t('If still held after restart, reconcile offline.'))}</p>`).join('');
+  if (!agents.length) return head + holds + empty(t('No managed agents yet. External connections do not consume runner slots.'));
   const labels = {
     'one per shared sign-in': t('one per shared sign-in'),
     'one per enabled agent': t('one per enabled agent'),
@@ -85,7 +88,7 @@ function capacity({ slots, agents, waiting, memory_cap, paused }) {
   const note = blocked.length
     ? `<p class="pf-alert">${t('{n} waiting for {provider} capacity · oldest {age}', { n: blocked.length, provider: esc(blocked[0].provider), age: ageLabel(blocked[0].wait_ms) })}</p>`
     : '';
-  return `${head}<div class="pf-cap">${cards}</div>${memory_cap != null ? empty(t('Memory limit: {n} total slots', { n: memory_cap })) : ''}
+  return `${head}${holds}<div class="pf-cap">${cards}</div>${memory_cap != null ? empty(t('Memory limit: {n} total slots', { n: memory_cap })) : ''}
     <div class="pf-grid">${lines}</div>${note}${
       waiting.length
         ? `<details><summary>${tn(waiting.length, 'Inspect {n} waiting assignment', 'Inspect {n} waiting assignments')}</summary>
@@ -164,7 +167,7 @@ function usage() {
 function waitSummary(r) {
   if (!r.waits?.length) return '';
   const labels = {
-    unobserved: t('Before the first observation'), paused: t('Agents paused'), memory_pause: t('Paused for memory'),
+    workspace_effects: t('Workspace held'), unobserved: t('Before the first observation'), paused: t('Agents paused'), memory_pause: t('Paused for memory'),
     agent_busy: t('Agent busy'), memory_capacity: t('Memory limit'), provider_capacity: t('Another turn on the same login'),
     earlier_request: t('Behind an earlier request'), none_known: t('No known blocker'), more_changes: t('Later changes not recorded'),
   };

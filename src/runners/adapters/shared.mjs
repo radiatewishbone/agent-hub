@@ -86,8 +86,9 @@ export function spawnLineChild({ file, args, cwd, env, onLine, onStderr, onError
   child.stderr.on('data', (d) => onStderr(String(d)));
   let fallback = null;
   const clearFallback = () => { if (fallback) { clearTimeout(fallback); fallback = null; } };
-  child.on('error', (err) => { clearFallback(); onError(err); });
-  child.on('close', (code, signal) => { clearFallback(); onExit(code, signal); });
+  // A failed signal to a spawned child is not an exit.
+  child.on('error', (err) => { if (!child.pid) { clearFallback(); onError(err); } });
+  child.on('close', (code, signal) => { clearFallback(); onExit(code, signal, true); });
   child.on('exit', (code, signal) => { fallback = setTimeout(() => onExit(code, signal), 2000); fallback.unref?.(); });
   return { child, clearFallback };
 }
@@ -147,6 +148,7 @@ export class StdioSession extends EventEmitter {
       onError: (err) => { this.emit('log', { stream: 'spawn', text: err.message }); onExit(null, null, err.message); },
       onExit: (code, signal) => onExit(code, signal),
     });
+    this.processGroup = child.pid;
     this.child = child;
     this._clearExitFallback = clearFallback;
   }
@@ -161,10 +163,10 @@ export class StdioSession extends EventEmitter {
     if (!trimmed) return;
     let msg;
     try { msg = JSON.parse(trimmed); } catch { return this.emit('log', { stream: 'stdout', text: trimmed.slice(0, 2000) }); }
-    onMsg(msg);
+    if (msg && typeof msg === 'object' && !Array.isArray(msg)) onMsg(msg);
   }
 
-  rpcRequest(method, params, { timeoutMs = 30000, jsonrpc = false, label = 'RPC' } = {}) {
+  rpcRequest(method, params, { timeoutMs = 30000, jsonrpc = false, label = 'RPC', accept = null } = {}) {
     return new Promise((resolve, reject) => {
       if (!this.alive) return reject(new Error(`${label} is not running`));
       const id = this.nextId++;
@@ -173,19 +175,29 @@ export class StdioSession extends EventEmitter {
         timer = setTimeout(() => { if (this.pendingRpc.delete(id)) reject(new Error(`${label} '${method}' timed out`)); }, timeoutMs);
         timer.unref?.();
       }
-      this.pendingRpc.set(id, { resolve, reject, timer });
+      this.pendingRpc.set(id, { resolve, reject, timer, accept });
       this.writeJson({ ...(jsonrpc ? { jsonrpc: '2.0' } : {}), id, method, ...(params === undefined ? {} : { params }) });
     });
   }
 
   resolveRpcResponse(msg) {
-    if (msg.id === undefined || msg.method) return false;
+    if (msg.id === undefined || Object.hasOwn(msg, 'method')) return false;
     const pending = this.pendingRpc.get(msg.id);
     if (!pending) return true;
+    // An invalid prompt response must not consume the ID. The real reply
+    // (including cancellation) may still arrive on this transport.
+    if (pending.accept && !pending.accept(msg)) {
+      this.emit('unverified', 'Ambiguous prompt response; waiting for terminal evidence.');
+      return true;
+    }
     if (pending.timer) clearTimeout(pending.timer);
     this.pendingRpc.delete(msg.id);
-    if (msg.error) pending.reject(new Error(formatRpcError(msg.error)));
-    else pending.resolve(msg.result);
+    // A malformed envelope does not prove the server rejected a send.
+    if (Object.hasOwn(msg, 'error')) {
+      const rejected = !Object.hasOwn(msg, 'result') && Number.isInteger(msg.error?.code) && typeof msg.error.message === 'string';
+      if (rejected) pending.reject(Object.assign(new Error(formatRpcError(msg.error)), { rpcRejected: true }));
+      else pending.reject(new Error('Ambiguous RPC error response'));
+    } else pending.resolve(msg.result);
     return true;
   }
 
@@ -221,13 +233,14 @@ export class StdioSession extends EventEmitter {
   }
 
   stop() {
-    if (!this.child || this.exited) return Promise.resolve();
+    if (!this.child || this.exited) return Promise.resolve(true);
     const c = this.child;
-    const exited = new Promise((resolve) => c.once('close', resolve));
+    if (c.exitCode != null || c.signalCode != null) return Promise.resolve(true);
+    const exited = new Promise((resolve) => c.once('close', () => resolve(true)));
     try { c.stdin.end(); } catch { /* ignore */ }
     const t = setTimeout(() => { if (!this.exited) killTree(c); }, 1500);
     t.unref?.();
-    return Promise.race([exited, new Promise((r) => setTimeout(r, 4000).unref?.())]).finally(() => clearTimeout(t));
+    return Promise.race([exited, new Promise((r) => setTimeout(r, 4000, false).unref?.())]).finally(() => clearTimeout(t));
   }
 
   handleExit(code, signal, errMessage, { label, onCleanup = null, buildTurnEnd }) {

@@ -94,11 +94,54 @@ export function buildClaudeArgs(config, { resumeSessionId = null, fork = false, 
   return args;
 }
 
+const errors = new Set(['error_during_execution', 'error_max_turns', 'error_max_budget_usd', 'error_max_structured_output_retries']);
+const identifier = value => typeof value === 'string' && !!value.trim();
+
+const counters = ['input_tokens', 'cache_read_input_tokens', 'cache_creation_input_tokens', 'output_tokens'];
+function matchingUsage(a, b, summary = false) {
+  return counters.every(k => {
+    if (summary && k.startsWith('cache_') && a?.[k] == null && b?.[k] == null) return true;
+    if (!Number.isSafeInteger(a?.[k]) || a[k] < 0 || !Number.isSafeInteger(b?.[k])) return false;
+    return summary && k === 'output_tokens' ? a[k] <= b[k] : a[k] === b[k];
+  });
+}
+
+// Some older streams omit the last block and result identifiers. Do not
+// accept an arbitrary result after message_start. Require matching output.
+function legacyOutput(ev, session) {
+  if ('uuid' in ev || !identifier(ev.result)) return false;
+  if (session.streamingMessage && session.turnText.length > session.streamOffset)
+    return ev.result === session.turnText || ev.result === session.turnText.slice(session.streamOffset).trimStart();
+  return !('subtype' in ev) && session.anonymous && session.streamUsage?.output_tokens > 0 && matchingUsage(session.streamUsage, ev.usage);
+}
+
+// stream-json has no prompt RPC id. Bind to one process, one initialized
+// session and one outstanding input. A result UUID identifies the *output*.
+function terminal(ev, session) {
+  if (!identifier(session.sessionId) || ev.session_id !== session.sessionId) return false;
+  const output = session.parentOutput || legacyOutput(ev, session);
+  if ('uuid' in ev ? !identifier(ev.uuid) : session.tagged || session.skipStream || !output) return false;
+  if ('is_error' in ev && typeof ev.is_error !== 'boolean') return false;
+  if ('result' in ev && typeof ev.result !== 'string') return false;
+  if ('subtype' in ev && ev.subtype !== 'success' && !errors.has(ev.subtype)) return false;
+  // The last assistant step can request a tool just as the CLI exhausts a limit.
+  if (ev.stop_reason === 'tool_use') {
+    if (!errors.has(ev.subtype) || ev.is_error !== true) return false;
+  } else if ('stop_reason' in ev && ev.stop_reason !== null && !['end_turn','stop_sequence','max_tokens','refusal','model_context_window_exceeded'].includes(ev.stop_reason)) return false;
+  if (errors.has(ev.subtype)) return typeof ev.is_error === 'boolean' && (typeof ev.result === 'string' || Array.isArray(ev.errors));
+  if (ev.subtype === 'success') return typeof ev.result === 'string' && typeof ev.is_error === 'boolean';
+  // Earlier output did not always have a subtype. Require an actual parent
+  // message plus a result and a status or metering, not a usage sample alone.
+  return output && typeof ev.result === 'string' && (typeof ev.is_error === 'boolean' || Number.isSafeInteger(ev.usage?.input_tokens));
+}
+
 export class ClaudeSession extends StdioSession {
   constructor(opts) {
     super(opts, ['model', 'approvalMode', 'planMode']);
     this.acceptEvent = opts.acceptEvent;
     this.messages = new Set();
+    this.assistantIds = new Set();
+    this.deltaIds = new Set();
     this.costCounter = new CostCounter(!opts.resumeSessionId);
     this.mcpConfigFile = opts.mcpConfigFile || null;
     this.readOnlyDirs = opts.readOnlyDirs || [];
@@ -160,6 +203,11 @@ export class ClaudeSession extends StdioSession {
   #resetTurn(clearSessionMaps = false) {
     this.resetTurnState();
     this.messages.clear();
+    this.assistantIds.clear();
+    this.deltaIds.clear();
+    this.parentOutput = false;
+    this.streamOffset = 0;
+    this.streamUsage = null;
     this.skipStream = false;
     this.currentMessageId = null;
     this.anonymous = false;
@@ -173,6 +221,7 @@ export class ClaudeSession extends StdioSession {
   }
 
   sendTurn(text, turnOpts = {}) {
+    if (this.busy || this.retireTransport) throw new Error('Claude transport unavailable for reuse');
     if (!this.alive) this.start();
     const overrides = turnOpts?.overrides && typeof turnOpts.overrides === 'object' ? turnOpts.overrides : null;
     this.contextMode = /\[1m\]$/i.test(overrides?.model || this.config.model) ? '1m' : this.config.context || 'default';
@@ -312,10 +361,36 @@ export class ClaudeSession extends StdioSession {
       }
       return;
     }
+    if (ev.type === 'result') {
+      if (ev.uuid && this.costCounter.seen.has(ev.uuid)) return;
+      if (!this.busy) {
+        if (identifier(ev.uuid)) this.costCounter.seen.add(ev.uuid);
+        return;
+      }
+      if (!terminal(ev, this)) {
+        this.emit('unverified', 'Ambiguous Claude result; waiting for terminal evidence.');
+        return;
+      }
+      if (ev.uuid && this.acceptEvent?.(this.sessionId, 'result', ev.uuid) === false) return;
+      if (!ev.uuid && this.acceptEvent && ev.usage) {
+        // A repeated result supported only by anonymous counters cannot prove a new turn ended.
+        const signature = crypto.createHash('sha256').update(JSON.stringify([
+          this.activeModel, this.contextMode, ev.result, counters.map(k => ev.usage[k]), ev.modelUsage, ev.total_cost_usd,
+        ])).digest('hex');
+        if (this.acceptEvent(this.sessionId, 'legacy-result', signature) === false && !this.parentOutput &&
+            this.turnText.length === this.streamOffset) {
+          this.emit('unverified', 'Repeated anonymous Claude result; waiting for terminal evidence.');
+          return;
+        }
+      }
+    } else if (['system','assistant','stream_event'].includes(ev.type)) {
+      // An explicitly forked conversation announces its new session on the first init.
+      const fork = ev.type === 'system' && ev.subtype === 'init' && this.forkOf && this.sessionId === this.forkOf;
+      if ('session_id' in ev && (!identifier(ev.session_id) || (!fork && this.sessionId && ev.session_id !== this.sessionId))) return;
+      if (ev.type !== 'system' && !this.busy) return;
+    }
     // Reject old output before it can update a draft, tool, steer or cost counter.
     const session = this.sessionId || ev.session_id;
-    if (ev.type === 'result' && ev.uuid && (this.costCounter.seen.has(ev.uuid) ||
-        (session && this.acceptEvent?.(session, 'result', ev.uuid) === false))) return;
     const start = ev.type === 'stream_event' && ev.event?.type === 'message_start';
     if (start || ev.type === 'assistant') {
       const id = (start ? ev.event : ev).message?.id;
@@ -323,8 +398,18 @@ export class ClaudeSession extends StdioSession {
       if (start) this.skipStream = skip;
       if (skip) return;
       if (id) this.messages.add(id);
+      if (!start) {
+        if (identifier(ev.uuid)) {
+          if (this.assistantIds.has(ev.uuid) || (session && this.acceptEvent?.(session, 'assistant', ev.uuid) === false)) return;
+          this.assistantIds.add(ev.uuid);
+        }
+        this.parentOutput = true;
+      }
     }
-    if (this.skipStream && ev.type === 'stream_event') return;
+    if (this.skipStream && ev.type === 'stream_event') {
+      if (ev.event?.type === 'message_stop') this.skipStream = false;
+      return;
+    }
     if (this.adopted && ev.type !== 'control_response') clearTimeout(this.adoptTimer);
     if (this.steers.size) this.#noteRead(ev);
     switch (ev.type) {
@@ -355,12 +440,16 @@ export class ClaudeSession extends StdioSession {
         const e = ev.event || {};
         if (e.type === 'message_start') {
           this.lastStepUsage = null;
+          this.parentOutput = false;
+          this.streamOffset = this.turnText.length;
           this.streamingMessage = true;
           this.anonymous = !e.message?.id;
+          this.streamUsage = e.message?.usage;
           this.currentMessageId = e.message?.id || crypto.randomUUID();
           this.currentTextBlockKey = null;
           this.#observeUsage(e.message || {}, 'start');
         } else if (e.type === 'message_stop') {
+          if (this.streamingMessage) this.parentOutput = true;
           this.streamingMessage = false;
         } else if (e.type === 'message_delta' && e.usage && this.streamingMessage) {
           this.#observeUsage(e, 'delta');
@@ -382,6 +471,10 @@ export class ClaudeSession extends StdioSession {
             this.currentThinking = String(cb.thinking || '');
           }
         } else if (e.type === 'content_block_delta') {
+          if (identifier(ev.uuid)) {
+            if (this.deltaIds.has(ev.uuid)) return;
+            this.deltaIds.add(ev.uuid);
+          }
           if (e.delta?.type === 'text_delta') {
             if (this.currentMessageId) this.textSeenForMessage.add(this.currentMessageId);
             this.emitText(e.delta.text, e.index !== undefined ? `${this.currentMessageId || 'msg'}:${e.index}` : this.currentTextBlockKey);
@@ -402,8 +495,14 @@ export class ClaudeSession extends StdioSession {
 
       case 'assistant': {
         const msg = ev.message || {};
-        // An output-only continuation still belongs to the last input sample.
-        if (msg.id ? msg.id !== this.currentMessageId : !this.streamingMessage && hasInputUsage(msg.usage)) {
+        // The assistant summary may omit a streamed ID. Equal counts alone
+        // do not justify dropping a distinct answer or changing its model.
+        const text = !msg.id && (msg.content || []).filter(b => b.type === 'text').map(b => b.text).join('');
+        const summary = !msg.id && (!msg.model || msg.model === this.activeModel) &&
+          (!text || this.turnText.length === this.streamOffset || text === this.turnText.slice(this.streamOffset).trimStart()) &&
+          (this.streamingMessage || (this.streamUsage && matchingUsage(this.lastStepUsage, msg.usage, true)));
+        this.streamUsage = null;
+        if (msg.id ? msg.id !== this.currentMessageId : !summary && (hasInputUsage(msg.usage) || text)) {
           this.streamingMessage = false;
           this.anonymous = !msg.id;
           this.currentMessageId = msg.id || crypto.randomUUID();
@@ -412,7 +511,7 @@ export class ClaudeSession extends StdioSession {
         this.#observeUsage(msg);
         for (let idx = 0; idx < (msg.content || []).length; idx++) {
           const block = msg.content[idx];
-          if (block.type === 'text' && !this.textSeenForMessage.has(msg.id)) this.emitText(block.text, msg.id ? `${msg.id}:${idx}` : null);
+          if (block.type === 'text' && !this.textSeenForMessage.has(msg.id || this.currentMessageId)) this.emitText(block.text, msg.id ? `${msg.id}:${idx}` : null);
           else if (block.type === 'thinking' && block.thinking && !this.turnThinking) { this.turnThinking = String(block.thinking); this.emit('thinking', { text: this.turnThinking }); }
           else if (block.type === 'tool_use') {
             this.lastEmittedTool = true;
@@ -454,7 +553,9 @@ export class ClaudeSession extends StdioSession {
         for (const [uuid, s] of this.steers) if (s.read || s.cancelled) this.steers.delete(uuid);
         this.held = carried.length ? [] : null;
         this.busy = false;
-        this.sessionId = ev.session_id || this.sessionId;
+        // No UUID means no replay detection. Resume on a different transport.
+        this.tagged = !!ev.uuid;
+        this.retireTransport = !this.tagged;
         const model = this.activeModel || this.config.model || '';
         const pricingOpts = { provider: 'claude', context: this.contextMode };
         const cached = this.#cachedWindow(model);
@@ -471,11 +572,11 @@ export class ClaudeSession extends StdioSession {
         const lastStepUsage = this.lastStepUsage;
         this.#resetTurn(true);
         const extraErrors = Array.isArray(ev.errors) ? ev.errors.map((e) => (typeof e === 'string' ? e : e?.message || JSON.stringify(e))).filter(Boolean).join('; ') : '';
-        // The status says so even where an older version still calls the turn a success.
         const refused = ev.api_error_status === 429;
-        const error = ev.is_error || refused ? [typeof ev.result === 'string' ? ev.result.trim() : '', extraErrors].filter(Boolean).join(' — ') || String(ev.subtype || 'error') : null;
+        const failed = refused || ev.is_error || errors.has(ev.subtype) || ['refusal','max_tokens','model_context_window_exceeded'].includes(ev.stop_reason);
+        const error = failed ? [typeof ev.result === 'string' ? ev.result.trim() : '', extraErrors].filter(Boolean).join(' — ') || String(ev.stop_reason || ev.subtype || 'error') : null;
         this.emit('turn_end', {
-          ok: !error, limitReached: Boolean(error) && (refused || this.limitReached), resultText: typeof ev.result === 'string' ? ev.result : '',
+          ok: !failed, limitReached: Boolean(failed) && (refused || this.limitReached), resultText: typeof ev.result === 'string' ? ev.result : '',
           costCounter, costUsd: reportedCost ?? estimateTurnCost(model, ev.usage, pricingOpts),
           usage: ev.usage || null, lastStepUsage, clientModels: clientModels(ev.modelUsage),
           ...window,

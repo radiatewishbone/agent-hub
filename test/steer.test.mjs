@@ -189,12 +189,17 @@ suite('a message to an agent that is working', { concurrency: 5 }, () => {
     const second = await r.say('@cc also the footer');
     const third = await r.say('@cc and the header');
     await r.state(third, 'handed');
+    const holds = r.runner.store.db.prepare('SELECT run FROM runner_open_turns');
+    let duringHandoff;
+    r.runner.onBeforeTurn = () => { duringHandoff = holds.all().map(row => row.run); };
     r.release();
     await r.state(second, 'late');
     await r.ended(first);
     await r.ended(second);
     await r.ended(third);
     await r.idle();
+    assert.deepEqual(duringHandoff, [r.row(first).id]);
+    assert.deepEqual(holds.all(), []);
     assert.equal(r.row(third).followup, 'read', 'Claude Code took both into one turn');
     assert.equal(r.row(third).joined_run, r.row(second).id);
     const replies = r.replies();

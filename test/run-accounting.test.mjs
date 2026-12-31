@@ -207,7 +207,7 @@ test('resumed Claude ignores old streamed blocks, assistant text and results bef
     stream({ type: 'message_stop' });
     feed({ type: 'assistant', message: { id, content: [{ type: 'text', text },
       { type: 'tool_use', id, name: 'Read', input: {} }] } });
-    feed({ type: 'result', subtype: 'success', result: text, uuid: id, total_cost_usd: cost });
+    feed({ type: 'result', subtype: 'success', is_error: false, result: text, uuid: id, total_cost_usd: cost });
   }
   answer(open(), 'a', 'previous', 1);
   const feed = open('session');

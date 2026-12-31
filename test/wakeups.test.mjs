@@ -138,11 +138,48 @@ test('races: random deletions, removals, stops and messages never overlap, repea
   });
 });
 
-test('an agent whose stop() throws can still be deleted without taking the login with it', async (t) => {
-  const h = await room(t, ['a', 'b'], { brain: hold('a', gate()) });
-  h.say('a'); await started(h, 'a'); h.say('b'); await settle();
-  h.runner.agents.get('a').session.stop = () => { throw new Error('already gone'); };
-  h.runner.deleteAgent('a');
-  await started(h, 'b');
-  assert.equal(h.runner.stopping.size, 0);
+for (const mode of ['throw', 'reject', 'timeout', 'no evidence']) test(`deleted agent: ${mode} is not an exit`, async t => {
+  const g = gate();
+  const h = await room(t, ['a','b',['other','claude']], {brain:hold('a',g)});
+  h.say('a'); await started(h,'a'); h.say('b'); await sleep(50);
+  const s = h.runner.agents.get('a').session;
+  s.stop = () => {
+    if (mode === 'throw') throw Error('already gone');
+    if (mode === 'reject') return Promise.reject(Error('failed'));
+    return Promise.resolve(mode === 'timeout' ? false : undefined);
+  };
+  h.runner.updateAgent('a',{provider:'claude',model:'sonnet'});
+  h.runner.deleteAgent('a'); h.say('other'); await started(h,'other'); await sleep(80);
+  assert.deepEqual(h.turns.map(x=>x.id),['a','other']);
+  g.open(); await until(()=>!h.live().includes('a'));
+  s.emit('exit', {code:0}); s.emit('exit', {code:0});
+  await started(h,'b'); await h.idle();
+  assert.equal(h.overlap(),1); assert.equal(h.turns.filter(x=>x.id==='b').length,1);
+  assert.equal(h.runner.stopping.size,0);
+});
+
+test('unconfirmed delete survives reopen without reserving a different provider', async t => {
+  const h = await seatLab(['a','b',['c','claude']],{brain:hold('a',gate())});
+  h.say('a'); await started(h,'a'); h.runner.agents.get('a').session.stop=()=>false;
+  h.runner.deleteAgent('a'); await h.close({keep:true});
+  const next=await room(t,[],{dir:h.root}); next.say('b'); next.say('c'); await started(next,'c'); await sleep(100);
+  assert.deepEqual(next.turns.map(x=>x.id),['c']);
+  assert.equal(next.runner.execution().shutdown.length,1);
+  assert.equal(next.runner.execution('general','b').shutdown,undefined);
+});
+
+test('delete while preparing: no dispatch, one wake when preparation unwinds', async t => {
+  const h = await room(t,['a','b']); const g=gate(), entered=gate();
+  h.runner.resolveWorktreeCwd = async ({agentId}) => { if (agentId==='a') { entered.open(); await g.wait; } };
+  h.say('a'); await entered.wait; h.say('b'); h.runner.deleteAgent('a');
+  await sleep(50); assert.equal(h.turns.length,0); g.open(); await started(h,'b'); await h.idle();
+  assert.deepEqual(h.turns.map(x=>x.id),['b']);
+});
+
+test('already exited stdio child needs no future close event', async () => {
+  const {CodexAppServerSession}=await import('../src/runners/adapters/codex-app-server.mjs');
+  for (const child of [{exitCode:0},{signalCode:'SIGTERM'}]) {
+    const s=new CodexAppServerSession({config:{}}); s.child=child;
+    assert.equal(await s.stop(),true);
+  }
 });

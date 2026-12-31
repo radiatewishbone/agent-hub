@@ -65,6 +65,22 @@ function formatAcpDiffBlock(block) {
   return out.join('\n');
 }
 
+// ACP v1 PromptResponse. Only end_turn means normal completion. Some older
+// transports omit the JSON-RPC version, never the request ID or stop reason.
+const stops = new Set(['end_turn', 'max_tokens', 'max_turn_requests', 'refusal', 'cancelled']);
+function promptResponse(msg, session) {
+  if ('jsonrpc' in msg && msg.jsonrpc !== '2.0') return false;
+  for (const scope of [msg, msg.result, msg.error?.data]) {
+    if (scope && typeof scope === 'object' && 'sessionId' in scope && scope.sessionId !== session) return false;
+  }
+  if ('error' in msg) {
+    // Invalid request, unknown method and invalid params reject dispatch.
+    // Internal / application errors need not mean execution never started.
+    return !('result' in msg) && [-32600,-32601,-32602].includes(msg.error?.code) && typeof msg.error.message === 'string';
+  }
+  return stops.has(msg.result?.stopReason);
+}
+
 export class AcpSession extends StdioSession {
   constructor(opts) {
     super(opts, ['model', 'effort', 'approvalMode', 'planMode']);
@@ -89,7 +105,7 @@ export class AcpSession extends StdioSession {
   }
 
   #pricingOpts() { return { provider: this.provider, preset: this.config.preset }; }
-  #request(method, params, timeoutMs = 30000) { return this.rpcRequest(method, params, { timeoutMs, jsonrpc: true, label: `ACP (${this.provider})` }); }
+  #request(method, params, timeoutMs = 30000, accept = null) { return this.rpcRequest(method, params, { timeoutMs, accept, jsonrpc: true, label: `ACP (${this.provider})` }); }
 
   #buildTurnEnd(ok, error, { includeCtx = true, usage = this.lastUsage } = {}) {
     const model = this.activeModel || this.config.model || '';
@@ -141,12 +157,14 @@ export class AcpSession extends StdioSession {
   // during a turn, but whether the agent reads it then "is up to the Agent", and nothing tells which.
   // https://agentclientprotocol.com/protocol/v1/prompt-turn and /protocol/v2/prompt-lifecycle
   async sendTurn(rawText, turnOpts = {}) {
+    if (this.busy) throw new Error('ACP prompt already active');
     if (!this.alive) this.start();
     this.busy = true;
     this.resetTurnState();
     this.lastUsage = null;
     this.windowSample = null;
     this.promptActive = false;
+    this.cancelled = false;
     this.turnDiffs = [];
     this.toolTitles.clear();
 
@@ -163,19 +181,23 @@ export class AcpSession extends StdioSession {
         { type: 'text', text: this.sentInstructions ? rawText : wrapSystemPrompt(this.systemPrompt, rawText) },
         ...(Array.isArray(turnOpts?.images) ? turnOpts.images : []).filter((i) => i?.base64 && i?.mime).map((i) => ({ type: 'image', mimeType: i.mime, data: i.base64 })),
       ];
+      if (!this.busy) return;
+      if (this.cancelled) throw new Error('Interrupted by the human.');
       this.promptActive = true;
-      const res = await this.#request('session/prompt', { sessionId: this.sessionId, prompt }, 0);
+      const res = await this.#request('session/prompt', { sessionId: this.sessionId, prompt }, 0, msg => promptResponse(msg, this.sessionId));
       if (!this.busy) return;
       this.busy = false;
       if (this.turnThinking.trim()) this.emit('thinking', { text: this.turnThinking.trim() });
-      const stopReason = String(res?.stopReason || 'end_turn');
-      const ok = !['cancelled', 'error', 'refusal'].includes(stopReason);
+      this.promptActive = false;
+      const { stopReason } = res;
+      const ok = stopReason === 'end_turn';
       if (ok) this.sentInstructions = true;
       const err = ok ? null : stopReason === 'cancelled' ? 'Interrupted by the human.' : `ACP stopReason: ${stopReason}`;
       this.emit('turn_end', this.#buildTurnEnd(ok, err, { usage: res?.usage || this.lastUsage || null }));
     } catch (err) {
       if (!this.busy) return;
-      this.busy = false;
+      if (this.promptActive && !err.rpcRejected) throw err;
+      this.busy = this.promptActive = false;
       this.emit('turn_end', this.#buildTurnEnd(false, err.message || 'ACP turn failed', { includeCtx: false }));
     }
   }
@@ -198,11 +220,13 @@ export class AcpSession extends StdioSession {
         if (this.sessionId && (sessCaps.resume || caps.loadSession || caps.load_session)) {
           try {
             res = await this.#request(sessCaps.resume ? 'session/resume' : 'session/load', { sessionId: this.sessionId, cwd: this.cwd, mcpServers });
-            if (!res?.sessionId) res = { ...(res || {}), sessionId: this.sessionId };
+            if (res?.sessionId === undefined) res = { ...(res || {}), sessionId: this.sessionId };
           } catch { this.sessionId = null; this.sentInstructions = false; }
+          if (res && res.sessionId !== this.sessionId) throw new Error('ACP resume session mismatch');
         }
         if (!res) { this.sentInstructions = false; res = await this.#request('session/new', { cwd: this.cwd, mcpServers }); }
-        this.sessionId = res?.sessionId || this.sessionId;
+        if (typeof res?.sessionId !== 'string' || !res.sessionId.trim()) throw new Error('Missing ACP session identity');
+        this.sessionId = res.sessionId;
         this.sessionReady = true;
         this.availableModes = res?.modes?.availableModes || [];
         this.currentModeId = res?.modes?.currentModeId || '';
@@ -283,8 +307,9 @@ export class AcpSession extends StdioSession {
 
   interrupt() {
     if (!this.alive) return false;
+    this.cancelled = true;
     this.denyAllPending({ behavior: 'deny', interrupt: true });
-    if (this.sessionId) this.writeJson({ jsonrpc: '2.0', method: 'session/cancel', params: { sessionId: this.sessionId } });
+    if (this.promptActive && this.sessionId) this.writeJson({ jsonrpc: '2.0', method: 'session/cancel', params: { sessionId: this.sessionId } });
     return true;
   }
 
@@ -305,10 +330,11 @@ export class AcpSession extends StdioSession {
       return this.writeJson({ jsonrpc: '2.0', id: msg.id, error: { code: -32601, message: `Utazora does not handle ACP client method '${msg.method}'` } });
     }
     const options = Array.isArray(params.options) ? params.options : [];
+    const active = this.busy && this.promptActive && !this.cancelled && (!('sessionId' in params) || params.sessionId === this.sessionId);
     // Goose asks for Utazora's own tools as well, by this title. They have their own limits in the room.
-    const once = this.goose && /^agent-hub: hub [a-z ]+(?: · |$)/.test(params.toolCall?.title || '') && options.find((o) => o?.kind === 'allow_once');
+    const once = active && this.goose && /^agent-hub: hub [a-z ]+(?: · |$)/.test(params.toolCall?.title || '') && options.find((o) => o?.kind === 'allow_once');
     if (once) return this.writeJson({ jsonrpc: '2.0', id: msg.id, result: { outcome: { outcome: 'selected', optionId: once.optionId } } });
-    if (this.activeApprovalMode === 'read-only') {
+    if (!active || this.activeApprovalMode === 'read-only') {
       const reject = pickAcpPermissionOption(options, { behavior: 'deny' });
       return this.writeJson({ jsonrpc: '2.0', id: msg.id, result: { outcome: reject ? { outcome: 'selected', optionId: reject.optionId } : { outcome: 'cancelled' } } });
     }
