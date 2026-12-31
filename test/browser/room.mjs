@@ -955,7 +955,22 @@ async function keyboardReview(room) {
 /** The clicked control has focus while the drawer renders again, so every step here goes through a click. */
 async function reviewAndCommit(context) {
   const { page } = context;
+  await page.addInitScript(() => {
+    const fetch = window.fetch;
+    // Keep the startup snapshot in flight through the commit and its retry.
+    let first = true;
+    window.fetch = async (...args) => {
+      if (window.failDiff && String(args[0]).includes('/api/git/diff?')) throw new Error('Diff unavailable');
+      const response = await fetch(...args);
+      if (first && String(args[0]).includes('/api/git/status?')) {
+        first = false;
+        await new Promise(resolve => { window.releaseStatus = resolve; });
+      }
+      return response;
+    };
+  });
   const git = await prepareReview(context);
+  await page.waitForFunction(() => !!window.releaseStatus);
   await page.keyboard.press('ControlOrMeta+Shift+D');
   const drawer = page.locator('#diffBody');
   const tab = (name) => drawer.getByRole('button', { name, exact: true });
@@ -987,8 +1002,14 @@ async function reviewAndCommit(context) {
   }, { times: 1 });
   const draft = drawer.getByLabel('Git commit message');
   await draft.fill('Keep the draft');
+  // The diff fails before the new status arrives. The index must still refresh.
+  await page.evaluate(() => { window.failDiff = true; });
   await tab('Commit all').click();
   await drawer.getByRole('alert').filter({ hasText: 'Commit refused' }).waitFor();
+  await tab('Commit (1)').waitFor();
+  await drawer.getByRole('alert').filter({ hasText: 'Diff unavailable' }).waitFor();
+  await page.evaluate(() => window.releaseStatus());
+  await tab('Unified').click();
   await tab('Commit (1)').waitFor();
   assert.equal(await draft.inputValue(), 'Keep the draft');
   assert.equal(git('log', '-1', '--format=%s').trim(), 'Raise the total');

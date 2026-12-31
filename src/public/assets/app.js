@@ -4600,20 +4600,23 @@ function renderWorkspaceGitBar() {
   setHidden('diffCountPill', !isGit || dirty === 0);
 }
 
+let gitStatusRevision = 0, appliedGitStatus = 0;
 async function loadGitStatus() {
-  if (state.uiMode === 'simple' || isTeammateSession()) { state.gitStatus = null; renderWorkspaceGitBar(); return null; }
+  const revision = ++gitStatusRevision;
+  if (state.uiMode === 'simple' || isTeammateSession()) { appliedGitStatus = revision; state.gitStatus = null; renderWorkspaceGitBar(); return null; }
   const scope = activeGitQueryParams().toString();
   try {
     const ch = composerChannel();
     const res = await getGitStatus({ channel: ch && ch !== 'all' ? ch : undefined, workspace: state.workspaceId || undefined, repo: activeGitRepo() || undefined });
-    if (scope !== activeGitQueryParams().toString()) return null;
+    if (revision < appliedGitStatus || scope !== activeGitQueryParams().toString()) return null;
     state.gitStatus = res;
     const wt = res?.channel_worktree || res?.worktree || null;
     if (ch) { if (wt) state.channelWorktrees[ch] = wt; else delete state.channelWorktrees[ch]; }
   } catch {
-    if (scope !== activeGitQueryParams().toString()) return null;
+    if (revision < appliedGitStatus || scope !== activeGitQueryParams().toString()) return null;
     state.gitStatus = { isGit: false };
   }
+  appliedGitStatus = revision;
   renderWorkspaceGitBar();
   resetHtmlCache('kitchenBar');
   renderKitchenBarUI();
@@ -4748,7 +4751,9 @@ async function refreshDiffDrawer({ loadAux = false, actionError = '' } = {}) {
         }));
       }
     }
-    await Promise.all(jobs);
+    // A failed diff must not re-enable Commit before the index has refreshed.
+    const failed = (await Promise.allSettled(jobs)).find(job => job.status === 'rejected');
+    if (failed) throw failed.reason;
   } catch (err) {
     if (current()) state.diffError = [actionError, err.message || t('Could not load git diff')].filter(Boolean).join(' ');
   } finally {
