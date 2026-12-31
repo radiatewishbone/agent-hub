@@ -1372,8 +1372,8 @@ async function browserBesideChat({ page, post, db, url }) {
 
   // The page hides the split pane, so asking for what is in it closes the page
   const split = page.locator('#splitPane');
-  for (const [tab, keys] of [['diff', 'Control+Shift+D'], ['terminal', 'Control+J']]) {
-    if (!(await split.isVisible())) await page.keyboard.press('Control+\\');
+  for (const [tab, keys] of [['diff', 'ControlOrMeta+Shift+D'], ['terminal', 'ControlOrMeta+J']]) {
+    if (!(await split.isVisible())) await page.keyboard.press('ControlOrMeta+\\');
     await page.locator(`[data-split-tab="${tab}"]`).click();
     await openBrowser();
     assert.equal(await split.isVisible(), false, tab);
@@ -1839,7 +1839,7 @@ async function sideRoomWork({ page, post, db, url, broadcast }) {
 
   // Diff and Terminal use the same place: one of the two is on screen.
   assert.deepEqual(await besideRooms(page), ['launch']);
-  await page.keyboard.press('Control+\\');
+  await page.keyboard.press('ControlOrMeta+\\');
   await page.locator('#splitPane').waitFor();
   assert.deepEqual(await besideRooms(page), []);
   await page.locator('#closeSplitBtn').click();
