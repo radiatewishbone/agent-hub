@@ -3021,7 +3021,7 @@ export class RunnerManager {
     if (everyone) parts.push(everyone);
     const roster = this.db
       .listAgents(this.runtime.getActiveWaiters())
-      .filter((a) => a.id !== c.id && a.id !== 'system' && a.status !== 'offline')
+      .filter((a) => a.id !== c.id && a.id !== 'system' && a.status !== 'offline' && this.db.isAgentAllowedInChannel(msg.channel, a.id))
       .slice(0, 20)
       .map((a) => `@${a.id}${a.role ? ` (${a.role})` : ''}`);
     if (roster.length) parts.push(`Others in the room: ${roster.join(', ')}.`);
@@ -4892,6 +4892,7 @@ export class RunnerManager {
       [targetSt?.budgetPaused, 409, `managed agent '@${cleanTo}' is budget-paused`],
       [targetSt?.config.channels.length && !targetSt.config.channels.includes(ch.name), 409, `managed agent '@${cleanTo}' is not configured for #${ch.name}`],
       [targetSt && !this.#isAllowedByChannelRoster(targetSt, ch.name, { isBroadcastAll: false }), 403, `managed agent '@${cleanTo}' is blocked from #${ch.name}`],
+      [targetSt && this.#queueFull(targetSt), 409, `managed agent '@${cleanTo}' has too many requests waiting. Try again when it has finished some.`],
     ];
     for (const [bad, code, msg] of targetChecks) if (bad) throw new RunnerHttpError(code, msg);
 
