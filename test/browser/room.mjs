@@ -1194,7 +1194,8 @@ async function redraws({ page, post, db, url, broadcast }) {
   broadcast('approval_requested', { approval: approval('a2', 'AskUserQuestion', { questions: [{ id: 'targets', question: 'Which targets?', multiSelect: true, options: ['web', 'ios', 'android'] }] }) });
   const card = page.locator('.run-card[data-run-id="r1"]');
   const option = (name) => card.getByRole('button', { name, exact: true });
-  // What is too long for the card is below it, whole and open.
+  // What is too long for the card is below it, whole and open. The second question draws the card again, so that comes first.
+  await option('web').waitFor();
   await card.locator('.approval-input pre').evaluate((el) => { el.scrollTop = 200; });
   broadcast('approval_requested', { approval: approval('a3', 'exec_command', { command: Array.from({ length: 60 }, (_, i) => `npm test ${i}`).join('\n') }) });
   broadcast('approval_requested', { approval: approval('a4', 'Edit', { file_path: 'src/tax.js', old_string: 'rate = 1', new_string: 'rate = 2' }) });
