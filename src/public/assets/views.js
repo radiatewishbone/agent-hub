@@ -3417,7 +3417,7 @@ export function renderNeedsYouDrawer(data = {}, { nowMs = Date.now(), channelLab
     return nyItem('ny-worktree-item', `data-ny-wt-id="${eid}"`, {
       title: `<code>${escHtml(String(wt.branch || wt.id))}</code>`,
       meta: [wt.ahead > 0 && t('{n} ahead', { n: `+${Number(wt.ahead)}` }), wt.dirty_count > 0 && t('{n} uncommitted', { n: Number(wt.dirty_count) })].filter(Boolean).join(' · '),
-      actions: act('btn-secondary', `data-open-wt-diff="${eid}"`, t('Review Diff')),
+      actions: act('btn-secondary', `data-open-wt-diff="${eid}"`, t('Review Diff'), 'worktree-refresh'),
     });
   });
 

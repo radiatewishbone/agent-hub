@@ -3996,16 +3996,21 @@ async function loadNeedsYou({ refresh = false } = {}) {
   } catch { /* keep previous snapshot */ }
 }
 
+function refreshNeedsYouDrawer() {
+  if (!state.needsYouBusy.has('worktree-refresh')) {
+    return withNeedsYouBusy('worktree-refresh', () => loadNeedsYou({ refresh: true }));
+  }
+}
+
 function openNeedsYouDrawer() {
   const dlg = $('needsYouDrawer');
   if (!dlg) return;
   const first = !dlg.open;
   if (first) dlg.showModal();
   renderNeedsYouPill();
-  renderNeedsYouDrawerUI();
+  refreshNeedsYouDrawer();
   const row = first && $('needsYouBody').querySelector('article');
   if (row) { row.tabIndex = -1; row.focus({ preventScroll: true }); }
-  loadNeedsYou({ refresh: true }).catch(() => {});
 }
 
 async function openInboxMessage({ seq, channel, workspace }) {
@@ -4122,7 +4127,7 @@ function bindNeedsYouAndRelayEvents() {
     for (const seq of loadSeenMentions(window.localStorage)) seenMentions.add(seq);
     clearSeenMentions();
   });
-  onClick('refreshNeedsYouBtn', () => loadNeedsYou({ refresh: true }));
+  onClick('refreshNeedsYouBtn', refreshNeedsYouDrawer);
   onClick('relayModeBtn', toggleActiveChannelRelayMode);
   const handleRelayInput = (e) => {
     const ta = e.target.closest?.('[data-relay-edit-input]');

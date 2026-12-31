@@ -957,8 +957,23 @@ async function mergeWhatWasShown({ page, post, db, url }) {
   await card.getByText('2 files ·').waitFor();
   await card.getByText(refused).waitFor();
 
+  const review = page.locator('#needsYouBody [data-open-wt-diff="codex-refund"]');
   await page.locator('#needsYouBtn').click();
-  await page.locator('[data-open-wt-diff="codex-refund"]').click();
+  await review.and(page.locator(':enabled')).waitFor();
+  await page.locator('#closeNeedsYouBtn').click();
+
+  const refresh = '**/api/needs-you?*refresh=true*';
+  const gate = Promise.withResolvers();
+  await page.route(refresh, (route) => gate.promise.then(() => route.continue()), { times: 1 });
+  const request = page.waitForRequest(refresh);
+  try {
+    await page.locator('#needsYouBtn').click();
+    await request;
+    assert.ok(await review.isDisabled(), 'a cached review waits for refreshed Git state');
+  } finally {
+    gate.resolve();
+  }
+  await review.click();
   const status = page.locator('#changesStatus'), merge = page.locator('#changesMerge');
   await status.getByText('2 files').waitFor();
   commit('three.js');

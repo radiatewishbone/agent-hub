@@ -845,10 +845,14 @@ test('Server cron starts on listen, respects opt-out and stops on close', async 
   }
 });
 
-test('A disconnected inbox does not try to send results after Git discovery', async () => {
+test('A disconnected inbox or worktree diff stops before reading room state after Git discovery', async (t) => {
   const ctx = await startTestHub();
   try {
-    const { server } = ctx.hub;
+    const { server, db } = ctx.hub;
+    initTempGitRepo(ctx.rootDir, REPO);
+    db.updateWorkspace('default', { cwd: ctx.rootDir });
+    const agents = t.mock.method(db, 'listAgents');
+    const claims = t.mock.method(db, 'listClaims');
     const [handle] = server.listeners('request');
     const handlers = [];
     let writes = 0;
@@ -862,11 +866,18 @@ test('A disconnected inbox does not try to send results after Git discovery', as
       };
       handlers.push(handle(req, res));
       res.destroy();
+      agents.mock.resetCalls();
+      claims.mock.resetCalls();
     });
-    await assert.rejects(ctx.req('GET', '/api/needs-you?include_usage_windows=true'));
-    assert.ok(handlers.length > 0);
-    await Promise.all(handlers);
-    assert.equal(writes, 0);
+    for (const route of ['/api/needs-you?include_usage_windows=true', '/api/worktrees/main/diff']) {
+      await assert.rejects(ctx.req('GET', route));
+      assert.ok(handlers.length > 0);
+      await Promise.all(handlers.splice(0));
+      assert.equal(agents.mock.callCount(), 0, route);
+      // The inbox needs claims before Git discovery. Only the diff loads them afterwards.
+      if (route.endsWith('/diff')) assert.equal(claims.mock.callCount(), 0, route);
+      assert.equal(writes, 0, route);
+    }
   } finally {
     await ctx.cleanup();
   }
