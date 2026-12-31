@@ -713,6 +713,20 @@ export class HubDB {
         token_hash TEXT NOT NULL UNIQUE, created_by TEXT NOT NULL DEFAULT 'human',
         created_at TEXT NOT NULL, last_used_at TEXT, revoked_at TEXT
       );
+      CREATE TABLE IF NOT EXISTS compact_pages (
+        reader TEXT NOT NULL, channel TEXT NOT NULL, processed TEXT, offered TEXT NOT NULL,
+        PRIMARY KEY (reader, channel)
+      );
+      CREATE TRIGGER IF NOT EXISTS compact_pages_revoke AFTER UPDATE OF revoked_at ON participant_tokens
+      WHEN NEW.revoked_at IS NOT NULL BEGIN
+        DELETE FROM compact_pages WHERE reader = 'token:' || NEW.id;
+      END;
+      CREATE TRIGGER IF NOT EXISTS compact_pages_remove AFTER DELETE ON channels BEGIN
+        DELETE FROM compact_pages WHERE channel = OLD.name;
+        DELETE FROM message_changes WHERE channel = OLD.name;
+      END;
+      CREATE TABLE IF NOT EXISTS message_changes (revision INTEGER PRIMARY KEY AUTOINCREMENT, seq INTEGER NOT NULL UNIQUE, channel TEXT NOT NULL);
+      CREATE INDEX IF NOT EXISTS idx_message_changes ON message_changes(channel);
       CREATE TABLE IF NOT EXISTS shared_secrets (
         name TEXT PRIMARY KEY, description ${T_STR}, allowed_agents_json ${T_ARR},
         created_by TEXT NOT NULL DEFAULT 'human', created_at TEXT NOT NULL, updated_at TEXT NOT NULL,
@@ -797,6 +811,15 @@ export class HubDB {
         INSERT INTO channel_stats (channel, message_count, pinned_count, last_seq, last_message_at)
         SELECT NEW.channel, 1, CASE WHEN NEW.pinned = 1 THEN 1 ELSE 0 END, NEW.seq, NEW.created_at
         WHERE NEW.deleted_at IS NULL ${CHANNEL_STATS_UPSERT_SQL}
+      END;
+    `);
+    // Remembers which messages read differently now, so that a reader who is past them can be told. A pin is no such change.
+    this.db.exec(`
+      CREATE TRIGGER IF NOT EXISTS channel_read_update AFTER UPDATE OF body, deleted_at, meta_json ON messages
+      WHEN OLD.body IS NOT NEW.body OR OLD.deleted_at IS NOT NEW.deleted_at
+        OR ${blindVisibleSql('OLD')} IS NOT ${blindVisibleSql('NEW')}
+      BEGIN
+        INSERT OR REPLACE INTO message_changes (seq, channel) VALUES (NEW.seq, NEW.channel);
       END;
     `);
     if (hasMessages && !this.db.prepare('SELECT 1 FROM channel_stats LIMIT 1').get()) {
@@ -1952,7 +1975,7 @@ export class HubDB {
       this._stmt('UPDATE channels SET merged_into = ? WHERE merged_into = ?').run(b, a);
       this._stmt('UPDATE messages SET channel = ? WHERE channel = ?').run(b, a);
       this._stmt('UPDATE channel_cursors SET channel = ? WHERE channel = ?').run(b, a);
-      for (const t of ['channel_members', 'channel_worktrees', 'channel_origins', 'pending_relays', 'runner_runs', 'automations', 'outside_places', 'outside_threads']) {
+      for (const t of ['channel_members', 'channel_worktrees', 'channel_origins', 'pending_relays', 'runner_runs', 'automations', 'outside_places', 'outside_threads', 'compact_pages', 'message_changes']) {
         if (this.hasTable(t)) this._stmt(`UPDATE ${t} SET channel = ? WHERE channel = ?`).run(b, a);
       }
       if (this.hasTable('agent_memory')) this._stmt("UPDATE agent_memory SET channel = ? WHERE scope = 'room' AND channel = ?").run(b, a);
@@ -3438,7 +3461,7 @@ export class HubDB {
 
   readMessages({
     channel = null, exclude_channels = null, viewer = null, workspace_id = null,
-    since_seq = null, before_seq = null, mentions_for = null, delivered_for = null,
+    since_seq = null, before_seq = null, mentions_for = null, delivered_for = null, include_broadcast_mentions = true,
     after_channel_cursor = false, sender = null, exclude_sender = null, reply_to = null,
     kind = null, pinned = null, query = null, include_deleted = false, limit = 50,
   } = {}) {
@@ -3472,10 +3495,9 @@ export class HubDB {
       );
     }
     if (mentions_for) {
-      w.and(
-        "EXISTS (SELECT 1 FROM message_mentions mm WHERE mm.seq = m.seq AND (mm.agent_id = ? OR mm.agent_id = '*'))",
-        normalizeAgent(mentions_for, this.aliases),
-      );
+      // Explicit recipients have their own index entry even on an @all message.
+      const recipient = include_broadcast_mentions ? "(mm.agent_id = ? OR mm.agent_id = '*')" : 'mm.agent_id = ?';
+      w.and(`EXISTS (SELECT 1 FROM message_mentions mm WHERE mm.seq = m.seq AND ${recipient})`, normalizeAgent(mentions_for, this.aliases));
     }
     const qRaw = query ? String(query).trim() : '';
     const likeExpr = '(m.body LIKE ? OR m.subject LIKE ? OR m.files_json LIKE ?)';
@@ -3541,6 +3563,33 @@ export class HubDB {
   getCursor(agentId) {
     const norm = normalizeAgent(agentId, this.aliases);
     return Number(this._stmt('SELECT last_read_seq FROM agent_cursors WHERE agent_id = ?').get(norm)?.last_read_seq || 0);
+  }
+
+  // Only advance on a client's explicit acknowledgement. An interrupted response can be replayed.
+  compactDelivery(reader, channel, cursor, select) {
+    return this.#withTx(() => {
+      const old = this._stmt('SELECT processed, offered FROM compact_pages WHERE reader=? AND channel=?').get(reader, channel);
+      if (cursor != null && cursor !== old?.offered && cursor !== old?.processed) {
+        throw statusError(409, 'Cursor was not offered to this reader. Resume without it.');
+      }
+      const processed = cursor ?? old?.processed ?? null;
+      const page = select(processed);
+      if (processed !== old?.processed || page.cursor !== old?.offered) {
+        this._stmt('INSERT OR REPLACE INTO compact_pages (reader, channel, processed, offered) VALUES (?,?,?,?)')
+          .run(reader, channel, processed, page.cursor);
+      }
+      return page;
+    });
+  }
+
+  channelReadRevision(channel) {
+    return this._stmt('SELECT MAX(revision) n FROM message_changes WHERE channel = ?').get(channel).n || 0;
+  }
+
+  /** The newest 50 messages up to `seq` that read differently since `revision`. What is still sealed for this reader is not named. */
+  changedMessages(channel, revision, seq, viewer) {
+    return this._stmt('SELECT m.* FROM message_changes c JOIN messages m ON m.seq = c.seq WHERE c.channel = ? AND c.revision > ? AND c.seq <= ? ORDER BY c.seq DESC LIMIT 50')
+      .all(channel, revision, seq).map((r) => this.hydrateMessage(r)).filter((m) => !this.isMessageHiddenForViewer(m, viewer)).map((m) => m.seq).reverse();
   }
 
   getChannelCursor(agentId, channel) {
