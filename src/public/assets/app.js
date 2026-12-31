@@ -239,6 +239,7 @@ import {
   togglePauseRunners,
   updateQueuedTurn,
 } from './runners.js';
+import { invalidateStaffing } from './team-plan.js';
 import { initWorkflows, openWorkflowsDialog } from './workflows.js';
 import { blindDraftPlan, renderHearSwitch, renderNotifyBar, resolveRecipients } from './recipients.js';
 import { createSideRooms } from './side-rooms.js';
@@ -947,6 +948,7 @@ function syncActorSession() {
   for (const btn of document.querySelectorAll('#performanceBtn, #usagePerformanceBtn, #tasksBtn, [data-tasks]')) btn.disabled = isTeammate;
   if (isTeammate) {
     $('tasksDialog')?.close();
+    invalidateStaffing(true);
     $('performanceDialog')?.close();
     $('changesDialog')?.close();
     $('pullsDialog')?.close();
@@ -7895,6 +7897,7 @@ function connectSSE() {
 
   es.onerror = () => {
     es.close(); state.es = null; state.sseHadDrop = true;
+    invalidateStaffing();
     refreshContextReview?.(null, null, null);
     clearTimeout(state.offlineGraceTimer);
     state.offlineGraceTimer = setTimeout(() => {

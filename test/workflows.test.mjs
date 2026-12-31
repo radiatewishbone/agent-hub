@@ -447,6 +447,10 @@ test('HTTP workflows API lists templates, launches teams atomically, dedupes def
     body: { templateId: 'builder-reviewer' },
   });
   assert.equal(tmPost.status, 403);
+  const tmPreview = await req('/api/runner/workflows/plan', {
+    method: 'POST', headers: { 'X-Invite-Token': teammateToken }, useCookie: false, body: {},
+  });
+  assert.equal(tmPreview.status, 403);
 });
 
 test('HTTP custom workflow CRUD persists in SQLite, analyzes health, launches custom templates, and protects built-ins', async (t) => {

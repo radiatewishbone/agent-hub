@@ -450,10 +450,15 @@ async function refresh(id = current?.id, reset = false, notification = false) {
   }
 }
 
-async function submit(action) {
+async function submit(action, planned) {
   if (busy || !dialog().open || document.documentElement.dataset.actorRole !== 'owner') return;
   const data = Object.fromEntries(new FormData($('Detail').querySelector('form')));
   const payload = { ...scope(), action, op: crypto.randomUUID(), target: data.target, note: data.note || '' };
+  if (planned) {
+    const { role, staffing } = planned;
+    if (!confirm(t('Send this read-only question to @{id}? The result becomes task evidence.', role))) return;
+    Object.assign(payload, { staffing, target: role.id, note: role.question, confirm: true });
+  }
   if (current) {
     const { id, revision, uid, lease, attempts, risks } = current;
     Object.assign(payload, {
@@ -563,8 +568,37 @@ async function submit(action) {
   }
 }
 
+function showProbeDraft(draft) {
+  if (!dialog().open || !current || current.id !== draft.staffing.objective.task) return;
+  const { task, role } = draft;
+  const form = $('Detail').querySelector('form');
+  if (
+    !form?.querySelector('[data-action="probe"]') || form.dataset.draft ||
+    current.revision !== task.revision || current.history.at(-1)?.seq !== task.evidence ||
+    draft.staffing.expires <= Date.now()
+  ) {
+    notice(t('Staffing draft unavailable. Compare again.'));
+    return;
+  }
+  form.dataset.draft = 'yes';
+  form.innerHTML = `<h3>${t('Planned read-only probe')} · ${esc(role.key)} · @${esc(role.id)}</h3>
+    <p>${esc(role.question)}</p><p>${esc(role.provider)} / ${esc(role.model)} · ${esc(role.deliverable)}</p>
+    <p>${esc(t('Advisory time box: {seconds}s', role))} · ${esc(role.stop)}</p>
+    <p>${t('Required investigations constrain planning only. Independent review stays separate.')}</p>
+    <button type="button" class="btn-primary" data-action="planned">${t('Send read-only probe')}</button>
+    <button type="button" class="btn-secondary">${t('Discard probe draft')}</button>`;
+  const send = form.querySelector('button');
+  send.onclick = (event) => {
+    event.stopPropagation();
+    submit('probe', draft);
+  };
+  send.nextElementSibling.onclick = () => dialog().close();
+  send.focus();
+}
+
+export let openStaffingProbe;
 export function initTasks(state) {
-  const open = async () => {
+  const open = async (planned) => {
     if (document.documentElement.dataset.actorRole !== 'owner' || dialog().open || busy) return;
     document.querySelector('#tasksBtn span:last-child').textContent = t('Tasks');
     const ticket = ++generation;
@@ -577,13 +611,13 @@ export function initTasks(state) {
       if (ticket !== generation || !dialog().open) return;
       document.querySelector('.tk-controls').inert = false;
       $('New').disabled = false;
-      const choose = () => {
+      const choose = async (draft) => {
         options(
           $('Channel'),
           channels
             .filter((c) => (c.workspace_id || 'default') === $('Workspace').value && !c.archived)
             .map((c) => [c.name, '#' + (c.display_name || c.name)]),
-          state.channel,
+          draft?.staffing.objective.channel || state.channel,
         );
         $('New').disabled = !$('Channel').value;
         notice(
@@ -591,26 +625,29 @@ export function initTasks(state) {
             ? t('Room members can read evidence. Never include secrets.')
             : t('No active channels in this workspace.'),
         );
-        refresh(null, true);
+        await refresh(draft?.staffing.objective.task, true);
+        if (draft) showProbeDraft(draft);
       };
       options(
         $('Workspace'),
         state.workspaces.map((w) => [w.id, w.name]),
-        state.workspaceId || 'default',
+        planned?.staffing.objective.workspace || state.workspaceId || 'default',
       );
-      $('Workspace').onchange = choose;
-      choose();
+      $('Workspace').onchange = () => choose();
+      await choose(planned);
     } catch (err) {
       if (ticket === generation) notice(err.message);
     }
   };
+  openStaffingProbe = open;
   document.querySelectorAll('#tasksBtn,[data-tasks]').forEach((b) => {
-    b.onclick = open;
+    b.onclick = () => open();
   });
   $('Channel').onchange = () => refresh(null, true);
   $('Owner').onchange = $('Status').onchange = $('Blocked').onchange = list;
   $('Close').onclick = () => dialog().close();
   dialog().onclose = () => {
+    if (dialog().open) return;
     clearTimeout(expiryTimer);
     clearTimeout(deadlineTimer);
     clearTimeout(timer);

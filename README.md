@@ -98,6 +98,8 @@ npx github:utazora/utazora start --open
 
 Everyday chat stays in **Simple**. Switch to **Full** for diffs, pull requests, terminals, worktrees, the board and Radar.
 
+Room owners can [compare existing agents](docs/TEAM-PLANNING.md) in Workflows before assigning work.
+
 ## Install
 
 **Desktop app.** [Download it](https://utazora.com/#download) for Windows, macOS or Linux, or get the files and checksums from [version 0.7.2](https://github.com/utazora/utazora/releases/tag/v0.7.2). If the first start is stopped, press **More info** and then **Run anyway** on Windows, or **Open Anyway** in System Settings, under Privacy & Security, on a Mac. If Edge holds the file back, press **…** beside it and **Keep**, then the arrow beside Delete and **Keep anyway**. The Linux AppImage needs `chmod +x` first; on Ubuntu and Debian, the DEB puts Utazora in your app menu.

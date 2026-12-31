@@ -4,6 +4,8 @@ import { Requests } from './requests.mjs';
 import { mentionPattern, mentionText } from '../public/assets/mentions.js';
 import { spawn } from 'node:child_process';
 import crypto from 'node:crypto';
+import { planTeam, validateObjective } from './team-plan.mjs';
+import { teamSnapshot } from './team-snapshot.mjs';
 import fs from 'node:fs';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
@@ -2844,9 +2846,9 @@ export class RunnerManager {
     return [...this.agents.values()].some(st=>st.current?.run_id===id || st.ending?.run_id===id || st.precompacting?.run_id===id || st.queue.some(q=>q.run.id===id));
   }
 
-  enqueueTask({reserved,st,channel}) {
+  enqueueTask({reserved,st,channel,staffing}) {
     const msg={channel,seq:null,sender:this.db.defaultHuman,body:'Explicit task • see Tasks',meta:{actor:'human'},created_at:reserved.received_at};
-    const result=this.runtime.tasks.authorized(reserved.id) && this.#enqueue(st,msg,0,{reserved});
+    const result=this.runtime.tasks.authorized(reserved.id) && this.#enqueue(st,msg,0,{reserved,staffing});
     if (!result?.queued) {
       const error=result?.reason || 'Assignment revoked';
       this.store.updateRun(reserved.id,{status:'not_started',error,ended_at:nowIso()});
@@ -2917,7 +2919,7 @@ export class RunnerManager {
   }
 
   /** `overheard`: this AI hears everything in the room, and the message is for somebody else. */
-  #enqueue(st, msg, hop, { overheard = false, sources = null, dependencies = [], predecessor = null, reserved = null } = {}) {
+  #enqueue(st, msg, hop, { overheard = false, sources = null, dependencies = [], predecessor = null, reserved = null, staffing } = {}) {
     const reason = this.#queueFull(st);
     if (reason) {
       this.#notice(msg, reason === 'rate_limited'
@@ -2939,7 +2941,7 @@ export class RunnerManager {
     }
     const rawOv = msg.meta?.overrides || msg.meta?.turn_overrides || null;
     const item = {
-      id: `q_${crypto.randomUUID().slice(0, 10)}`, msg, hop, run, sources, task: Boolean(reserved),
+      id: `q_${crypto.randomUUID().slice(0, 10)}`, msg, hop, run, sources, task: Boolean(reserved), staffing,
       mode: String(msg.meta?.delivery_mode || msg.delivery_mode || '').toLowerCase() === 'steer' ? 'steer' : 'queue',
       overrides: rawOv && typeof rawOv === 'object' ? { ...rawOv } : null,
       workspace: this.db.getChannel(msg.channel)?.workspace_id || 'default',
@@ -4238,7 +4240,7 @@ export class RunnerManager {
           approvalMode: effectiveMode, planMode, ...(resolvedCwd ? { worktreeCwd: resolvedCwd, cwd: resolvedCwd } : {}),
         },
       };
-      const promptText = task ? this.runtime.tasks.dispatch(run.id, ctx.effectiveCwd, taskEvidence) :
+      const promptText = task ? this.runtime.tasks.dispatch(run.id, ctx.effectiveCwd, taskEvidence, item.staffing) :
         outside ? this.#composeOutsideTurn(msg, outside, { planMode }) :
         this.#dispatchChat(st, msg, workspace, trigger, { planMode, textExcerpts, onlySays }, turnOptions);
       // Count admitted restarts before a synchronous provider can finish.
@@ -5351,6 +5353,10 @@ export class RunnerManager {
           return ok(await this.listWorkflows({ refresh: sp.get('refresh') === 'true' }));
         },
         'POST /api/runner/workflows': async () => ok(await this.saveCustomWorkflow(await readJsonBody(req)), 201),
+        'POST /api/runner/workflows/plan': async () => {
+          if (actor !== 'human' || boundAgent) throw new RunnerHttpError(403, 'Owner browser only');
+          return ok(await this.planWorkflowWithEvidence(await readJsonBody(req)));
+        },
         'POST /api/runner/workflows/analyze': async () => ok(await this.analyzeWorkflow(await readJsonBody(req))),
         'POST /api/runner/workflows/apply': async () => ok(await this.applyWorkflow(await readJsonBody(req), { defaultHuman, actor }), 201),
         'POST /api/runner/handoff': async () => ok(this.#handoffFromBody(await readJsonBody(req), false)),
@@ -5704,10 +5710,74 @@ export class RunnerManager {
     };
   }
 
+  #planKey = crypto.randomBytes(32);
+
+  async planWorkflowWithEvidence(request) {
+    const objective = request?.objective;
+    if (!objective?.task) return this.planWorkflow(request);
+    try { validateObjective(objective); } catch (e) { throw new RunnerHttpError(400, e.message); }
+    const { task: id, channel, workspace } = objective;
+    const tasks = this.runtime.tasks;
+    if (!tasks?.readWithEvidence) throw new RunnerHttpError(409, 'Task evidence unavailable');
+    // Finish asynchronous evidence checks before starting the synchronous snapshot.
+    const { task } = await tasks.readWithEvidence({ id, channel, workspace, summary: true }, { localOwner: true });
+    return this.planWorkflow(request, task);
+  }
+
+  planWorkflow({ objective, expected, expires, action = 'preview' } = {}, task, reservation) {
+    if (!['preview', 'draft'].includes(action)) throw new RunnerHttpError(400, 'Expected preview or draft');
+    try {
+      validateObjective(objective);
+    } catch (e) {
+      throw new RunnerHttpError(400, e.message);
+    }
+    if (objective.task && (!task || task.id !== objective.task || task.workspace !== objective.workspace || task.channel !== objective.channel))
+      throw new RunnerHttpError(409, 'Task evidence unavailable');
+    let snapshot;
+    // A task probe already holds a transaction. Node 22.13 cannot report that state.
+    this.db.db.exec('SAVEPOINT team_snapshot');
+    try {
+      snapshot = teamSnapshot(this, objective, (st) => this.#contextAllowed(st, objective.channel), todayUtcIso(), task, reservation?.run);
+    } catch {
+      throw new RunnerHttpError(409, 'Room unavailable. Check workspace and room access.');
+    } finally {
+      this.db.db.exec('ROLLBACK TO team_snapshot; RELEASE team_snapshot');
+    }
+    // Only the probe event itself may have advanced the snapshot.
+    if (reservation) snapshot.task = { ...task, updated: reservation.updated, evidence_seq: reservation.evidence };
+    const now = Date.now();
+    if (action === 'preview') expires = now + 120000;
+    const digest = crypto
+      .createHmac('sha256', this.#planKey)
+      .update(JSON.stringify([objective, snapshot, expires]))
+      .digest('hex');
+    if (action === 'draft' && (!Number.isSafeInteger(expires) || expires <= now || digest !== expected)) {
+      throw new RunnerHttpError(409, 'Stale plan: inputs, access, team or capacity changed, or preview expired. Compare again.');
+    }
+    const plan = planTeam(objective, snapshot);
+    if (action === 'draft' && !plan.roles.length) throw new RunnerHttpError(409, 'No feasible team to draft');
+    const configs = plan.roles.map((role) => this.agents.get(role.id).config);
+    const { notices, limits } = this.capacity(configs);
+    const summary = task ? { revision: task.revision, evidence: task.evidence_seq, dependencies: task.dependencies, checks: task.checks || [] } : undefined;
+    const applied = action === 'draft' && task
+      ? crypto.createHmac('sha256', this.#planKey).update('probe:' + digest).digest('hex') : undefined;
+    return { ...plan, applied, task: summary, capacity: { ...plan.capacity, limits }, notices, expected: digest, expires };
+  }
+
   async analyzeWorkflow(body = {}) {
     // Runs while someone edits, so it uses the providers found last instead of probing every CLI again.
-    const { providers } = this.detectCache?.value || await this.describeProviders();
-    return { health: analyzeWorkflowHealth(body, providers) };
+    const { providers } = this.detectCache?.value || (await this.describeProviders());
+    const health = analyzeWorkflowHealth(body, providers);
+    const configs = (Array.isArray(body?.roles) ? body.roles : [])
+      .map((role, i) => ({
+        id: String(i),
+        provider: role.provider || role.preferredProvider,
+      }))
+      .filter((c) => Object.hasOwn(PROVIDERS, c.provider));
+    const { notices } = this.capacity(configs);
+    if (notices.length) health.checks = health.checks.filter((c) => c.id !== 'all-good');
+    for (const notice of notices) health.checks.push({ ...notice, severity: 'warn' });
+    return { health };
   }
 
   async saveCustomWorkflow(body = {}, { existingId = null } = {}) {
@@ -5937,6 +6007,7 @@ export class RunnerManager {
       agents: createdAgents,
       entry_handles: entryHandles,
       kickoff_seq: kickoffSeq,
+      notices: this.capacity(preparedConfigs).notices,
       kickoff_draft: kickoffPrefix,
     };
   }

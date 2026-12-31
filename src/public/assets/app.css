@@ -7108,6 +7108,13 @@ body.is-popout-mode .app-shell.roster-collapsed:has(#rosterMode:not(.hidden)) {
   grid-template-columns: repeat(2, minmax(0, 1fr));
   gap: 8px;
 }
+.wf-planner { min-width: 0; overflow-wrap: anywhere; }
+.wf-planner summary { cursor: pointer; padding: 8px; font-weight: 600; }
+.wf-planner .wf-role-body { display: grid; grid-template-columns: minmax(0, 1fr); font-size: 13px; line-height: 1.5; }
+.wf-planner .field-input { min-width: 0; width: 100%; }
+.wf-planner article { border-inline-start: 3px solid var(--border); padding: 6px 12px; margin-block: 8px; }
+.wf-planner p { margin-block: 6px; }
+.wf-planner [role="status"] { font-weight: 600; }
 .wf-advice {
   padding: 10px 12px;
   border: 1px solid var(--border-strong);

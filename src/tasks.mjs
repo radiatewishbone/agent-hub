@@ -508,6 +508,9 @@ export class Tasks {
       digest = hash(JSON.stringify(a, ordered));
     requireThat(op === a.op, 'Use an opaque operation id without spaces or secrets', 400);
     const requester = this.actor(a, auth);
+    if (a.staffing !== undefined)
+      requireThat(requester.local && action === 'probe' && a.confirm === true && a.staffing?.objective?.task === a.id && a.id,
+        'Confirm a planned task probe as the local owner', 403);
     const prior = this.sql('SELECT 1 FROM task_events WHERE uid=? AND op=?').get(requester.uid, op);
     let states = new Map(),
       observations = new Map();
@@ -808,6 +811,7 @@ export class Tasks {
             !probe || (note && st.config.provider === 'openai-compat'),
             'Probe requires a question and a text-only OpenAI-compatible reviewer',
           );
+          const staffing = a.staffing && this.#checkStaffing(a.staffing, t, name, note, observations);
           const reserved = runner.store.createRun({
             agent_id: name,
             instance_uid: uid,
@@ -820,7 +824,7 @@ export class Tasks {
           this.sql(
             `INSERT INTO task_attempts(run,task,revision,agent,uid,generation,probe,queued,credential) VALUES(?,?,?,?,?,?,?,?,?)`,
           ).run(run, t.id, t.revision, name, uid, probe ? null : (g?.generation ?? null), +probe, now(), auth.tokenId ?? null);
-          dispatch = { reserved, st, channel: t.channel };
+          dispatch = { reserved, st, channel: t.channel, staffing };
           break;
         }
         case 'stop': {
@@ -1076,11 +1080,23 @@ export class Tasks {
     const states = t.base && !p.probe ? await inspectCheckouts([cwd || p.cwd, this.db.getWorkspace(t.workspace).cwd]) : new Map();
     return { states, observations: await this.reviews.observe([t], { states }) };
   }
-  dispatch(run, cwd, states) {
+  #checkStaffing(request, t, target, note, observations, run) {
+    const { objective, expected, expires, applied, risk } = request;
+    const { task } = this.read({ id: t.id, channel: t.channel, workspace: t.workspace, summary: true }, { localOwner: true }, observations);
+    if (run) requireThat(this.sql("SELECT run FROM task_events WHERE seq=? AND action='probe'").get(task.evidence_seq)?.run === run,
+      'Task evidence changed before dispatch');
+    const plan = this.runtime.runner.planWorkflow({ objective, expected, expires, action: 'draft' }, task,
+      run && { run, updated: request.updated, evidence: request.evidence });
+    const role = plan.roles.find((r) => r.wave && r.key === risk);
+    requireThat(applied && applied === plan.applied && role?.id === target && role.question === note,
+      'Use the worker and question from the applied staffing draft');
+    return { objective, expected, expires, applied, risk, role, updated: task.updated, evidence: task.evidence_seq };
+  }
+  dispatch(run, cwd, states, staffing) {
     // Serialize the durable send decision with revocations and competing writers.
     const result = this.transaction(() => {
       try {
-        return this.#reserveDispatch(run, cwd, states);
+        return this.#reserveDispatch(run, cwd, states, staffing);
       } catch (err) {
         // Preserve observed checkout on a failed base check, not a dispatch.
         if (err.status === 409 && !this.attempt(run)?.dispatched) return err;
@@ -1090,7 +1106,7 @@ export class Tasks {
     if (result instanceof Error) throw result;
     return result;
   }
-  #reserveDispatch(run, cwd, { states, observations = new Map() } = {}) {
+  #reserveDispatch(run, cwd, { states, observations = new Map() } = {}, staffing) {
     const p = this.attempt(run);
     requireThat(p && !p.dispatched && this.authorized(run, observations), 'Assignment no longer current');
     const t = this.task(p.task);
@@ -1131,6 +1147,7 @@ export class Tasks {
       ? this.sql("SELECT note FROM task_events WHERE task=? AND run=? AND action='probe'").get(t.id, run)?.note
       : undefined;
     requireThat(!p.probe || question, 'Missing probe question');
+    const role = staffing && this.#checkStaffing(staffing, t, p.agent, question, observations, run).role;
     const evidence = this.sql(
       `SELECT seq,revision,action,at,note FROM task_events WHERE task=? AND note!='' AND (action!='probe' OR run IS NOT ?) ORDER BY seq DESC LIMIT 6`,
     ).all(t.id, run);
@@ -1161,6 +1178,10 @@ export class Tasks {
       scope: t.paths,
       disposition: t.reason,
       question,
+      investigation: role?.key,
+      deliverable: role?.deliverable,
+      advisory_seconds: role?.seconds,
+      stop: role?.stop,
       prior,
       evidence: evidence.slice(0, 5),
       omissions: evidence.length > 5 ? 'Older evidence available in task history' : undefined,

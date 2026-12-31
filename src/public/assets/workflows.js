@@ -1,4 +1,5 @@
 // Workflows: ready-made teams of agents, your own versions of them, and the dialog that starts one.
+import { staffingHtml, bindStaffing } from './team-plan.js';
 import { api, showToast } from './api.js';
 import { t } from './i18n.js';
 import { iconSvg } from './icons.js';
@@ -564,12 +565,15 @@ function templateHtml(tpl) {
     + `</div>${footer('wfCancelBtn', 'wfLaunchBtn', launchLabel())}`;
 }
 
+const staffingRoom = () => ({ channel: currentRoom(), workspace: sessionId() });
+
 function builderHtml(b) {
   const text = (label, name, id, max, hint = '') => field(label, `<input id="${id}" type="text" class="field-input compact" data-wf-text="${name}" value="${esc(b[name])}" maxlength="${max}" placeholder="${esc(hint)}" autocomplete="off" />`);
   const patterns = wf.patterns.map((p) => `<button type="button" class="wf-pat-card${p.id === b.pattern ? ' active' : ''}" data-wf-pattern="${esc(p.id)}" aria-pressed="${p.id === b.pattern}"><strong>${esc(patternText(p, 'name'))}</strong><span>${esc(patternText(p, 'tagline'))}</span></button>`).join('');
   return '<div class="wf-detail-scroll">'
     + `<div class="wf-detail-head"><h3 class="wf-detail-title">${b.editingId ? t('Edit Workflow') : t('New Workflow')}</h3></div>`
     + `<div class="wf-name-row">${text(t('Name'), 'name', 'wfBName', 64, t('Release check'))}${text(t('Room name'), 'defaultChannel', 'wfBChannel', 48, t('Same as the workflow'))}</div>`
+    + staffingHtml(staffingRoom(), wf.open.has('staffing'))
     + `<h4 class="wf-section-label">${t('Pattern')}</h4><div class="wf-pattern-grid">${patterns}</div>`
     + `<div class="wf-roles-head-row"><h4 class="wf-section-label">${t('Agents')}</h4>${b.roles.length < MAX_AGENTS ? `<button type="button" class="btn-secondary btn-xs" id="wfAddRoleBtn">${iconSvg('plus')}<span>${t('Add Agent')}</span></button>` : ''}</div>`
     + `<p class="wf-flow-bar">${renderFlow()}</p>`
@@ -871,6 +875,7 @@ async function startSelected() {
     showToast(res.kickoff_seq
       ? t('Started {name} in #{room}', { name: textOf(tpl, 'name'), room: roomLabel(res.channel) })
       : t('The team is ready in #{room}. Write the task and send it.', { room: roomLabel(res.channel) }), 'success', 4000);
+    for (const notice of res.notices || []) showToast(`${notice.title}. ${notice.detail}`, 'warning', 12000);
   } catch (err) {
     showError(err?.message || t('The workflow did not start.'));
   } finally {
@@ -953,6 +958,7 @@ function bindWorkflowsDialog() {
       else openBuilder(fromPattern('sequential'));
     }
   });
+  bindStaffing(detail, staffingRoom);
   detail?.addEventListener('input', onEdit);
   detail?.addEventListener('change', onEdit);
   detail?.addEventListener('click', onDetailClick);

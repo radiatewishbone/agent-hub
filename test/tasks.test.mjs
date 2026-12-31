@@ -220,7 +220,10 @@ test('fresh tool-free challenge exposes no Hub mutation capability', async (t) =
   await until(() => tasks.attempt(run).terminal);
   assert.equal(requests.length, 1);
   assert.ok(!requests[0].tools?.length);
-  assert.match(JSON.stringify(requests[0].messages), /Check zero independently/);
+  const prompt = requests[0].messages.at(-1).content;
+  assert.match(prompt, /Check zero independently/);
+  const assignment = JSON.parse(prompt.slice(prompt.indexOf('{')));
+  for (const key of ['investigation', 'deliverable', 'stop', 'advisory_seconds']) assert.ok(!(key in assignment));
   assert.equal(get(id).owner, 'worker1');
   assert.equal(get(id).risks, 7);
   assert.equal(get(id).history.at(-1).note, 'Reproduced at zero.');

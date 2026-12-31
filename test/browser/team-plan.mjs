@@ -1,0 +1,176 @@
+import test from 'node:test';
+import assert from 'node:assert/strict';
+import { chromium, webkit } from 'playwright';
+import { probeRoom } from '../helpers/probe-room.mjs';
+import { runnerRoom, until } from '../helpers/runner-room.mjs';
+
+for (const engine of [chromium, webkit])
+  test(`${engine.name()} · keyboard staffing draft, conflict, reconnect and rollback`, async (t) => {
+    const r = await runnerRoom(4);
+    t.after(r.close);
+    r.hub.db.ensureChannel('general');
+    const browser = await engine.launch();
+    t.after(() => browser.close());
+    const page = await browser.newPage({ viewport: { width: 390, height: 844 } });
+    page.setDefaultTimeout(6000);
+    const errors = [],
+      writes = [],
+      streams = [];
+    r.hub.server.on('request', (req, res) => {
+      if (req.url.split('?')[0] === '/events') streams.push(res);
+    });
+    page.on('pageerror', (e) => errors.push(e.message));
+    page.on('request', (req) => {
+      if (req.method() === 'POST' && /workflows\/apply|workflows\/custom|api\/tasks|api\/messages/.test(req.url()))
+        writes.push(req.url());
+    });
+    await page.request.post(r.url + '/api/auth/login', { data: { token: r.token } });
+    await page.addInitScript(
+      (theme) => {
+        localStorage.setItem('ahub_workspace_mode_v1', 'full');
+        localStorage.setItem('ahub_theme', theme);
+      },
+      engine === webkit ? 'dark' : 'light',
+    );
+    await page.request.post(r.url + '/api/onboarding/dismiss', { data: {} });
+    await page.goto(r.url);
+    await page.waitForSelector('#connIndicator.conn-live', { state: 'attached' });
+    await page.fill('#msgInput', '/workflows');
+    await page.press('#msgInput', 'Escape');
+    await page.press('#msgInput', 'Enter');
+    await page.locator('#wfNewCustomBtn').press('Enter');
+    await page.fill('#wfBName', 'Original draft');
+    const panel = page.locator('.wf-planner');
+    await panel.locator(':scope > summary').press('Enter');
+    const input = (k) => panel.locator(`[data-plan-input="${k}"]`);
+    const press = (k) => panel.locator(`[data-plan-action="${k}"]`).press('Enter');
+    const status = panel.locator('[role=status]');
+    const note = panel.locator('[data-plan-note]');
+    const compare = async () => {
+      await press('preview');
+      await panel.locator('[data-plan-action=draft]').waitFor();
+    };
+    assert.equal(await panel.locator('[data-plan-report]').innerText(), '');
+    await input('criteria').fill('Round trip strings <not-markup>');
+    await input('checks').fill('Check missing bytes');
+    await input('encoding').selectOption('high');
+    await panel.getByText('Lock roles to existing handles').press('Enter');
+    await input('lock-review').fill('captain');
+    await input('budget').fill('0');
+    await press('preview');
+    await panel.getByText(/No feasible team/).waitFor();
+    await input('budget').fill('5');
+    await input('deadline').fill('300');
+    await compare();
+    await panel.getByText(/Compare modes/).press('Enter');
+    assert.ok(await panel.evaluate((el) => el.scrollWidth <= el.clientWidth + 1));
+    r.runner.memoryConcurrencyCap = 1;
+    await press('draft');
+    await status.filter({ hasText: 'Stale' }).waitFor();
+    assert.equal(await note.count(), 0);
+    await compare();
+    await press('draft');
+    await note.waitFor();
+    assert.match(await note.inputValue(), /Round trip strings <not-markup>/);
+    assert.equal(await panel.locator('not-markup').count(), 0);
+    assert.match(await note.inputValue(), /^Owner locks: review @captain$/m);
+    assert.match(await note.inputValue(), /Probe wave 1 · encoding @[\s\S]*review @captain/);
+    assert.match(await note.inputValue(), /estimated .*145s · 1 probe waves/);
+    assert.match(await note.inputValue(), /USD ceiling: 5\nDeadline: 300s/);
+    await note.fill('Keep my changes');
+    await input('mode').selectOption('economy');
+    await compare();
+    await press('decline');
+    assert.equal(await note.inputValue(), 'Keep my changes');
+    await compare();
+    await press('draft');
+    await status.filter({ hasText: 'updated' }).waitFor();
+    assert.match(await note.inputValue(), /Uncovered: encoding/);
+    await press('revert');
+    assert.equal(await note.inputValue(), 'Keep my changes');
+    await press('revert');
+    assert.match(await note.inputValue(), /Uncovered: encoding/);
+    await press('revert');
+    const n = streams.length;
+    streams.at(-1).destroy();
+    await status.filter({ hasText: 'Connection changed' }).waitFor();
+    await until(() => streams.length > n, 'reconnected stream', 6000);
+    await page.waitForSelector('#connIndicator.conn-live', { state: 'attached' });
+    await compare();
+    assert.equal(await page.inputValue('#wfBName'), 'Original draft');
+    assert.equal(await note.inputValue(), 'Keep my changes');
+    assert.equal(r.runner.store.history().length, 0);
+    assert.equal(r.runner.agents.size, 4);
+    assert.deepEqual(writes, []);
+    assert.deepEqual(errors, []);
+  });
+
+for (const engine of [chromium, webkit])
+  test(`${engine.name()} · applied probe needs a fresh, separate owner decision`, async (t) => {
+    const r = await probeRoom(t);
+    const browser = await engine.launch();
+    t.after(() => browser.close());
+    const page = await browser.newPage();
+    page.setDefaultTimeout(6000);
+    await page.request.post(r.url + '/api/auth/login', { data: { token: r.token } });
+    await page.addInitScript(() => localStorage.setItem('ahub_workspace_mode_v1', 'full'));
+    await page.request.post(r.url + '/api/onboarding/dismiss', { data: {} });
+    await page.goto(r.url);
+    await page.waitForSelector('#connIndicator.conn-live', { state: 'attached' });
+    await page.fill('#msgInput', '/workflows');
+    await page.press('#msgInput', 'Escape');
+    await page.press('#msgInput', 'Enter');
+    await page.locator('#wfNewCustomBtn').press('Enter');
+    await page.fill('#wfBName', 'Keep workflow');
+    const panel = page.locator('.wf-planner');
+    await panel.locator(':scope > summary').press('Enter');
+    const input = (k) => panel.locator(`[data-plan-input="${k}"]`);
+    const press = (k) => panel.locator(`[data-plan-action="${k}"]`).press('Enter');
+    await input('criteria').fill('Import');
+    await input('checks').fill('Duplicate');
+    await input('task').fill(r.offer.id);
+    await input('edit').uncheck();
+    await input('retry').selectOption('required');
+    await panel.getByText('Lock roles to existing handles').press('Enter');
+    await input('lock-retry').fill('worker1');
+    await press('preview');
+    await panel.locator('[data-plan-action=draft]').waitFor();
+    assert.equal(await panel.locator('[data-plan-action=probe-retry]').count(), 0);
+    await press('draft');
+    const notes = panel.locator('[data-plan-note]');
+    await notes.waitFor();
+    assert.match(await notes.inputValue(), /Required investigations: retry/);
+    assert.match(await notes.inputValue(), /^Owner locks: retry @worker1$/m);
+    assert.match(await notes.inputValue(), /Compare again for each additional question/);
+    await notes.fill('Keep notes');
+    const detail = page.locator('#tkDetail');
+    const send = detail.getByText('Send read-only probe');
+    await press('probe-retry');
+    await send.waitFor();
+    assert.match(await detail.textContent(), /retry · @worker1[\s\S]*Does duplicate delivery change the result/);
+    assert.match(await detail.textContent(), /duplicate and interruption trace[\s\S]*Advisory time box: 30s · Return evidence or blocker/);
+    page.once('dialog', (d) => d.dismiss());
+    await send.click();
+    await detail.getByText('Discard probe draft').click();
+    assert.equal(await notes.inputValue(), 'Keep notes');
+    assert.equal(await page.inputValue('#wfBName'), 'Keep workflow');
+    assert.equal(r.runner.store.history().length, 0);
+    await press('probe-retry');
+    await send.waitFor();
+    r.runner.agents.get('worker1').authPaused = true;
+    page.once('dialog', (d) => d.accept());
+    await send.click();
+    await page.locator('#tkNotice').filter({ hasText: /unavailable/ }).waitFor();
+    assert.equal(r.runner.store.history().length, 0);
+    r.runner.agents.get('worker1').authPaused = false;
+    page.once('dialog', (d) => d.accept());
+    await send.click();
+    await detail.getByText('Duplicate preserved.').waitFor();
+    assert.equal(r.requests.length, 1);
+    assert.equal(r.requests[0].model, 'worker1');
+    await page.locator('#tkClose').click();
+    await press('probe-retry');
+    await page.locator('#tkNotice').filter({ hasText: /Compare again/ }).waitFor();
+    assert.equal(await send.count(), 0);
+    assert.equal(r.runner.store.history().length, 1);
+  });

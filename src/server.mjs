@@ -712,7 +712,7 @@ async function listWorktreesToReview(repoHint, gitDir, opts, { refresh = false, 
 }
 
 function computeUiBuildHashCached(publicDir) {
-  const rels = ['index.html', 'assets/app.js', 'assets/app.css', 'assets/performance.js', 'assets/performance.css', 'assets/tasks.js', 'assets/tasks.css', 'assets/views.js', 'assets/runners.js'];
+  const rels = ['index.html', 'assets/app.js', 'assets/app.css', 'assets/performance.js', 'assets/performance.css', 'assets/tasks.js', 'assets/tasks.css', 'assets/views.js', 'assets/runners.js', 'assets/workflows.js', 'assets/team-plan.js'];
   const key = [String(VERSION), ...rels.map((rel) => statMtime(path.join(publicDir, rel), 'missing'))].join('|');
   const cached = UI_BUILD_HASH_CACHE.get(publicDir);
   if (cached && cached.key === key) return cached.hash;
