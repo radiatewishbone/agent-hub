@@ -25,12 +25,57 @@ function room(t) {
   return { db, runtime, send, read, wait, use, hub };
 }
 
+test('without a position a read gives the newest page and says that there is more before it', async (t) => {
+  const { db, send, read, wait } = room(t);
+  const seqs = Array.from({ length: 30 }, (_, i) => send(`message ${i}`).seq);
+  const page = await read();
+  assert.deepEqual(page.messages.map((m) => m.seq), seqs.slice(-20));
+  assert.equal(page.older, true);
+  assert.equal(page.has_more, false);
+  assert.deepEqual((await read({ mentions_only: true, limit: 3 })).messages.map((m) => m.seq), seqs.slice(-3));
+  assert.equal((await read({ query: 'message 1', limit: 50 })).older, undefined);
+  assert.equal((await read({ cursor: page.cursor })).older, undefined);
+  // Going back works with before_seq, and a wait goes on after what was read.
+  assert.deepEqual((await read({ before_seq: page.messages[0].seq })).messages.map((m) => m.seq), seqs.slice(0, 10));
+  db.setChannelCursor('reader', 'work', seqs[27]);
+  assert.deepEqual((await wait()).messages.map((m) => m.seq), seqs.slice(28));
+});
+
+test('an edit names the changed message and keeps the position, and a pin or a note on a message is no change', async (t) => {
+  const { db, send, read, wait } = room(t);
+  const [one, two, three] = ['one', 'two', 'three'].map((body) => send(body));
+  let { cursor } = await read();
+  db.pinMessage(one.seq, true);
+  db.patchMessageMeta(two.seq, { note: 'seen' });
+  assert.equal((await read({ cursor })).cursor, cursor);
+  db.editMessage(one.seq, { body: 'corrected' });
+  const next = send('four');
+  const page = await read({ cursor });
+  assert.deepEqual([page.changed, page.refresh, page.messages.map((m) => m.seq)], [[one.seq], undefined, [next.seq]]);
+  cursor = page.cursor;
+  assert.equal((await read({ cursor })).changed, undefined);
+  // The newest message goes: the reader hears of it and stays where they were.
+  db.deleteMessage(next.seq);
+  const gone = await read({ cursor });
+  assert.deepEqual([gone.changed, gone.count, gone.latest_seq], [[next.seq], 0, next.seq]);
+  // Something that this reader has not reached yet is no change for them.
+  const early = await read({ since_seq: one.seq, limit: 1 });
+  db.editMessage(three.seq, { body: 'three, corrected' });
+  assert.equal((await read({ cursor: early.cursor })).changed, undefined);
+  // A new name of the channel moves the position and what changed along with it.
+  db.editMessage(two.seq, { body: 'two, corrected' });
+  db.renameChannel('work', 'moved');
+  const moved = await read({ channel: 'moved', cursor: gone.cursor });
+  assert.deepEqual([moved.refresh, moved.changed, moved.count], [true, [two.seq, three.seq], 0]);
+  await assert.rejects(wait({ cursor: gone.cursor }), /unavailable/);
+});
+
 test('compact MCP pages are replayable and full evidence stays available by sequence', async (t) => {
   const { db, runtime, send, read, use } = room(t);
   const first = send('a'.repeat(600), { screenshots: [{ mime: 'image/png', image: Buffer.from('89504e470d0a1a0a', 'hex') }] });
   const second = send('next');
   const rpc = await handleMcpRpc(runtime, { jsonrpc: '2.0', id: 1, method: 'tools/call',
-    params: { name: 'hub_read', arguments: { channel: 'work', compact: true, limit: 1 } } }, 'reader', null, { boundAgent: 'reader' });
+    params: { name: 'hub_read', arguments: { channel: 'work', compact: true, since_seq: 0, limit: 1 } } }, 'reader', null, { boundAgent: 'reader' });
   const page = rpc.result.structuredContent;
   assert.deepEqual(rpc.result.content, [{ type: 'text', text: JSON.stringify(page) }]);
   assert.equal(page.messages[0].preview.length, 240);
@@ -71,11 +116,11 @@ test('filters, room, instance, membership and message revisions stay bound to a 
   assert.deepEqual((await read({ cursor })).roster.map((a) => a.id), ['reader']);
   db.setChannelMember('work', 'writer', 'reset');
   db.editMessage(one.seq, { body: 'corrected' });
-  assert.ok((await read({ cursor })).refresh);
+  assert.deepEqual((await read({ cursor })).changed, [one.seq]);
   const edited = await read();
   assert.equal(edited.messages[0].preview, 'corrected');
   db.deleteMessage(two.seq);
-  assert.ok((await read({ cursor: edited.cursor })).refresh);
+  assert.deepEqual((await read({ cursor: edited.cursor })).changed, [two.seq]);
   const previous = await read({ mentions_only: true });
   db.upsertAgent({ id: 'reader', metadata: { instance_uid: 'replacement' } });
   assert.ok((await read({ mentions_only: true, cursor: previous.cursor })).refresh);
@@ -124,15 +169,15 @@ test('cancel and timeout do not consume a late delivery or move the compact curs
   assert.equal(db.getCursor('reader'), 0);
 });
 
-test('an edit wakes a compact waiter to refresh and an interrupted reader cannot reuse prior access', async (t) => {
+test('an edit wakes a compact waiter and an interrupted reader cannot reuse prior access', async (t) => {
   const { db, use, send, read, wait } = room(t);
   const m = send('original');
   const { cursor } = await read({ mentions_only: true });
   const pending = wait({ cursor });
   await use('hub_edit', { seq: m.seq, body: 'changed' }, 'writer');
   const result = await pending;
-  assert.ok(result.refresh);
-  assert.ok(!result.cursor);
+  assert.deepEqual([result.woke, result.changed, result.count], [true, [m.seq], 0]);
+  assert.equal((await read({ mentions_only: true, cursor: result.cursor })).changed, undefined);
   const stop = new AbortController();
   const interrupted = wait({ cursor: (await read({ mentions_only: true })).cursor }, stop.signal);
   db.setChannelMember('work', 'reader', 'kick');
@@ -151,18 +196,19 @@ test('a sealed reply stays outside the page and does not advance the last visibl
   assert.equal(page.latest_seq, open.seq);
   assert.equal((await read({ cursor: page.cursor })).count, 0);
   db.db.prepare("UPDATE messages SET meta_json = json_set(meta_json, '$.blind_sealed', json('false')) WHERE seq = ?").run(sealed.seq);
-  assert.ok((await read({ cursor: page.cursor })).refresh);
-  assert.equal((await read()).latest_seq, sealed.seq);
+  assert.deepEqual((await read({ cursor: page.cursor })).messages.map((m) => m.seq), [sealed.seq]);
+  const later = send('after it');
+  assert.deepEqual((await read({ since_seq: later.seq })).messages, []);
 });
 
 
-test('older databases keep their messages and invalidate pre-edit cursors after reopening', async (t) => {
+test('older databases keep their messages and name an edit after reopening', async (t) => {
   const dir = mkTmp();
   const file = path.join(dir, 'room.sqlite');
   let db = new HubDB(file);
   t.after(() => { db.close(); rmSafe(dir); });
   const original = db.postMessage({ channel: 'work', sender: 'writer', body: 'a'.repeat(239) + '🌞' });
-  db.db.exec('DROP TRIGGER channel_read_update; DROP TRIGGER channel_read_delete; ALTER TABLE channel_stats DROP COLUMN read_revision');
+  db.db.exec('DROP TRIGGER channel_read_update; DROP TABLE message_changes');
   db.close();
   db = new HubDB(file);
   const read = (cursor) => executeTool({ db, config: {} }, 'hub_read', { channel: 'work', compact: true, cursor }, 'reader');
@@ -174,7 +220,7 @@ test('older databases keep their messages and invalidate pre-edit cursors after 
   db.editMessage(original.seq, { body: 'revised' });
   db.close();
   db = new HubDB(file);
-  assert.equal((await read(page.cursor)).refresh, true);
+  assert.deepEqual((await read(page.cursor)).changed, [original.seq]);
   assert.equal((await read()).messages[0].preview, 'revised');
 });
 
@@ -186,14 +232,14 @@ test('compact mention limits count only eligible broadcasts and explicit mention
   send('@all b');
   const direct = send('@third c');
   const filter = { mentions_for: 'third' };
-  const small = await read({ ...filter, limit: 1 });
+  const small = await read({ ...filter, since_seq: 0, limit: 1 });
   assert.deepEqual(small.messages.map((m) => m.seq), [direct.seq]);
   assert.deepEqual(small, await read({ ...filter, limit: 10 }));
   assert.equal(small.has_more, false);
   send('@all d');
   send('@all e');
   const mixed = send('@all @third f');
-  const first = await read({ ...filter, limit: 1 });
+  const first = await read({ ...filter, since_seq: 0, limit: 1 });
   assert.equal(first.has_more, true);
   assert.equal(first.latest_seq, direct.seq);
   const next = await read({ ...filter, limit: 1, cursor: first.cursor });
@@ -255,7 +301,7 @@ test('compact MCP reads and waits return one bounded body per row and bind the c
   assert.deepEqual(event.messages, [{ seq: next.seq, body: prefix, truncated: true }]);
   assert.equal((await use('hub_thread', { seq: next.seq })).root.body, next.body);
   db.editMessage(first.seq, { body: 'revised' });
-  assert.ok((await rpc('hub_read', event.cursor)).refresh);
+  assert.deepEqual((await rpc('hub_read', event.cursor)).changed, [first.seq]);
   assert.equal(db.getChannelCursor('reader', 'work'), 0);
   assert.equal(db.getCursor('reader'), 0);
 });
@@ -280,13 +326,13 @@ test('projected MCP pages keep evidence, paging and scoped resume after a failed
   const args = { mentions_only: true, fields: ['sender', 'seq'], limit: 1 };
   const first = send('a'.repeat(600)), second = send('second');
   const rpc = await handleMcpRpc(runtime, { jsonrpc: '2.0', id: 1, method: 'tools/call',
-    params: { name: 'hub_read', arguments: { channel: 'work', compact: true, ...args } } }, 'reader', null, { boundAgent: 'reader' });
+    params: { name: 'hub_read', arguments: { channel: 'work', compact: true, since_seq: 0, ...args } } }, 'reader', null, { boundAgent: 'reader' });
   const page = rpc.result.structuredContent;
   assert.deepEqual(page.messages, [{ seq: first.seq, sender: 'writer' }]);
   assert.deepEqual(rpc.result.content, [{ type: 'text', text: JSON.stringify(page) }]);
   assert.equal(page.has_more, true);
   assert.equal((await use('hub_thread', { seq: first.seq })).root.body, first.body);
-  assert.deepEqual((await read({ fields: ['preview'], limit: 1 })).messages,
+  assert.deepEqual((await read({ fields: ['preview'], since_seq: 0, limit: 1 })).messages,
     [{ seq: first.seq, preview: first.body.slice(0, 240), truncated: true }]);
   const resume = { ...args, cursor: page.cursor };
   await assert.rejects(read({ ...resume, agent: 'writer' }), /Scoped token/);
@@ -368,8 +414,10 @@ test('a scoped consumer acknowledges only a page offered to it, independently ac
   assert.equal(db.getChannelCursor('reader', 'work'), 0);
   assert.equal(db.getCursor('reader'), 0);
   db.editMessage(one.seq, { body: 'amended' });
-  assert.ok((await read()).refresh);
-  assert.equal((await read()).messages[0].preview, 'amended');
+  const amended = await read();
+  assert.deepEqual([amended.changed, amended.count], [[one.seq], 0]);
+  assert.deepEqual(await read(), amended, 'named again until the page is processed');
+  assert.equal((await read({ cursor: amended.cursor })).changed, undefined);
 });
 
 test('consumer waits recheck access at delivery and never advance an unconfirmed page', async t => {
@@ -442,8 +490,8 @@ test('consumer conflicts, interrupted replies and failed writes cannot skip a de
   assert.ok((await waiting).aborted);
   const late = send('still required');
   assert.deepEqual((await read()).messages.map(m => m.seq), [late.seq]);
-  assert.ok((await read({ fields: ['seq'] })).refresh);
-  assert.deepEqual((await read({ fields: ['seq'] })).messages, [a, b, c, late].map(({ seq }) => ({ seq })));
+  const other = await read({ fields: ['seq'] });
+  assert.deepEqual([other.refresh, other.messages], [true, [{ seq: late.seq }]], 'other fields go on from the same place');
   db.revokeParticipantToken(id);
   assert.equal(db.db.prepare('SELECT COUNT(*) n FROM compact_pages').get().n, 0);
 });

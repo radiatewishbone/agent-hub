@@ -723,7 +723,10 @@ export class HubDB {
       END;
       CREATE TRIGGER IF NOT EXISTS compact_pages_remove AFTER DELETE ON channels BEGIN
         DELETE FROM compact_pages WHERE channel = OLD.name;
+        DELETE FROM message_changes WHERE channel = OLD.name;
       END;
+      CREATE TABLE IF NOT EXISTS message_changes (revision INTEGER PRIMARY KEY AUTOINCREMENT, seq INTEGER NOT NULL UNIQUE, channel TEXT NOT NULL);
+      CREATE INDEX IF NOT EXISTS idx_message_changes ON message_changes(channel);
       CREATE TABLE IF NOT EXISTS shared_secrets (
         name TEXT PRIMARY KEY, description ${T_STR}, allowed_agents_json ${T_ARR},
         created_by TEXT NOT NULL DEFAULT 'human', created_at TEXT NOT NULL, updated_at TEXT NOT NULL,
@@ -810,14 +813,13 @@ export class HubDB {
         WHERE NEW.deleted_at IS NULL ${CHANNEL_STATS_UPSERT_SQL}
       END;
     `);
-    // Appends page forward. A change behind a reader's cursor requires a fresh snapshot.
-    this.addColumnIfMissing('channel_stats', 'read_revision', T_INT0);
+    // Remembers which messages read differently now, so that a reader who is past them can be told. A pin is no such change.
     this.db.exec(`
-      CREATE TRIGGER IF NOT EXISTS channel_read_update AFTER UPDATE ON messages BEGIN
-        UPDATE channel_stats SET read_revision = read_revision + 1 WHERE channel IN (OLD.channel, NEW.channel);
-      END;
-      CREATE TRIGGER IF NOT EXISTS channel_read_delete AFTER DELETE ON messages BEGIN
-        UPDATE channel_stats SET read_revision = read_revision + 1 WHERE channel = OLD.channel;
+      CREATE TRIGGER IF NOT EXISTS channel_read_update AFTER UPDATE OF body, deleted_at, meta_json ON messages
+      WHEN OLD.body IS NOT NEW.body OR OLD.deleted_at IS NOT NEW.deleted_at
+        OR ${blindVisibleSql('OLD')} IS NOT ${blindVisibleSql('NEW')}
+      BEGIN
+        INSERT OR REPLACE INTO message_changes (seq, channel) VALUES (NEW.seq, NEW.channel);
       END;
     `);
     if (hasMessages && !this.db.prepare('SELECT 1 FROM channel_stats LIMIT 1').get()) {
@@ -1973,7 +1975,7 @@ export class HubDB {
       this._stmt('UPDATE channels SET merged_into = ? WHERE merged_into = ?').run(b, a);
       this._stmt('UPDATE messages SET channel = ? WHERE channel = ?').run(b, a);
       this._stmt('UPDATE channel_cursors SET channel = ? WHERE channel = ?').run(b, a);
-      for (const t of ['channel_members', 'channel_worktrees', 'channel_origins', 'pending_relays', 'runner_runs', 'automations', 'outside_places', 'outside_threads']) {
+      for (const t of ['channel_members', 'channel_worktrees', 'channel_origins', 'pending_relays', 'runner_runs', 'automations', 'outside_places', 'outside_threads', 'compact_pages', 'message_changes']) {
         if (this.hasTable(t)) this._stmt(`UPDATE ${t} SET channel = ? WHERE channel = ?`).run(b, a);
       }
       if (this.hasTable('agent_memory')) this._stmt("UPDATE agent_memory SET channel = ? WHERE scope = 'room' AND channel = ?").run(b, a);
@@ -3572,9 +3574,7 @@ export class HubDB {
       }
       const processed = cursor ?? old?.processed ?? null;
       const page = select(processed);
-      if (page.refresh) {
-        this._stmt('DELETE FROM compact_pages WHERE reader=? AND channel=?').run(reader, channel);
-      } else if (processed !== old?.processed || page.cursor !== old?.offered) {
+      if (processed !== old?.processed || page.cursor !== old?.offered) {
         this._stmt('INSERT OR REPLACE INTO compact_pages (reader, channel, processed, offered) VALUES (?,?,?,?)')
           .run(reader, channel, processed, page.cursor);
       }
@@ -3583,7 +3583,13 @@ export class HubDB {
   }
 
   channelReadRevision(channel) {
-    return this._stmt('SELECT read_revision FROM channel_stats WHERE channel = ?').get(channel)?.read_revision || 0;
+    return this._stmt('SELECT MAX(revision) n FROM message_changes WHERE channel = ?').get(channel).n || 0;
+  }
+
+  /** The newest 50 messages up to `seq` that read differently since `revision`. What is still sealed for this reader is not named. */
+  changedMessages(channel, revision, seq, viewer) {
+    return this._stmt('SELECT m.* FROM message_changes c JOIN messages m ON m.seq = c.seq WHERE c.channel = ? AND c.revision > ? AND c.seq <= ? ORDER BY c.seq DESC LIMIT 50')
+      .all(channel, revision, seq).map((r) => this.hydrateMessage(r)).filter((m) => !this.isMessageHiddenForViewer(m, viewer)).map((m) => m.seq).reverse();
   }
 
   getChannelCursor(agentId, channel) {

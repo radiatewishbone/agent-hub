@@ -2,7 +2,6 @@ import { createHash } from 'node:crypto';
 import { statusError } from './db.mjs';
 
 const digest = (value) => createHash('sha256').update(JSON.stringify(value)).digest('base64url').slice(0, 22);
-const refresh = () => ({ refresh: true, messages: [], count: 0, has_more: false });
 const filters = ['sender', 'kind', 'pinned', 'query', 'before_seq', 'reply_to', 'mentions_for'];
 
 export const COMPACT_FIELDS = ['seq', 'sender', 'kind', 'reply_to', 'preview', 'body', 'truncated', 'screenshots'];
@@ -49,18 +48,6 @@ function selectPage(db, args, me, channel, waiting, reader) {
   const fields = projection(args.fields);
   const targeted = waiting ? args.mentions_only !== false : args.mentions_only === true;
   const where = Object.fromEntries(filters.map((key) => [key, args[key] ?? null]));
-  const parts = args.cursor == null ? [] : String(args.cursor).split('.');
-  const since = parts.length ? Number(parts[0]) : (args.since_seq ?? 0);
-  if (!Number.isSafeInteger(since) || since < 0) return refresh();
-  const anchor = since ? db.getMessage(since) : null;
-  if (since && (!anchor || anchor.channel !== channel || anchor.deleted_at || db.isMessageHiddenForViewer(anchor, me))) return refresh();
-
-  const scope = [channel, room.workspace_id, room.created_at, db.channelReadRevision(channel), me, db.currentInstanceUid(me), targeted, where];
-  if (fields) scope.push(fields);
-  if (reader) scope.push(reader);
-  const cursor = (seq, id, roster) => `${seq}.${digest([scope, seq, id, roster])}.${roster}`;
-  if (parts.length && (parts.length !== 3 || args.cursor !== cursor(since, anchor?.id, parts[2]))) return refresh();
-
   const members = db.getChannelRoster(channel);
   const agents = db.listAgents().filter((a) => db.isAgentAllowedInChannel(channel, a.id, { roster: members }));
   const roster = agents.map((a) => ({ id: a.id, role: a.role, member: members.members.includes(a.id) }));
@@ -68,13 +55,32 @@ function selectPage(db, args, me, channel, waiting, reader) {
   const withBody = fields?.includes('body');
   const textLimit = withBody ? 2000 : 240;
   const limit = Math.min(withBody ? 20 : 50, Math.max(1, Number.isSafeInteger(args.limit) ? args.limit : 20));
-  const page = db.readMessages({
-    ...where, channel, viewer: me, since_seq: since, limit: limit + 1,
+  const select = {
+    ...where, channel, viewer: me, limit: limit + 1,
     // Filter broadcasts before LIMIT so they cannot displace the next eligible row or its lookahead.
     include_broadcast_mentions: !where.mentions_for ||
       db.isAgentAllowedInChannel(channel, where.mentions_for, { isBroadcastAll: true, roster: members }),
     exclude_sender: waiting || targeted ? me : null, delivered_for: targeted ? me : null,
-  });
+  };
+  // Without a position a wait goes on after the read mark, and a read gives the newest page.
+  const parts = args.cursor == null ? [] : String(args.cursor).split('.');
+  let since = parts.length ? Number(parts[0]) : (args.since_seq ?? (waiting ? db.getChannelCursor(me, channel) : null));
+  let older = false;
+  if (!Number.isSafeInteger(since) || since < 0) {
+    const newest = db.readMessages(select);
+    older = newest.length > limit;
+    since = older ? newest[0].seq : 0;
+  }
+  since = Math.min(since, db.getLatestSeq());
+  const revision = db.channelReadRevision(channel);
+  const scope = [channel, room.workspace_id, room.created_at, me, db.currentInstanceUid(me), targeted, where];
+  if (fields) scope.push(fields);
+  if (reader) scope.push(reader);
+  const cursor = (seq, roster, rev) => `${seq}.${digest([scope, seq, roster, rev])}.${roster}.${rev}`;
+  // A cursor from other options or another instance still says how far this reader was.
+  const refresh = parts.length > 0 && args.cursor !== cursor(since, parts[2], Number(parts[3]));
+  const changed = parts.length ? db.changedMessages(channel, Number(parts[3]) || 0, since, me) : [];
+  const page = db.readMessages({ ...select, since_seq: since });
   const messages = page.slice(0, limit).map(({ seq, sender, kind, body, reply_to, meta }) => ({
     seq, sender, kind, ...(reply_to ? { reply_to } : {}),
     [withBody ? 'body' : 'preview']: body.slice(0, textLimit).replace(/[\uD800-\uDBFF]$/, ''), truncated: body.length > textLimit,
@@ -85,26 +91,25 @@ function selectPage(db, args, me, channel, waiting, reader) {
       for (const key of Object.keys(message)) if (!fields.includes(key)) delete message[key];
     }
   }
-  const last = messages.length ? page[messages.length - 1] : anchor;
-  const latest = last?.seq ?? 0;
+  const latest = messages.length ? page[messages.length - 1].seq : since;
   return {
-    you: me, latest_seq: latest, cursor: cursor(latest, last?.id, rosterId), has_more: page.length > limit,
-    ...(parts[2] !== rosterId ? { roster, restricted: members.restricted } : {}),
+    you: me, latest_seq: latest, cursor: cursor(latest, rosterId, revision), has_more: page.length > limit,
+    ...(older ? { older } : {}), ...(refresh ? { refresh } : {}), ...(changed.length ? { changed } : {}),
+    ...(refresh || parts[2] !== rosterId ? { roster, restricted: members.restricted } : {}),
     count: messages.length, messages,
   };
 }
 
 export async function compactWait(ctx, args, me, channel, timeoutMs) {
   const page = compactPage(ctx, args, me, channel, true);
-  if (page.refresh || page.count || ((args.cursor || args.resume) && page.roster)) return { ...page, woke: !page.refresh };
+  if (page.count || page.refresh || page.changed || ((args.cursor || args.resume) && page.roster)) return { ...page, woke: true };
   const event = await ctx.waitForMessages({
     agent: me, channel, since_seq: page.latest_seq, mentions_only: args.mentions_only !== false,
     readRevision: ctx.db.channelReadRevision(channel), timeoutMs, signal: ctx.signal,
   });
   // Recheck the current scope and page rather than forwarding the wake-up payload.
   const next = compactPage(ctx, { ...args, since_seq: undefined, cursor: page.cursor }, me, channel, true);
-  if (next.refresh || event.removed) return { ...refresh(), woke: false };
   if (event.aborted) return { ...page, aborted: true, woke: false };
-  const woke = Boolean(next.count || next.roster);
+  const woke = Boolean(next.count || next.roster || next.changed);
   return { ...page, ...next, woke, timeout: !woke && Boolean(event.timeout) };
 }

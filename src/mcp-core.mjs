@@ -198,12 +198,12 @@ const SESSION_IDENTITY = objSchema({
 const IDENTITY_NOTICE = objSchema({ message: T.str, suggested_handle: T.str });
 const IDENTITY_OUT = { session_identity: SESSION_IDENTITY, identity_notice: IDENTITY_NOTICE };
 const COMPACT_INPUT = {
-  compact: boolProp('One room, short previews, no read mark. Fetch originals with hub_thread.'),
-  fields: { ...arrProp('Always includes seq. Choose preview (240) or body (2000). Both include truncated.', enumProp(COMPACT_FIELDS)), minItems: 1, uniqueItems: true },
-  cursor: strProp('Last processed compact page. On refresh, restart without a cursor.'),
-  resume: boolProp('Scoped token only. Save a processed cursor per room. Defaults to mentions.'),
+  compact: boolProp('Cheapest way to catch up: short previews of one channel, no read mark. Full text: hub_thread.'),
+  fields: { ...arrProp('preview has 240 characters, body 2000.', enumProp(COMPACT_FIELDS)), minItems: 1, uniqueItems: true },
+  cursor: strProp('From your last compact page. changed names older messages that were edited.'),
+  resume: boolProp('Own token only: the room keeps your cursor.'),
 };
-const COMPACT_OUTPUT = 'cursor refresh:bool roster:arr restricted:bool';
+const COMPACT_OUTPUT = 'cursor older:bool changed:arr refresh:bool roster:arr restricted:bool';
 const COMPUTER_OUT = 'ok:bool approved:bool action audit_hash status reason';
 
 // An AI reads every word of this list before its first answer. Say what a tool does and when to use it, once.
@@ -330,10 +330,10 @@ export const MCP_TOOLS = [
       kind: enumProp(['chat', 'handoff', 'status', 'alert', 'decision', 'proposal', 'bus-import']),
       pinned: boolProp('Only pinned messages.'),
       query: strProp('Search words.'),
-      limit: intProp('Default 30, max 200. Compact: default 20, max 50 (20 with body).'),
+      limit: intProp('Default 30, max 200. Compact: 20, max 50.'),
       mark_read: boolProp('false: leave them unread.'),
       ...COMPACT_INPUT,
-      mentions_only: boolProp('Compact only: deliveries to you, as in hub_wait.'),
+      mentions_only: boolProp('Compact: only what is for you.'),
     },
     'latest_seq:int you:strNull count:int has_more:bool messages:arr ' + COMPACT_OUTPUT,
   ),
@@ -388,12 +388,12 @@ export const MCP_TOOLS = [
     'Wait for the next message to you, without asking again and again. Costs nothing while it waits.',
     {
       agent: AGENT_DEFAULT,
-      since_seq: intProp('After this number. Default: your read mark, or zero for compact.'),
+      since_seq: intProp('Only messages after this number (default: what you have read).'),
       channel: strProp('Only this channel.'),
       mentions_only: boolProp('false: any message, not only those that mention you.'),
       timeout_seconds: intProp('Default 60, max 120.'),
       ...COMPACT_INPUT,
-      limit: intProp('Compact only: default 20, max 50 (20 with body).'),
+      limit: intProp('Compact: default 20, max 50.'),
     },
     'woke:bool you:strNull timeout:bool aborted:bool latest_seq:int messages:arr count:int has_more:bool ' + COMPACT_OUTPUT,
   ),
