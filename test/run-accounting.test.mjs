@@ -14,7 +14,7 @@ import { OpenAICompatSession } from '../src/runners/adapters/openai-compat.mjs';
 import { executeTool } from '../src/mcp-core.mjs';
 
 async function setup(t, snapshot) {
-  const r = await runnerRoom(snapshot ? 0 : 6, true, null, snapshot);
+  const r = await runnerRoom(snapshot ? 0 : 6, true, null, { snapshot });
   t.after(r.close);
   const login = await fetch(r.url + '/api/auth/login', {
     method: 'POST',

@@ -4773,9 +4773,10 @@ function createOwnedHubServer(options, config, roomLock) {
     'POST /api/worktrees/prune': withOwner(ownerApi('Pruning git worktrees'), async (c) => {
       const body = await readOptionalJson(c.req);
       const wsId = body.workspace_id || body.workspace || '';
-      const result = await pruneCleanWorktrees(resolveWorktreeRepoRoot(wsId), {
+      const root = resolveWorktreeRepoRoot(wsId);
+      const result = await db.withTaskIntegration(wsId,root,guard=>pruneCleanWorktrees(root, { guard,
         ...worktreeOpts(), maxAgeMs: Number(body.maxAgeMs ?? body.max_age_ms ?? 0) || 0,
-      });
+      }));
       broadcastEvent('worktrees_updated', {
         action: 'pruned', workspace_id: wsId || 'default', pruned: result.pruned.length, ids: result.pruned.map((wt) => wt.id),
       });
@@ -5419,7 +5420,7 @@ function createOwnedHubServer(options, config, roomLock) {
 
     'GET /api/tasks': c => {
       if (!c.boundAgent) c.requireLocalOwner(c.req,'Local owner required');
-      return runtime.tasks.read(Object.fromEntries(c.sp),c.boundAgent ? c.authCtx : {localOwner:true});
+      return runtime.tasks.readWithEvidence(Object.fromEntries(c.sp),c.boundAgent ? c.authCtx : {localOwner:true});
     },
     'POST /api/tasks': async c => {
       if (!c.boundAgent) c.requireLocalOwner(c.req,'Local owner required');
@@ -5428,7 +5429,7 @@ function createOwnedHubServer(options, config, roomLock) {
       try { return await runtime.tasks.command(body,auth); }
       catch (err) {
         if (err.status!==409) throw err;
-        const current=body.id ? runtime.tasks.read(body,auth).task : undefined;
+        const current=body.id ? (await runtime.tasks.readWithEvidence(body,auth)).task : undefined;
         return c.json(409,{ok:false,error:err.message,origin:'tasks',current});
       }
     },
@@ -5759,7 +5760,11 @@ function createOwnedHubServer(options, config, roomLock) {
           expected_head: body.expected_head, expected_base: body.expected_base,
         },
         { ...worktreeOpts(), guard },
-      ));
+      ),(task,merge)=>{
+        c.requireLocalOwner(c.req,'Protected integration requires local owner');
+        return runtime.tasks.reviews.authorizeMerge(task,merge);
+      });
+      runtime.tasks.notify();
       if (!result.ok && result.conflict) {
         return c.json(409, {
           ok: false, conflict: true, id: result.id, branch: result.branch, base_branch: result.base_branch, error: result.error,

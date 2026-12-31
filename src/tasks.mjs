@@ -1,5 +1,6 @@
 // Task commands serialize on the same writer as RunnerStore. The durable run
 // reservation is the outbox. Only its creator may put it on an in-memory queue.
+import { Reviews, reviewText } from './reviews.mjs';
 import { createHash, randomUUID } from 'node:crypto';
 import { inspectCheckouts } from './task-checkout.mjs';
 import path from 'node:path';
@@ -48,6 +49,7 @@ export class Tasks {
   constructor(runtime) {
     this.runtime = runtime;
     this.db = runtime.db;
+    this.reviews = new Reviews(this);
   }
   sql(q) {
     return this.db._stmt(q);
@@ -79,8 +81,94 @@ export class Tasks {
   pending(id) {
     return this.sql('SELECT * FROM task_attempts WHERE task=? AND terminal IS NULL AND reconciled IS NULL').all(id);
   }
+  // A protected edge pins the reviewed completion, not the parent's mutable
+  // status. An ordinary intermediate carries that lineage through its inputs.
+  input(parent) {
+    if (parent.status !== 'completed' || (!parent.review && !Object.keys(parent.inputs || {}).length)) return null;
+    return hash(JSON.stringify([parent.id, parent.revision, parent.artifact, parent.clearance, parent.inputs]));
+  }
+  // One bounded traversal. Memoization belongs only to this observation, never
+  // another decision. Do not load histories or recurse via review detail.
+  prerequisites(t, { integrating = false, checks = new Map(), observations, preparing = false, references } = {}) {
+    if (!t.dependencies.length) return { blocked: [] };
+    const nodes = new Map([[t.id, t]]),
+      stack = [t],
+      visiting = new Set(),
+      results = new Map();
+    const failed = {
+      blocked: t.dependencies,
+      dependency_issue: 'Prerequisite unavailable or graph too large. Inspect and revise dependencies.',
+    };
+    while (stack.length) {
+      const node = stack.at(-1);
+      if (results.has(node.id)) {
+        stack.pop();
+        continue;
+      }
+      if (!visiting.has(node.id)) {
+        visiting.add(node.id);
+        for (const id of node.dependencies) {
+          if (visiting.has(id)) return failed;
+          if (!nodes.has(id)) {
+            if (nodes.size > 128) return failed;
+            const parent = this.task(id);
+            if (!parent || parent.workspace !== t.workspace || parent.channel !== t.channel) return failed;
+            nodes.set(id, parent);
+          }
+          if (!results.has(id)) stack.push(nodes.get(id));
+        }
+        continue;
+      }
+      const blocked = [];
+      let issue;
+      for (const id of node.dependencies) {
+        const parent = nodes.get(id),
+          inherited = results.get(id);
+        const pin = node.inputs?.[id],
+          expected = this.input(parent);
+        if (parent.status !== 'completed' || inherited.blocked.length) {
+          blocked.push(id);
+          if (parent.review || pin || inherited.dependency_issue)
+            issue = 'Review pending or withdrawn. Inspect prerequisites first.';
+        } else if (expected && !parent.review && (parent.risks || this.pending(id).length || this.grant(id))) {
+          // A finding can arrive after manual completion. It suspends use,
+          // not the immutable binding: resolution alone cannot repin an edge.
+          blocked.push(id);
+          issue = 'Reviewed input has outstanding findings or work. Inspect and resolve the prerequisite first.';
+        } else if ((pin || expected) && pin !== expected) {
+          blocked.push(id);
+          issue = 'Reviewed input changed or missing. Inspect, then supersede or reopen this task and accept again.';
+        } else {
+          if (parent.review && !checks.has(id))
+            checks.set(id, this.reviews.consumable(parent, integrating, observations, preparing));
+          if (parent.review && !checks.get(id)) {
+            blocked.push(id);
+            issue =
+              'Review no longer valid. Check authority, findings and exact Git state. Restore unchanged evidence or reassess.';
+          }
+        }
+      }
+      if (references && node !== t && this.input(node)) {
+        const review = node.review ? this.reviews.load(node).d : null;
+        references.push({
+          id: node.id,
+          revision: node.revision,
+          inputs: node.inputs,
+          evidence_seq: this.sql('SELECT changed FROM tasks WHERE id=?').get(node.id).changed,
+          artifact: node.artifact,
+          candidate: review?.manifest.candidate,
+          checks: review?.receipt_digest,
+          integration: review?.integrated ? 'historical only' : undefined,
+        });
+      }
+      results.set(node.id, issue ? { blocked, dependency_issue: issue } : { blocked });
+      visiting.delete(node.id);
+      stack.pop();
+    }
+    return results.get(t.id);
+  }
   blocked(t) {
-    return t.dependencies.filter((id) => this.task(id)?.status !== 'completed');
+    return this.prerequisites(t).blocked;
   }
   member(name, t) {
     if (!name) return null;
@@ -158,20 +246,29 @@ export class Tasks {
       lastInsertRowid,
     );
   }
-  // Keep downstream deadlines and submissions tied to the prerequisite the worker saw.
+  dependents(t) {
+    return this.sql(
+      `SELECT doc FROM tasks WHERE workspace=? AND channel=? AND EXISTS
+      (SELECT 1 FROM json_each(tasks.doc,'$.dependencies') WHERE value=?)`,
+    ).all(t.workspace, t.channel, t.id);
+  }
+  // Only advance existing direct, open board rows. Changes in review evidence
+  // propagate on read, without writing synthetic history into completed work.
   invalidateDependents(t) {
-    for (const row of this.sql('SELECT doc FROM tasks WHERE workspace=? AND channel=?').all(t.workspace, t.channel)) {
+    const pin = this.input(t);
+    for (const row of this.dependents(t)) {
       const child = JSON.parse(row.doc);
-      if (child.dependencies.includes(t.id)) {
-        // A replacement prerequisite must not let a delayed submission or
-        // verification succeed against work that was never checked.
-        if (t.status === 'offered' && child.owner && live(child)) {
-          child.revision++;
-          if (child.status === 'submitted') child.status = 'accepted';
-        }
-        const actor = { name: 'system', uid: 'system' };
-        this.event(child, actor, 'prerequisite ' + t.status, { note: t.id });
+      if (!live(child)) continue;
+      // Pin the first result for an outstanding offer atomically. Never
+      // upgrade legacy docs or rebind existing or already accepted work.
+      if (pin && child.status === 'offered' && child.inputs) child.inputs[t.id] ??= pin;
+      // A replacement prerequisite must not let a delayed submission or
+      // verification succeed against work that was never checked.
+      if (t.status === 'offered' && child.owner && live(child)) {
+        child.revision++;
+        if (child.status === 'submitted') child.status = 'accepted';
       }
+      this.event(child, { name: 'system', uid: 'system' }, 'prerequisite ' + t.status, { note: t.id });
     }
   }
   available(t, name, uid) {
@@ -188,9 +285,10 @@ export class Tasks {
       this.member(name, t) === uid
     );
   }
-  view(t, detail = false) {
+  view(t, detail = false, args, checks, observations) {
     const grant = this.grant(t.id),
-      blocked = this.blocked(t);
+      prerequisites = this.prerequisites(t, { checks, observations }),
+      { blocked } = prerequisites;
     const current = !!t.owner && t.uid === this.member(t.owner, t);
     const expired = !!grant && grant.expires <= Date.now();
     const allowed =
@@ -208,7 +306,7 @@ export class Tasks {
     const result = {
       ...t,
       current,
-      blocked,
+      ...prerequisites,
       pending_stop,
       recovery: pending.some((p) => !!p.outcome),
       attention_for: t.risks && live(t) && current ? t.owner : this.db.defaultHuman,
@@ -226,34 +324,74 @@ export class Tasks {
           }
         : null,
     };
+    delete result.clearance;
     if (detail) {
-      result.can_assign = t.status === 'offered' && this.available(t, t.target, t.target_uid);
+      result.can_assign = !t.review && t.status === 'offered' && this.available(t, t.target, t.target_uid);
       result.can_start = this.available(t, t.owner, t.uid);
       result.can_extend =
         !!grant?.credential && current && !grant.held && !expired && !this.db.getAgent(t.owner)?.metadata?.managed;
-      result.history = this.sql(
-        'SELECT seq,revision,actor,uid,action,at,note,run,specification FROM task_events WHERE task=? ORDER BY seq',
-      ).all(t.id);
+      if (t.review) result.review_detail = this.reviews.detail(t, args, blocked, observations);
+      result.history = t.review
+        ? this.sql(
+            'SELECT seq,revision,actor,uid,action,at,note,run,specification FROM task_events WHERE task=? ORDER BY seq DESC LIMIT 50',
+          )
+            .all(t.id)
+            .reverse()
+        : this.sql(
+            'SELECT seq,revision,actor,uid,action,at,note,run,specification FROM task_events WHERE task=? ORDER BY seq',
+          ).all(t.id);
       for (const event of result.history) {
         if (event.specification) event.specification = JSON.parse(event.specification);
         else delete event.specification;
       }
       result.attempts = this.sql(
         `SELECT a.run,agent,a.uid,revision,generation,probe,queued,dispatched,terminal,a.outcome,checkout,inspected,reconciled,
-        s.requested,s.acknowledged,s.effective,s.outcome AS stop FROM task_attempts a LEFT JOIN run_stops s ON s.run=a.run WHERE task=? ORDER BY a.rowid`,
+        s.requested,s.acknowledged,s.effective,s.outcome AS stop FROM task_attempts a LEFT JOIN run_stops s ON s.run=a.run WHERE task=? ORDER BY a.rowid ${t.review ? 'DESC LIMIT 20' : ''}`,
       ).all(t.id);
+      if (t.review) result.attempts.reverse();
     }
     return result;
   }
-  read(args, auth) {
+  page(args) {
+    return this.sql('SELECT doc,changed FROM tasks WHERE workspace=? AND channel=? AND changed>? ORDER BY changed LIMIT 101').all(
+      args.workspace,
+      args.channel,
+      Number(args.since) || 0,
+    );
+  }
+  async readWithEvidence(args, auth) {
     this.actor(args, auth);
-    if (args.id) return { task: this.view(this.lookup(args), true) };
-    const rows = this.sql(
-      'SELECT doc,changed FROM tasks WHERE workspace=? AND channel=? AND changed>? ORDER BY changed LIMIT 101',
-    ).all(args.workspace, args.channel, Number(args.since) || 0);
-    const page = rows.slice(0, 100);
+    const roots = args.id
+      ? [this.lookup(args)]
+      : this.page(args)
+          .slice(0, 100)
+          .map((r) => JSON.parse(r.doc));
+    const observations = await this.reviews.observe(roots);
+    return this.read(args, auth, observations);
+  }
+  read(args, auth, observations) {
+    this.actor(args, auth);
+    if (args.id) {
+      const t = this.lookup(args);
+      if (args.summary && !args.evidence) {
+        const summary = this.view(t, false, null, undefined, observations);
+        return {
+          task: {
+            ...summary,
+            evidence_seq: this.sql('SELECT changed FROM tasks WHERE id=?').get(t.id).changed,
+            review_summary: t.artifact
+              ? this.reviews.report(t, this.reviews.load(t), { blocked: summary.blocked, observations }).summary
+              : null,
+          },
+        };
+      }
+      return { task: this.view(t, true, args, undefined, observations) };
+    }
+    const rows = this.page(args);
+    const page = rows.slice(0, 100),
+      checks = new Map();
     return {
-      tasks: page.map((r) => this.view(JSON.parse(r.doc))),
+      tasks: page.map((r) => this.view(JSON.parse(r.doc), false, null, checks, observations)),
       since: page.at(-1)?.changed || Number(args.since) || 0,
       more: rows.length > 100,
     };
@@ -281,12 +419,20 @@ export class Tasks {
     this.sql('DELETE FROM task_leases WHERE task=? AND generation=?').run(t.id, g.generation);
   }
   acquire(t, credential, states) {
+    const base = this.reviews.returned(t)?.target ?? t.base;
     requireThat(!this.grant(t.id) && t.paths.length && !this.pending(t.id).length, 'Scope already held, empty or running');
     const state = states?.get(this.db.getWorkspace(t.workspace).cwd);
     requireThat(
-      state && !state.dirty && state.head === t.base,
+      state && !state.dirty && state.head === base,
       'Need a clean project at the requested full Git SHA. Inspect and supersede; no checkout changed.',
     );
+    if (t.review) {
+      const p = this.reviews.project(t);
+      requireThat(
+        p?.active && p.root === state.root && p.repo === state.common && state.ref === 'refs/heads/' + p.branch,
+        'Target changed',
+      );
+    }
     this.db.assertNoIntegration(t.workspace, state.common);
     requireThat(
       t.paths.every((file) => inScope(state.root, file, t.paths)),
@@ -341,10 +487,19 @@ export class Tasks {
       const id = todo.pop();
       requireThat(id !== t.id, 'Dependency cycle');
       if (seen.has(id)) continue;
+      requireThat(seen.size < 128, 'Limit dependency ancestry to 128 tasks');
       seen.add(id);
       todo.push(...this.lookup({ ...t, id }).dependencies);
     }
     t.dependencies = [...new Set(deps)];
+    delete t.inputs;
+    if (t.dependencies.length) {
+      t.inputs = {};
+      for (const id of t.dependencies) {
+        const pin = this.input(this.task(id));
+        if (pin) t.inputs[id] = pin;
+      }
+    }
   }
   async command(a, auth) {
     requireThat(a && typeof a === 'object' && !Array.isArray(a), 'Expected a task command', 400);
@@ -352,21 +507,58 @@ export class Tasks {
       action = a.action,
       digest = hash(JSON.stringify(a, ordered));
     requireThat(op === a.op, 'Use an opaque operation id without spaces or secrets', 400);
-    let states;
-    if (['claim', 'release', 'complete'].includes(action)) {
-      const actor = this.actor(a, auth);
-      const t = this.lookup(a);
-      const grant = this.grant(t.id);
-      const prior = this.sql('SELECT 1 FROM task_events WHERE uid=? AND op=?').get(actor.uid, op);
-      if (!prior && action === 'claim' && (t.uid === actor.uid || (actor.local && t.delegated)) && t.paths.length) {
-        const cwd = this.db.getWorkspace(t.workspace).cwd;
-        this.db.assertNoIntegration(t.workspace, this.db.taskRepo(t.workspace, cwd));
-        states = await inspectCheckouts([cwd]);
-      } else if (!prior && grant && (actor.local || actor.uid === t.uid || actor.uid === t.issuer_uid)) {
-        const dirs = this.sql('SELECT DISTINCT cwd FROM task_attempts WHERE generation=? AND cwd IS NOT NULL').all(
-          grant.generation,
+    const requester = this.actor(a, auth);
+    const prior = this.sql('SELECT 1 FROM task_events WHERE uid=? AND op=?').get(requester.uid, op);
+    let states = new Map(),
+      observations = new Map();
+    if (!prior) {
+      const task = action === 'offer' ? null : this.lookup(a);
+      const grant = task && this.grant(task.id);
+      const dirs = [];
+      if (requester.local && (a.review === true || task?.review) && ['offer', 'supersede', 'reopen'].includes(action))
+        dirs.push(this.db.getWorkspace(a.workspace).cwd);
+      if (
+        action === 'claim' &&
+        (task.uid === requester.uid || (requester.local && task.delegated && !task.review)) &&
+        task.paths.length
+      ) {
+        const cwd = this.db.getWorkspace(task.workspace).cwd;
+        this.db.assertNoIntegration(task.workspace, this.db.taskRepo(task.workspace, cwd));
+        dirs.push(cwd);
+      }
+      if (
+        grant &&
+        ['claim', 'release', 'complete'].includes(action) &&
+        (requester.local || requester.uid === task.uid || requester.uid === task.issuer_uid)
+      ) {
+        dirs.push(
+          grant.root,
+          ...this.sql('SELECT DISTINCT cwd FROM task_attempts WHERE generation=? AND cwd IS NOT NULL')
+            .all(grant.generation)
+            .map((d) => d.cwd),
         );
-        states = await inspectCheckouts([grant.root, ...dirs.map((d) => d.cwd)]);
+      }
+      if (dirs.length) states = await inspectCheckouts(dirs);
+      if (
+        task &&
+        (task.review || task.dependencies.length) &&
+        ![
+          'defect',
+          'finding',
+          'cancel',
+          'stop',
+          'block',
+          'transfer',
+          'supersede',
+          'reopen',
+          'reconcile',
+          'resolve',
+          'revise',
+          'dispose',
+          'release',
+        ].includes(action)
+      ) {
+        observations = await this.reviews.observe([task], { states, command: a, actor: requester });
       }
     }
     const stops = [];
@@ -393,7 +585,7 @@ export class Tasks {
             risks: 0,
           }
         : this.lookup(a);
-      if (!create && action !== 'finding') {
+      if (!create && !['finding', 'defect'].includes(action)) {
         requireThat(
           a.revision === t.revision && a.owner_uid === t.uid,
           `Stale assignment. Refresh: r${t.revision} ${t.status}, owner ${t.owner || 'none'}`,
@@ -403,16 +595,20 @@ export class Tasks {
       // retain supervisory authority over its replacement. The human can.
       const admin =
         actor.local ||
-        (actor.uid === t.issuer_uid &&
+        (!t.review &&
+          actor.uid === t.issuer_uid &&
           !this.sql(
             `SELECT 1 FROM task_events WHERE task=? AND ((uid=? AND action='accept') OR
             (action='assign' AND json_extract(specification,'$.target_uid')=?)) LIMIT 1`,
           ).get(t.id, actor.uid, actor.uid));
       const owner = actor.uid === t.uid && actor.name === t.owner;
-      const delegated = actor.local && t.delegated && this.member(t.owner, t) === t.uid;
+      const delegated = actor.local && !t.review && t.delegated && this.member(t.owner, t) === t.uid;
       const permitted = (ok) => requireThat(ok, 'Not permitted for this instance', 403);
       const state = (...states) => requireThat(states.includes(t.status), `Cannot ${action} while ${t.status}`);
-      const ready = () => requireThat(!this.blocked(t).length, 'Prerequisites not complete');
+      const ready = (accept = false) => {
+        const { blocked, dependency_issue } = this.prerequisites(t, { observations });
+        requireThat(!dependency_issue && (accept || !blocked.length), dependency_issue || 'Prerequisites not complete');
+      };
       const pending = this.pending(t.id),
         g = this.grant(t.id);
       const idle = () => requireThat(!pending.length, 'Attempt outstanding; stop or reconcile first');
@@ -435,8 +631,33 @@ export class Tasks {
         t.status = status;
         t.revision++;
       };
-      const note = a.note ? text(a.note) : '';
-      let run = null;
+      let note = a.note ? text(a.note) : '';
+      if (t.review || a.review === true) note = reviewText(note);
+      if (t.review) {
+        if (!['defect', 'finding'].includes(action)) this.db.assertNoIntegration(t.workspace, this.reviews.project(t).repo);
+        if (['accept-ops', 'verdict', 'complete', 'revise', 'dispose', 'defer', 'retire'].includes(action)) {
+          requireThat(
+            a.evidence_seq === this.sql('SELECT changed FROM tasks WHERE id=?').get(t.id).changed,
+            'Refresh review evidence',
+          );
+        }
+        if (['accept', 'claim'].includes(action))
+          permitted(auth.tokenId && actor.uid !== t.reviewer_uid && actor.name !== t.reviewer);
+        if (['reconcile', 'supersede', 'transfer', 'cancel', 'reopen'].includes(action)) {
+          const withdrawn = action === 'reconcile' && !pending.length ? this.reviews.withdrawExpired(t, g) : null;
+          this.reviews.invalidate(t, action + ' changed assignment or scope');
+          delete t.clearance;
+          delete t.artifact;
+          delete t.prediction;
+          if (withdrawn) t.rework = withdrawn;
+          else delete t.rework;
+          delete t.returned;
+        }
+        if (action === 'finding' && t.artifact && this.reviews.load(t).d.verdict === 'PASS')
+          this.reviews.invalidate(t, 'New finding after PASS; reassess');
+      }
+      let run = null,
+        operationalDigest;
       switch (action) {
         case 'offer':
         case 'transfer':
@@ -445,10 +666,8 @@ export class Tasks {
           permitted(admin || (action === 'transfer' && owner));
           if (action === 'reopen') {
             state('completed', 'cancelled');
-            const consumers = this.sql('SELECT doc FROM tasks WHERE channel=? AND workspace=?').all(t.channel, t.workspace);
-            for (const row of consumers) {
+            for (const row of this.dependents(t)) {
               const child = JSON.parse(row.doc);
-              if (!child.dependencies.includes(t.id)) continue;
               requireThat(
                 !this.pending(child.id).length && !this.grant(child.id) && child.status !== 'completed',
                 'Reopen, stop or release dependent tasks first',
@@ -456,10 +675,22 @@ export class Tasks {
             }
           } else if (!create) requireThat(live(t), 'Reopen first');
           if (!create) revoke();
+          if (a.review !== undefined)
+            requireThat(
+              typeof a.review === 'boolean' && (!t.review || a.review),
+              'Review must be explicit and cannot be removed',
+              400,
+            );
           if (action !== 'transfer') this.specification(t, a);
+          if (action !== 'transfer' && (t.review || a.review === true)) this.reviews.configure(t, a, actor, states);
           t.target = a.target ? text(a.target, 64) : null;
           t.target_uid = t.target ? this.member(t.target, t) : null;
           requireThat(!t.target || t.target_uid, 'Choose a current room member', 400);
+          if (t.review)
+            requireThat(
+              !t.target || (t.target_uid !== t.reviewer_uid && t.target_uid !== 'local-owner'),
+              'Choose a distinct participant author',
+            );
           t.owner = t.uid = null;
           delete t.delegated;
           t.reason = note;
@@ -467,7 +698,7 @@ export class Tasks {
           break;
         }
         case 'assign':
-          permitted(actor.local);
+          permitted(actor.local && !t.review);
           state('offered');
           idle();
           ready();
@@ -492,6 +723,7 @@ export class Tasks {
           }
           idle();
           requireThat(!g, 'Previous scope held for inspection');
+          ready(true);
           t.owner = actor.name;
           t.uid = actor.uid;
           change('accepted');
@@ -519,6 +751,11 @@ export class Tasks {
           permitted(owner || delegated);
           state('accepted', 'working', 'blocked');
           precise();
+          if (action === 'claim' && t.rework) {
+            ready();
+            this.reviews.reclaim(t, auth.tokenId, g, states, observations);
+            break;
+          }
           valid();
           if (action === 'claim') {
             ready();
@@ -530,7 +767,7 @@ export class Tasks {
             else {
               ready();
               requireThat(
-                note && pending.some((p) => p.dispatched && this.authorized(p.run)),
+                note && pending.some((p) => p.dispatched && this.authorized(p.run, observations)),
                 'Renew only during live execution with a progress note',
               );
               this.sql('UPDATE task_leases SET expires=? WHERE generation=?').run(Date.now() + duration, g.generation);
@@ -544,6 +781,10 @@ export class Tasks {
           idle();
           const name = probe ? text(a.target, 64) : t.owner;
           const uid = this.member(name, t);
+          if (probe && t.dependencies.length) {
+            requireThat(t.status !== 'offered', 'Accept prerequisites first');
+            ready();
+          }
           if (!probe) {
             state('accepted', 'working', 'blocked');
             ready();
@@ -621,6 +862,7 @@ export class Tasks {
             requireThat(run && !this.stop(run), 'Inspect a finished attempt for this revision and current scope first');
           }
           requireThat(note && (!t.paths.length || g), 'Submit evidence and retain the matching grant');
+          if (t.review) this.reviews.submit(t, a, actor, auth.tokenId, g, note, observations);
           if (g) this.sql('UPDATE task_leases SET held=1 WHERE task=?').run(t.id);
           change('submitted');
           t.reason = note;
@@ -628,9 +870,9 @@ export class Tasks {
         }
         case 'complete':
           permitted(admin);
+          ready();
           state('submitted');
           idle();
-          ready();
           precise();
           requireThat(!t.risks && note, 'Resolve findings and record verification first');
           if (t.paths.length) {
@@ -641,11 +883,31 @@ export class Tasks {
               g?.held && g.uid === t.uid && g.generation === submission?.generation,
               'Missing or changed submission grant. Reconcile and resubmit.',
             );
+          }
+          if (t.review) {
+            permitted(actor.local);
+            requireThat(t.artifact && a.artifact === t.artifact, 'Current independent clearance required');
+            const row = this.reviews.load(t);
+            requireThat(
+              this.reviews.report(t, row, { blocked: [], observations }).summary.ready,
+              'Current independent clearance required',
+            );
+            t.clearance = this.reviews.seal(row);
+          }
+          if (g) {
             requireThat(g.expires > Date.now(), 'Expired scope requires inspection');
             this.release(t, false, states);
           }
           change('completed');
           t.reason = note;
+          break;
+        case 'retire':
+          permitted(actor.local && t.review);
+          state('completed', 'cancelled');
+          idle();
+          requireThat(!g, 'Inspect and reconcile the outstanding grant first');
+          requireThat(a.confirm === true && note, 'Confirm inspection and explain why protection can end');
+          this.reviews.retire(t, a.artifact, observations);
           break;
         case 'inspect': {
           const p = this.attempt(text(a.run, 64));
@@ -700,7 +962,9 @@ export class Tasks {
           break;
         }
         default:
-          throw statusError(400, 'Unknown task action');
+          requireThat(t.review, 'Unknown task action', 400);
+          if (['review-accept', 'review-inspect', 'verdict', 'verify', 'accept-ops'].includes(action)) ready();
+          operationalDigest = this.reviews.act(t, a, actor, auth.tokenId, note, observations);
       }
       const receipt = {
         ok: true,
@@ -713,6 +977,9 @@ export class Tasks {
         generation: this.grant(t.id)?.generation ?? null,
         run,
       };
+      if (operationalDigest) receipt.operational_digest = operationalDigest;
+      if (t.artifact) receipt.artifact = t.artifact;
+      if (Object.keys(t.inputs || {}).length) receipt.inputs = t.inputs;
       this.event(t, actor, action, { op, digest, receipt, note, run });
       if (action === 'complete' || action === 'reopen') this.invalidateDependents(t);
       return receipt;
@@ -749,7 +1016,9 @@ export class Tasks {
     )
       this.notify();
   }
-  authorized(run) {
+  // Queue eligibility and presenting a question need no filesystem access.
+  // Dispatch and permission decisions always pass a fresh observation.
+  authorized(run, observations, references) {
     const p = this.attempt(run);
     if (this.stop(run)) return false;
     if (!p) return true;
@@ -774,8 +1043,9 @@ export class Tasks {
       return false;
     const config = this.runtime.runner?.agents.get(p.agent)?.config;
     if (!config?.enabled || config.uid !== p.uid || !['codex', 'openai-compat'].includes(config.provider)) return false;
+    if (this.prerequisites(t, { observations, preparing: !observations, references }).blocked.length) return false;
     if (p.probe) return config.provider === 'openai-compat';
-    if (t.status !== 'working' || t.uid !== p.uid || this.blocked(t).length) return false;
+    if (t.status !== 'working' || t.uid !== p.uid) return false;
     const g = this.grant(t.id);
     return t.paths.length
       ? !!g && g.generation === p.generation && !g.held && g.uid === p.uid && g.revision === p.revision && g.expires > Date.now()
@@ -783,16 +1053,16 @@ export class Tasks {
   }
   // A provider permission is not a general authority to write. Only named
   // file edits can be checked here. Never approve a sandbox escape for a task.
-  permits(run, tool, input, states) {
+  permits(run, tool, input, { states, observations = new Map() } = {}) {
     const p = this.attempt(run);
     if (!p) return true;
-    if (!this.authorized(run) || !p.dispatched || !p.generation || p.probe) return false;
+    if (!this.authorized(run, observations) || !p.dispatched || !p.generation || p.probe) return false;
     const g = this.grant(p.task);
     if (g.mode !== 'exclusive' || tool !== 'file_change' || input?.grantRoot) return false;
     const state = states?.get(p.cwd),
       t = this.task(p.task);
     return (
-      state?.head === t.base &&
+      (t.review ? this.reviews.matches(t, state, states?.get(this.db.getWorkspace(t.workspace).cwd)) : state?.head === t.base) &&
       state.common === g.repo &&
       Array.isArray(input.paths) &&
       input.paths.length > 0 &&
@@ -802,8 +1072,9 @@ export class Tasks {
   async inspectRun(run, cwd) {
     const p = this.attempt(run);
     const t = p && this.task(p.task);
-    if (!t?.base || p.probe || !this.authorized(run)) return new Map();
-    return inspectCheckouts([cwd || p.cwd, this.db.getWorkspace(t.workspace).cwd]);
+    if (!t || !this.authorized(run)) return {};
+    const states = t.base && !p.probe ? await inspectCheckouts([cwd || p.cwd, this.db.getWorkspace(t.workspace).cwd]) : new Map();
+    return { states, observations: await this.reviews.observe([t], { states }) };
   }
   dispatch(run, cwd, states) {
     // Serialize the durable send decision with revocations and competing writers.
@@ -819,15 +1090,15 @@ export class Tasks {
     if (result instanceof Error) throw result;
     return result;
   }
-  #reserveDispatch(run, cwd, states) {
+  #reserveDispatch(run, cwd, { states, observations = new Map() } = {}) {
     const p = this.attempt(run);
-    requireThat(p && !p.dispatched && this.authorized(run), 'Assignment no longer current');
+    requireThat(p && !p.dispatched && this.authorized(run, observations), 'Assignment no longer current');
     const t = this.task(p.task);
     if (t.base && !p.probe) {
       const state = states?.get(cwd);
       this.sql('UPDATE task_attempts SET checkout=?,cwd=? WHERE run=?').run(state?.head ?? null, cwd, run);
       requireThat(
-        state && !state.dirty && state.head === t.base,
+        state && !state.dirty && state.head === (this.reviews.returned(t)?.candidate ?? t.base),
         'Dirty, unknown or different HEAD. Inspect before superseding.',
       );
       const g = this.grant(t.id);
@@ -839,15 +1110,16 @@ export class Tasks {
             main.common === state.common &&
             state.root === realpathSync.native(cwd) &&
             !main.dirty &&
-            main.head === t.base,
+            (t.review ? this.reviews.matches(t, state, main) : main.head === t.base),
           'Project changed since claim',
         );
       }
     }
     // Bind a fresh task snapshot in the dispatch transaction. A charged or
     // ambiguous attempt is evidence to inspect, never a request to replay.
+    const references = [];
     requireThat(
-      this.authorized(run) &&
+      this.authorized(run, observations, references) &&
         !this.sql('SELECT 1 FROM runner_budget_receipts WHERE run_id=?').get(run) &&
         !this.sql('SELECT 1 FROM task_attempts WHERE task=? AND run<>? AND terminal IS NULL AND reconciled IS NULL').get(
           t.id,
@@ -881,7 +1153,11 @@ export class Tasks {
       criteria: t.criteria,
       risks: t.risks,
       dependencies: t.dependencies,
+      inputs: t.inputs,
+      references,
       requested_base: t.base,
+      checkout: t.base && !p.probe ? states.get(cwd).head : undefined,
+      returned_artifact: t.returned,
       scope: t.paths,
       disposition: t.reason,
       question,
@@ -904,19 +1180,26 @@ export class Tasks {
       prompt
     );
   }
-  finish(run, outcome, body = '', error = '', cancelled = false) {
+  // A protected ancestor may have moved on disk during a provider turn.
+  async observeCompletion(run) {
+    const attempt = this.attempt(run);
+    const task = attempt && this.task(attempt.task);
+    return task?.dependencies.length ? this.reviews.observe([task]) : new Map();
+  }
+  finish(run, outcome, body = '', error = '', cancelled = false, observations = new Map()) {
     const p = this.attempt(run),
       stop = this.stop(run);
-    if ((!p && !stop) || p?.terminal || p?.reconciled) return;
+    if ((!p && !stop) || p?.terminal) return;
     if (p?.dispatched && !p.outcome && !cancelled && outcome !== 'done')
       return this.uncertain(run, stop ? 'stop unconfirmed' : 'unknown after dispatch', [body, error].join(' '));
     this.transaction(() => {
       const latest = this.attempt(run);
-      if (latest?.terminal || latest?.reconciled) return;
+      if (latest?.terminal) return;
       // A late callback cannot clear restart quarantine. Preserve the note
-      // exactly once while leaving the attempt pending explicit reconciliation.
-      if (latest?.dispatched && latest.outcome) {
-        const note = redactSecrets([body, error].filter(Boolean).join('\n')).slice(0, 4000);
+      // exactly once, even if an operator already reconciled the attempt.
+      if (latest?.dispatched && (latest.outcome || latest.reconciled)) {
+        const t = this.task(p.task);
+        const note = (t.review ? reviewText : redactSecrets)([body, error].filter(Boolean).join('\n')).slice(0, 4000);
         if (
           note &&
           !this.sql("SELECT 1 FROM task_events WHERE task=? AND run=? AND action='late evidence' AND note=?").get(
@@ -925,13 +1208,14 @@ export class Tasks {
             note,
           )
         ) {
-          const t = this.task(p.task);
           t.risks++;
+          if (t.review && t.artifact) this.reviews.invalidate(t, 'Late evidence; reassess');
           this.event(t, { name: p.agent, uid: p.uid }, 'late evidence', { run, note });
         }
         return;
       }
-      const stale = p && !this.authorized(run);
+      if (latest?.reconciled) return;
+      const stale = p && !this.authorized(run, observations);
       if (stop) {
         const effective = cancelled || ['not_started', 'cancelled'].includes(outcome);
         this.sql(`UPDATE run_stops SET effective=?,outcome=? WHERE run=? AND effective IS NULL`).run(
@@ -942,9 +1226,17 @@ export class Tasks {
       }
       if (!p || p.terminal) return;
       const t = this.task(p.task);
-      this.sql('UPDATE task_attempts SET terminal=?,outcome=? WHERE run=?').run(now(), outcome, run);
-      const note = redactSecrets([body, error].filter(Boolean).join('\n')).slice(0, 4000);
-      if ((stale || p.probe || outcome !== 'done') && note) t.risks++;
+      this.sql('UPDATE task_attempts SET terminal=?,outcome=? WHERE run=?').run(
+        now(),
+        stale && outcome === 'done' ? 'stale' : outcome,
+        run,
+      );
+      const note = (t.review ? reviewText : redactSecrets)([body, error].filter(Boolean).join('\n')).slice(0, 4000);
+      if ((stale || p.probe || outcome !== 'done') && note) {
+        t.risks++;
+        if (t.review && t.artifact && this.reviews.load(t).d.verdict === 'PASS')
+          this.reviews.invalidate(t, 'Late evidence after PASS; reassess');
+      }
       if (p.generation && (stale || outcome !== 'done'))
         this.sql('UPDATE task_leases SET held=1 WHERE generation=?').run(p.generation);
       this.event(t, { name: p.agent, uid: p.uid }, stale ? 'late evidence' : p.probe ? 'challenge result' : outcome, {
@@ -965,7 +1257,7 @@ export class Tasks {
       t.risks++;
       this.event(t, { name: attempt.agent, uid: attempt.uid }, 'recovery required', {
         run,
-        note: redactSecrets(`${reason} ${partial}`).slice(0, 4000),
+        note: (t.review ? reviewText : redactSecrets)(`${reason} ${partial}`).slice(0, 4000),
       });
     });
     this.notify();

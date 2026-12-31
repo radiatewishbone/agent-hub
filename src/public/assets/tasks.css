@@ -139,3 +139,43 @@
     max-width: 46%;
   }
 }
+.tk-review {
+  margin: 14px 0;
+  border-block: 1px solid var(--border);
+  padding: 14px 0;
+}
+.tk-review summary,
+#tkDetail form summary {
+  cursor: pointer;
+  padding: 5px 0;
+}
+.tk-review pre {
+  white-space: pre-wrap;
+  overflow: auto;
+  max-height: 18rem;
+  font: 12px/1.5 var(--font-mono);
+}
+.tk-review pre:empty {
+  display: none;
+}
+.tk-summary,
+.tk-check {
+  display: flex;
+  gap: 6px 14px;
+  flex-wrap: wrap;
+  justify-content: space-between;
+  padding: 6px 0;
+}
+.tk-summary {
+  margin: 6px 0 12px;
+  background: var(--bg-subtle);
+  padding: 10px;
+  border-radius: 6px;
+}
+.tk-check {
+  border-bottom: 1px solid var(--border);
+}
+.tk-review ul {
+  padding-left: 18px;
+  margin: 4px 0 10px;
+}

@@ -7,7 +7,7 @@ import { cpSync } from 'node:fs';
 import { createHubServer } from '../../src/server.mjs';
 import { Keychain, memoryBackend } from '../../src/runners/keychain.mjs';
 
-export async function runnerRoom(size = 6, demo = false, endpoint = null, snapshot = null) {
+export async function runnerRoom(size = 6, demo = false, endpoint = null, { snapshot, gitDir } = {}) {
   const root = mkTmp('runner-room-');
   if (snapshot) cpSync(snapshot, path.join(root, 'room'), { recursive: true });
   const token = randomBytes(24).toString('hex');
@@ -29,7 +29,7 @@ export async function runnerRoom(size = 6, demo = false, endpoint = null, snapsh
     runnersEnabled: true,
     bridgeEnabled: false,
     automationsAutoStart: false,
-    runnerEnv: { HOME: root, PATH: root, TMPDIR: root },
+    runnerEnv: { HOME: root, PATH: gitDir ? [root, gitDir].join(path.delimiter) : root, TMPDIR: root },
     secretKeychain: new Keychain({ backend: memoryBackend() }),
   });
   const { url } = await hub.listen();

@@ -996,6 +996,15 @@ export class HubDB {
         task TEXT UNIQUE, revision INTEGER NOT NULL, uid TEXT NOT NULL, paths TEXT NOT NULL, mode TEXT NOT NULL,
         expires INTEGER NOT NULL, held INTEGER NOT NULL, root TEXT NOT NULL, repo TEXT NOT NULL);
       CREATE INDEX IF NOT EXISTS lease_workspace ON task_leases(workspace);
+      CREATE TABLE IF NOT EXISTS review_projects(task TEXT PRIMARY KEY,repo TEXT NOT NULL,root TEXT NOT NULL,
+        branch TEXT NOT NULL,active INTEGER NOT NULL DEFAULT 1);
+      CREATE UNIQUE INDEX IF NOT EXISTS review_exclusive ON review_projects(repo) WHERE active=1;
+      CREATE TABLE IF NOT EXISTS reviews(artifact TEXT PRIMARY KEY,task TEXT NOT NULL,doc TEXT NOT NULL,
+        author_token INTEGER NOT NULL, reviewer_token INTEGER, invalid TEXT);
+      CREATE INDEX IF NOT EXISTS review_history ON reviews(task);
+      CREATE TABLE IF NOT EXISTS review_findings(id TEXT PRIMARY KEY,task TEXT NOT NULL,artifact TEXT NOT NULL,
+        doc TEXT NOT NULL,disposition TEXT);
+      CREATE INDEX IF NOT EXISTS review_open ON review_findings(task,disposition);
       CREATE TABLE IF NOT EXISTS task_integrations(repo TEXT PRIMARY KEY, workspace TEXT NOT NULL, started TEXT NOT NULL);
       CREATE TABLE IF NOT EXISTS task_participants(handle TEXT PRIMARY KEY,uid TEXT UNIQUE NOT NULL);
       CREATE TRIGGER IF NOT EXISTS task_retire AFTER DELETE ON agents
@@ -1022,6 +1031,10 @@ export class HubDB {
       WHEN NEW.revoked_at IS NOT NULL BEGIN
         UPDATE task_leases SET held=1 WHERE credential=NEW.id OR generation IN
           (SELECT generation FROM task_attempts WHERE credential=NEW.id AND terminal IS NULL AND reconciled IS NULL);
+      END;`);
+    this.db.exec(`CREATE TRIGGER IF NOT EXISTS review_revoke AFTER UPDATE OF revoked_at ON participant_tokens
+      WHEN NEW.revoked_at IS NOT NULL BEGIN
+        UPDATE reviews SET invalid='Participant authority revoked' WHERE author_token=NEW.id OR reviewer_token=NEW.id;
       END;`);
     this.ensureMemory();
     this.addColumnIfMissing('routing_log', 'request_scope', 'TEXT');
@@ -1060,6 +1073,20 @@ export class HubDB {
           SELECT a.run,a.uid,strftime('%Y-%m-%dT%H:%M:%fZ','now'),'unresolved'
           FROM task_attempts a JOIN tasks t ON t.id=a.task
           WHERE a.terminal IS NULL AND a.reconciled IS NULL AND ${scope} AND ${affected('a.agent')};
+      END;`);
+    // Loss of authority is sticky, even across a re-invite or unarchive.
+    for (const [name,event,condition] of [
+      ['kick',"INSERT ON channel_members WHEN NEW.state='kicked'",'t.channel=NEW.channel'],
+      ['remove',"UPDATE OF state ON channel_members WHEN NEW.state='kicked'",'t.channel=NEW.channel'],
+      ['reset',"DELETE ON channel_members",'t.channel=OLD.channel'],
+      ['policy','UPDATE OF members_restricted,archived ON channels WHEN NEW.members_restricted!=OLD.members_restricted OR NEW.archived!=OLD.archived','t.channel=NEW.name'],
+      ['project','UPDATE OF archived,cwd ON workspaces WHEN NEW.archived!=OLD.archived OR NEW.cwd IS NOT OLD.cwd','t.workspace=NEW.id'],
+      ['exclude',`UPDATE OF metadata_json ON agents WHEN json_valid(NEW.metadata_json) AND
+        (json_extract(NEW.metadata_json,'$.excluded_channels') IS NOT json_extract(OLD.metadata_json,'$.excluded_channels') OR
+         json_extract(NEW.metadata_json,'$.removed_at') IS NOT NULL OR json_extract(NEW.metadata_json,'$.retired_at') IS NOT NULL)`,
+        "NEW.id IN (json_extract(t.doc,'$.owner'),json_extract(t.doc,'$.reviewer'))"],
+    ]) this.db.exec(`CREATE TRIGGER IF NOT EXISTS review_${name} AFTER ${event} BEGIN
+        UPDATE reviews SET invalid='Room authority changed' WHERE task IN (SELECT id FROM tasks t WHERE ${condition});
       END;`);
     this.migrateClaimsWorkspaceScope();
     this.migrateDeliveries();
@@ -3974,20 +4001,42 @@ export class HubDB {
     }
   }
 
-  async withTaskIntegration(workspace,root,operation) {
+  async withTaskIntegration(workspace,root,operation,authorize) {
     const id=String(workspace || 'default').trim().toLowerCase() || 'default';
     const repo=this.taskRepo(id,root);
-    const guard=()=>{
+    let protectedTask, effect;
+    const guard=merge=>{
       if (this.taskRepo(id,root)!==repo) throw statusError(409,'Git root changed during integration');
       this.guardTaskIntegration(id,root);
+      if (protectedTask) {
+        if (!merge) throw statusError(409,'Protected Git operation unavailable');
+        return authorize(protectedTask,merge).then(complete=>{
+          effect=complete;
+          return true;
+        });
+      }
     };
     this.#withTx(()=>{
       guard();
       this.assertNoIntegration(id,repo);
+      const protectedProjects=this._stmt(`SELECT p.task,p.repo,t.workspace FROM review_projects p JOIN tasks t ON t.id=p.task
+        WHERE p.active=1`).all().filter(row => row.workspace === id || storedTaskPath(row.repo) === repo);
+      if (protectedProjects.length > 1) throw statusError(409,'Conflicting protected projects. Inspect before integrating.');
+      protectedTask=protectedProjects[0]?.task;
+      if (protectedTask && !authorize) throw statusError(409,'Protected Git operation requires local review');
       this._stmt('INSERT INTO task_integrations(repo,workspace,started) VALUES(?,?,?)').run(repo,id,nowIso());
     });
-    try { return await operation(guard); }
-    finally { this._stmt('DELETE FROM task_integrations WHERE repo=? AND workspace=?').run(repo,id); }
+    const release=()=>this._stmt('DELETE FROM task_integrations WHERE repo=? AND workspace=?').run(repo,id);
+    try {
+      const result=await operation(guard);
+      // Once a protected merge could have reached Git, keep the reservation
+      // on any uncertain outcome. Record observed HEAD and release atomically.
+      if (effect) {
+        const record = await effect(result);
+        this.#withTx(()=>{ record(); release(); });
+      }
+      return result;
+    } finally { if (!effect) release(); }
   }
 
   guardTaskIntegration(workspace,root) {

@@ -2278,7 +2278,7 @@ export class RunnerManager {
     const record = this.store.getApproval(approvalId);
     if (!record) throw new RunnerHttpError(404, `approval '${approvalId}' not found`);
     if (!pending || record.status !== 'pending') throw new RunnerHttpError(409, `approval '${approvalId}' is already ${record.status}`);
-    if (decision!=='deny' && this.runtime.tasks?.authorized(record.run_id)===false) throw new RunnerHttpError(409,'Assignment or stop changed; approval obsolete');
+    if (decision!=='deny' && this.runtime.tasks?.authorized(record.run_id,states?.observations)===false) throw new RunnerHttpError(409,'Assignment or stop changed; approval obsolete');
     if (!['allow', 'allow_always', 'deny'].includes(decision)) throw new RunnerHttpError(400, 'decision must be one of allow, allow_always, deny');
     const shouldSaveRule = Boolean(saveRule || remember);
     if ((decision === 'allow_always' || shouldSaveRule) && record.protected) {
@@ -2295,7 +2295,7 @@ export class RunnerManager {
       if (this.#protectedEdit(st.current,record.tool_name,record.input,updatedInput)) {
         throw new RunnerHttpError(409,'Protected task scope. Deny this request and inspect Tasks.');
       }
-      if (st.current.task && (updatedInput || shouldSaveRule || decision!=='allow' || !this.runtime.tasks.permits(record.run_id,record.tool_name,record.input,states))) {
+      if (st.current.task && (updatedInput || shouldSaveRule || decision!=='allow')) {
         throw new RunnerHttpError(409,'Only a one-time file edit within the active task grant can be approved');
       }
     }
@@ -2308,9 +2308,18 @@ export class RunnerManager {
       const norm = normalizeApprovalRule({ agent_id: ruleScope === 'all' ? '*' : record.agent_id, tool_name: record.tool_name, pattern: derivedPattern, cwd_prefix: derivedCwd });
       saved_rule = this.store.createApprovalRule({ ...norm, created_by: by });
     }
+    const resolve=()=>this.store.resolveApproval(approvalId, { status: decision === 'deny' ? 'denied' : 'allowed', decided_by: by, note: effectiveNote });
+    // Commit one-time task approval on the same writer as revocations. A
+    // rejected decision must leave the request pending for explicit denial.
+    const resolved=decision!=='deny' && st.current.task ? this.runtime.tasks.transaction(()=>{
+      if (!this.runtime.tasks.permits(record.run_id,record.tool_name,record.input,states)) {
+        throw new RunnerHttpError(409,'Only a one-time file edit within the active task grant can be approved');
+      }
+      return resolve();
+    }) : resolve();
+    if (!resolved) throw new RunnerHttpError(409,'Approval already settled');
     clearTimeout(pending.timer);
     this.pendingApprovals.delete(approvalId);
-    const resolved = this.store.resolveApproval(approvalId, { status: decision === 'deny' ? 'denied' : 'allowed', decided_by: by, note: effectiveNote });
     const targetSession = pending.session;
     if (record.tool_name === 'ExitPlanMode' && decision !== 'deny' && st?.current?.run_id === record.run_id) this.#leavePlanMode(st.current);
     const forwardedUpdatedInput = updatedInput && typeof updatedInput === 'object' ? updatedInput : undefined;
@@ -5058,6 +5067,7 @@ export class RunnerManager {
           }
         } catch (hookErr) { this.#pushLog(st, 'warning', `onAfterTurn error: ${hookErr.message}`); }
       }
+      const observations = ctx.task && status === 'done' && !this.closeDone ? await this.runtime.tasks.observeCompletion(ctx.run_id) : undefined;
       // The turn itself ended before the hub began to close, and close() waits for this, so its answer is still saved.
       if (this.closeDone || st.deleted) { this.#closeOutRun(st, ctx, 'hub stopped mid-run'); return; }
 
@@ -5140,7 +5150,7 @@ export class RunnerManager {
       // A local HTTP abort does not attest remote termination. Only accept
       // an explicit interrupted completion for an already dispatched task.
       const confirmed=cancelled && (!ctx.task || !ctx.turnSent || r.confirmedInterrupt===true);
-      this.runtime.tasks?.finish(ctx.run_id,status,rawBody,errStr,confirmed);
+      this.runtime.tasks?.finish(ctx.run_id,status,rawBody,errStr,confirmed,observations);
       if (typeof this.db.recordRunnerUsage === 'function') {
         try {
           const usageRec = {

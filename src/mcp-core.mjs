@@ -209,11 +209,13 @@ const COMPACT_OUTPUT = 'cursor refresh:bool roster:arr restricted:bool';
 const COMPUTER_OUT = 'ok:bool approved:bool action audit_hash status reason';
 
 const taskTool = toolDef('hub_task','Room Tasks',RW_IDEM,
-    'Scoped token only. Read by workspace/channel and optional id or since. Mutations need stable op, revision, owner_uid and current generation. Use finding with original run for late defects.',
+    'Scoped token only. Read by workspace/channel and optional id or since. Use summary:true for status; inspect full evidence before decisions. For changed inputs inspect prerequisites, then ask the supervisor to supersede or reopen and accept again. Mutations need stable op, revision, owner_uid and current generation. Use finding with original run for late defects.',
     { workspace:T.str, channel:T.str, id:T.str, since:T.int, op:T.str, revision:T.int, owner_uid:T.strNull, generation:T.intNull,
-      action:enumProp(['read','offer','accept','decline','transfer','supersede','claim','release','renew','start','stop','block','submit','complete','cancel','reopen','finding','resolve','inspect']),
+      action:enumProp(['read','offer','accept','decline','transfer','supersede','claim','release','renew','start','stop','block','submit','complete','cancel','reopen','finding','resolve','inspect','predict','review-accept','review-inspect','verdict','defect','assert-check']),
+      check_id:T.str,output_digest:T.str,outcome:T.str,environment:T.str,started:T.int,ended:T.int,
+      candidate:T.str,artifact:T.str,evidence:T.str,before_finding:T.str,before_artifact:T.str,summary:T.bool,verdict:enumProp(['PASS','REWORK','BLOCKED']),severity:T.str,reproducer:T.str,expected:T.str,observed:T.str,
       note:T.str,run:T.str,base:T.str,inspected:T.str,target:T.str,result:T.str,criteria:T.str,dependencies:T.strArr,paths:T.strArr,mode:T.str,risks:T.int,evidence_seq:intProp('Resolve: latest task history seq reviewed.') },
-    'ok:bool origin error task:obj tasks:arr since:int more:bool id op action revision:int status owner_uid:strNull generation:intNull run:strNull',
+    'ok:bool origin error task:obj tasks:arr since:int more:bool id op action revision:int status owner_uid:strNull generation:intNull run:strNull artifact inputs:obj',
     {required:['workspace','channel']});
 
 // An AI reads every word of this list before its first answer. Say what a tool does and when to use it, once.
@@ -1505,10 +1507,10 @@ const TOOL_HANDLERS = {
   async hub_task(ctx,args) {
     if (!ctx.authCtx?.tokenId) throw statusError(403,'Use an instance-bound participant token');
     try {
-      return !args.action || args.action==='read' ? ctx.runtime.tasks.read(args,ctx.authCtx) : await ctx.runtime.tasks.command(args,ctx.authCtx);
+      return !args.action || args.action==='read' ? await ctx.runtime.tasks.readWithEvidence(args,ctx.authCtx) : await ctx.runtime.tasks.command(args,ctx.authCtx);
     } catch (err) {
       if (err.status!==409) throw err;
-      return {ok:false,origin:'tasks',error:err.message,task:args.id ? ctx.runtime.tasks.read(args,ctx.authCtx).task : undefined};
+      return {ok:false,origin:'tasks',error:err.message,task:args.id ? (await ctx.runtime.tasks.readWithEvidence(args,ctx.authCtx)).task : undefined};
     }
   },
   hub_overview(ctx, args) {

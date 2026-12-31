@@ -13,6 +13,7 @@ import { createCheckpoint } from '../../src/git.mjs';
 import { createHubServer } from '../../src/server.mjs';
 import { Keychain, memoryBackend } from '../../src/runners/keychain.mjs';
 import { putCli } from '../fixtures/fake-ai-setup.mjs';
+import './reviews.mjs';
 import './tasks.mjs';
 import './request-outcomes.mjs';
 import './context.mjs';

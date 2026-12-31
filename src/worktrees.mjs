@@ -496,7 +496,7 @@ export async function listWorktrees(repoHint, { env = process.env, dataDir = '' 
         if (parts.length >= 2) { behind = Number(parts[0]) || 0; ahead = Number(parts[1]) || 0; }
       }
       return {
-        id, path: wtAbs, branch: entry.branch || (entry.detached ? '(detached)' : ''), head: entry.head ? entry.head.slice(0, 12) : '',
+        id, path: wtAbs, branch: entry.branch || (entry.detached ? '(detached)' : ''), head: entry.head || '',
         is_main: isMain, managed: isHubManaged || isRunnerManaged, source, prunable: Boolean(entry.prunable),
         dirty_count: dirtyCount, ahead, behind, agent, slug, base_branch: baseBranch, port: isMain ? null : worktreePort(wtAbs),
       };
@@ -650,10 +650,11 @@ export async function mergeWorktree(
     };
   };
 
-  guard?.();
+  const protectedMerge=await guard?.({source:wt.path,target:listing.repo_root,reviewed,expected_head,expected_base,
+    strategy:cleanStrategy,remove_after});
   let output = '';
   if (cleanStrategy === 'merge' || cleanStrategy === 'ff-only') {
-    const mergeRes = await execGit(['merge', cleanStrategy === 'ff-only' ? '--ff-only' : '--no-edit', '--', reviewed], listing.repo_root, { env });
+    const mergeRes = await execGit(['merge', protectedMerge || cleanStrategy === 'ff-only' ? '--ff-only' : '--no-edit', '--', reviewed], listing.repo_root, { env });
     if (!mergeRes.ok) {
       if ((await verifyGitRef(listing.repo_root, 'MERGE_HEAD', env)) || /CONFLICT|Automatic merge failed|unmerged/i.test(`${mergeRes.stdout}\n${mergeRes.stderr}`)) {
         await execGit(['merge', '--abort'], listing.repo_root, { env });
@@ -797,7 +798,7 @@ async function hasUnpushedCommits(wt, env) {
 }
 
 /** Automatically prune untouched clean managed worktrees while preserving dirty or ahead/unpushed branches. */
-export async function pruneCleanWorktrees(repoRoot, { env = process.env, dataDir = '', maxAgeMs = 0 } = {}) {
+export async function pruneCleanWorktrees(repoRoot, { env = process.env, dataDir = '', guard, maxAgeMs = 0 } = {}) {
   const listing = await listWorktrees(repoRoot, { env, dataDir });
   if (!listing.is_git) return { ok: true, is_git: false, repo_root: '', pruned: [], kept: [] };
 
@@ -813,12 +814,13 @@ export async function pruneCleanWorktrees(repoRoot, { env = process.env, dataDir
       if (st && now - st.mtimeMs < maxAgeMs) { keep(wt, 'recent'); continue; }
     }
     try {
-      const res = await removeWorktree(listing.repo_root, wt.id, { force: wt.prunable }, { env, dataDir });
+      const res = await removeWorktree(listing.repo_root, wt.id, { force: wt.prunable }, { env, dataDir, guard });
       pruned.push({ id: wt.id, branch: wt.branch, source: wt.source, branch_deleted: res.branch_deleted });
     } catch (err) {
       keep(wt, err?.message || 'remove_failed');
     }
   }
+  guard?.();
   await execGit(['worktree', 'prune'], listing.repo_root, { env });
   return { ok: true, is_git: true, repo_root: listing.repo_root, pruned, kept };
 }

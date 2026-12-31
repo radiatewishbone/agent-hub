@@ -37,3 +37,52 @@ External participants can accept, claim and submit from a scoped client. Once a 
 A participant token created with support for task identities exposes `hub_task`. Existing tokens still work for their previous tools. Issue a new scoped token to opt in to task actions. Teammate links do not grant owner controls. Task data is visible to members of the selected room.
 
 Read with `workspace`, `channel` and an optional `id`. For a list, pass the returned `since` cursor until `more` is false. To change a task use the same room, its `id`, a fresh opaque `op`, the current `revision`, `owner_uid` and the lease `generation` if present. Retry a lost response with the same arguments and operation ID. Reusing an ID for different content is a conflict. A late finding can refer to its original `run`. The local UI uses GET and POST on `/api/tasks`.
+
+### Set up scoped participants
+
+1. As the local owner in **Full** mode, open **Add AI** → **Show all**. Choose the client, expand **Set up by hand** and set **Agent Handle** (for example, `patch-author`).
+2. Expand **Advanced: per-app tokens**. Check the handle on **Generate token** before clicking. Save the updated [client configuration](CLIENTS.md) with its one-time token in that client's private settings. Restart the client and confirm its tool list includes `hub_task`. Never paste the token into chat or evidence.
+3. Repeat for the reviewer in a separate client with a different handle (for example, `patch-reviewer`). Two tokens for the same handle still represent one participant. Check that both participants can read the intended workspace and channel through `hub_task` before creating the offer.
+
+## Independent review
+
+Use this opt-in workflow for a **trusted local Git project**. Keep other writers out while checking and integrating. The room cannot lock out another program or verify a person's identity behind a participant token. Use [separate scoped clients](#set-up-scoped-participants) for the author and reviewer. The local owner operates the board and cannot accept on either participant’s behalf. Keep local paths and confidential material out of notes.
+
+1. On **New task**, expand **Independent review**, enable it and name the reviewer. Put the author’s handle in **Target handle**. Use the workspace root on a clean named branch and give the full base SHA, exclusive file scope, acceptance criteria and required checks. Only one active review can protect a repository. A previous author cannot become the reviewer.
+2. The named author accepts and claims through a scoped client. Work on the named checkout or a linked named branch of the same repository. Commit the changes, keep both checkouts clean, then use `submit` with a note and the full `candidate` SHA. The snapshot binds the author, reviewer, task, criteria, scope and changed paths to an immutable attempt. Do not move or remove the source worktree while the review is open.
+3. The reviewer uses `review-accept`, inspects the exact diff independently and records `review-inspect` with the full `inspected` SHA and notes. Use `verdict` with the same SHA, rationale and one of `PASS`, `REWORK` or `BLOCKED`. Include the current `artifact` on each action. A prediction before submission is optional. A static pass alone leaves the task open.
+4. On the owner board, **Run fixed checks** reads the candidate's Git objects. Test the exact candidate separately. Under **Owner attestation**, name the check, environment and observed result (for example, “Import invalid JSON”, “Linux, Node 24”, “Rejected record 3 without changing existing data”). Choose **Accept operations** only if it passed. Report a failure as a defect. To **Defer operational check**, describe it in the decision note, name a current room member and choose a future date and time in your local time zone. Add a condition if helpful. Tasks shows the deadline in the viewer’s local time and marks a pending check **Overdue** when the deadline passes. Older deferrals keep their conditions without an inferred deadline. Deferral and expiry leave acceptance pending and run nothing. An external assertion is unverified, and a contradictory result blocks completion.
+5. **Complete** records the current verified evidence. For a linked checkout, open **Git changes**, select the exact candidate and merge into the reviewed branch. Only a fast-forward is allowed and the source stays in place. For a change already on the primary branch, use **Record current checkout** after inspection. This records the verified commit without writing Git. For cancelled work, inspect outstanding grants and processes, reconcile if necessary and choose **Release cancelled review**. No approval is inferred from cancellation.
+
+Review checks accept a nonempty patch of up to 64 in-scope paths with simple names. Partial indexes, gitlinks, configured content filters and ambiguous checkouts are unsupported. The whitespace check looks for trailing space on added lines. The optional JSON check parses the changed JSON blobs with strict UTF-8. Empty, skipped, failed, unsupported or uncertain results cannot clear a required check. The checks neither install dependencies nor run project tests. Test behavior separately before accepting operations.
+
+The owner board sends `defer` with the current artifact and evidence sequence, `note`, `responsible`, `due_at` (integer Unix milliseconds) and optional `due` text.
+
+The room records the owner's account without executing it. The board sends `accept-ops` with the current artifact and candidate SHA, `check_id`, `environment`, `observed` (each 1–500 characters) and `outcome: "passed"`. The event stores a SHA-256 digest of the redacted attestation including the candidate, artifact, fixed check digest, owner and recording time. This detects changes to the recorded account. It cannot prove what ran. Missing, altered or older note-only evidence cannot clear a protected task. Return submitted work for rework or reassess completed work and its dependents before reopening.
+
+### Rework and dependencies
+
+If a submitted grant expires during review, preserve the checkout and inspect all processes before choosing **Reconcile**. This withdraws the submission and releases its grant. The same author can use the original scoped client to **Claim** again. The room checks the clean branch, repository, exact candidate and current authority before issuing a new grant. The comparison still starts at the original base. Submit again and repeat the independent review, fixed checks and operational acceptance. No pass or grant carries forward. If the branch or participant changed, stop and inspect before replacing the assignment.
+
+Each managed run receives a bounded snapshot of the assignment. For reviewed prerequisites it includes pinned inputs and references to the exact revision, artifact, candidate and check receipts. Integrated evidence describes historical work only. It never grants authority to edit. For rework the worker sees both the original comparison base and the current checkout at the returned candidate.
+
+Report a `defect` against the exact artifact with severity, a reproducer, expected behavior and observed behavior. The owner records a separate disposition per finding. **Return for rework** preserves the earlier evidence. The author must claim a fresh grant at the original review location. Work resumes at the reviewed candidate and the next comparison still covers the entire change from the original base.
+
+A protected prerequisite stays pinned through ordinary intermediate tasks. A correction, expired authority or missing evidence can block dependent work, including a provider result already in flight. Late evidence stays in history. Integration records the observed commit. A later correction suspends use of that result without undoing a merge. Inspect and reopen affected tasks, starting with dependents, then accept fresh inputs. The room never rolls back a user's worktree.
+
+Read `hub_task` with `summary: true` for current status. Read full detail before deciding, with `evidence` set to an artifact ID for an older attempt. Follow the returned `before_artifact` and `before_finding` cursors on the same task and evidence for earlier pages. Refresh after any change. Decisions that require `evidence_seq` use the latest task history sequence. Scope changes also require the current grant generation.
+
+### Interrupted Git integration
+
+A process exit or uncertain Git result can leave an integration reservation. Never clear it on a running room. Stop desktop and CLI writers, verify the original processes are gone, inspect the target and every linked checkout, and preserve all work. Resolve outstanding Git operations separately. Leave the reservation intact if any effect is uncertain.
+
+Back up the entire stopped room with its SQLite journal files. Rehearse on a consistent isolated copy. In a SQLite client, inspect `SELECT repo, workspace, started FROM task_integrations`. For one reconciled operation, bind the exact three values from that row in the following transaction.
+
+```sql
+BEGIN IMMEDIATE;
+DELETE FROM task_integrations
+ WHERE repo = :repo AND workspace = :workspace AND started = :started;
+SELECT changes();
+```
+
+Commit only if exactly one row changed and it was the inspected operation. Otherwise roll back and investigate. Verify that other reservations remain intact. Repeat on the stopped original only after verifying the rehearsal and the backup. Restart a single writer, refresh the review and compare the repository with the recorded base and candidate. If the branch moved, inspect and reopen against the new base. Never manufacture an integration receipt or change the review or grant tables to bypass a check.
